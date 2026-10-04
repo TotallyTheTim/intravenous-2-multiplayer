@@ -29,6 +29,7 @@ end
 
 function log.error(msg)
 	log.errors = log.errors + 1
+	log.lastError = tostring(msg)
 	log.visible = true
 	push("ERR ", msg)
 end
@@ -54,7 +55,7 @@ function log.tick(dt)
 
 	if titleTimer <= 0 then
 		titleTimer = 0.5
-		title(log.status() .. " | " .. tostring(log.lines[#log.lines]) .. " | errs=" .. log.errors)
+		title(log.status() .. " | " .. tostring(log.lines[#log.lines]) .. " | errs=" .. log.errors .. " " .. tostring(log.lastError or ""))
 	end
 end
 
@@ -65,7 +66,15 @@ function log.status()
 			return "-"
 		end
 
-		return string.format("%d,%d hp=%s%s", p.x or 0, p.y or 0, tostring(p.health), p.dead and " DEAD" or "")
+		local ammo = ""
+
+		if p.weapon then
+			local ok, txt = pcall(p.weapon.getLoadedAmmoText, p.weapon)
+
+			ammo = " ammo=" .. (ok and tostring(txt) or "?")
+		end
+
+		return string.format("%d,%d hp=%s%s%s", p.x or 0, p.y or 0, tostring(p.health), ammo, p.dead and " DEAD" or "")
 	end
 
 	return string.format("P1 %s | P2 %s [%s]", desc(p1), desc(p2), COOP.sources[2] and COOP.sources[2].name or "no input")

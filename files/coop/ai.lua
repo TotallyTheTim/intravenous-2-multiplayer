@@ -4,7 +4,7 @@
 local ai = {}
 COOP.ai = ai
 
-local goon = objects.getClassData(objects.getClassID("goon"))
+local goon = actor.registeredByID and actor.registeredByID.goon
 
 local function addCoopEnemies(npc)
 	for _, p in ipairs(COOP.players.api.alive()) do

@@ -25,13 +25,13 @@ local function nearestEnemy(p)
 end
 
 function debug.teleportToEnemy()
-	local p1, p2 = COOP.players[1], COOP.players[2]
+	local list = COOP.players.api.alive()
 
-	if not p1 then
+	if not list[1] then
 		return
 	end
 
-	local npc = nearestEnemy(p1)
+	local npc = nearestEnemy(list[1])
 
 	if not npc then
 		COOP.log.info("debug: no enemy found")
@@ -39,15 +39,15 @@ function debug.teleportToEnemy()
 		return
 	end
 
-	-- Put P2 in the enemy's line of sight, P1 further back on the same line.
+	-- Living players on the enemy's line of sight: the highest slot closest, the others further back.
 	local a = npc.viewAngleRad or 0
 	local fx, fy = math.cos(a), math.sin(a)
 
-	if p2 then
-		p2:setPos(p2:adjustSpawnPosition(npc.x + fx * debug.TELEPORT_DISTANCE, npc.y + fy * debug.TELEPORT_DISTANCE))
-	end
+	for i, p in ipairs(list) do
+		local d = debug.TELEPORT_DISTANCE * (#list - i + 1)
 
-	p1:setPos(p1:adjustSpawnPosition(npc.x + fx * debug.TELEPORT_DISTANCE * 2, npc.y + fy * debug.TELEPORT_DISTANCE * 2))
+		p:setPos(p:adjustSpawnPosition(npc.x + fx * d, npc.y + fy * d))
+	end
 
 	COOP.log.info(string.format("debug: teleported near %s at %d,%d", tostring(npc.class), npc.x, npc.y))
 end

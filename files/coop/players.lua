@@ -166,10 +166,40 @@ local function tickOthers(dt)
 	end
 end
 
+-- Source of a co-op player that took over as primary, if any. While set, P1's keyboard/mouse (which
+-- the game routes to game.playerActor) must not drive it.
+function players.survivorSource()
+	local p = game.playerActor
+
+	return p and p.coopSlot ~= 1 and COOP.sources[p.coopSlot] or nil
+end
+
+local origCheckKey = keyBinding.checkKey
+
+function keyBinding.checkKey(self, ...)
+	if players.survivorSource() then
+		return nil
+	end
+
+	return origCheckKey(self, ...)
+end
+
+for _, name in ipairs({ "handleMouseClick", "handleMouseRelease" }) do
+	local orig = playerActor[name]
+
+	playerActor[name] = function(self, ...)
+		if self == game.playerActor and players.survivorSource() and not context.inSwap() then
+			return nil
+		end
+
+		return orig(self, ...)
+	end
+end
+
 local origUpdate = playerActor.update
 
 function playerActor.update(self, dt)
-	local src = self == game.playerActor and self.coopSlot ~= 1 and COOP.sources[self.coopSlot]
+	local src = self == game.playerActor and players.survivorSource()
 
 	if src and not context.inSwap() then
 		-- A co-op player that took over as primary keeps its own controls; P1's keyboard/mouse left with P1.

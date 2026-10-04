@@ -56,7 +56,7 @@ end
 
 -- Source: keyboard stand-in so the mod can be driven without a physical pad (testing, automation).
 -- Arrows move, numpad 8/4/6/2 (and 7/9/1/3) aim, numpad 0 fire, numpad . reload, numpad + aim mode,
--- numpad enter interact, numpad - melee.
+-- numpad enter or 5 interact, numpad - melee.
 local KB_AIM = {
 	kp8 = { 0, -1 }, kp2 = { 0, 1 }, kp4 = { -1, 0 }, kp6 = { 1, 0 },
 	kp7 = { -0.7, -0.7 }, kp9 = { 0.7, -0.7 }, kp1 = { -0.7, 0.7 }, kp3 = { 0.7, 0.7 },
@@ -82,7 +82,7 @@ local function keyboardSource()
 			out.axes.triggerright = kd("kp0") and 1 or 0
 			out.axes.triggerleft = kd("kp+") and 1 or 0
 			out.buttons.b = kd("kp.")
-			out.buttons.rightshoulder = kd("kpenter")
+			out.buttons.rightshoulder = kd("kpenter") or kd("kp5")
 			out.buttons.x = kd("kp-")
 
 			return true
@@ -252,6 +252,10 @@ function input.poll(dt)
 	if COOP.DEBUG then
 		if pressedOnce("f11") then
 			COOP.log.guard("debug teleport", COOP.debug.teleportToEnemy)
+		end
+
+		if pressedOnce("f7") then
+			COOP.log.guard("debug interactable", COOP.debug.teleportToInteractable)
 		end
 
 		if pressedOnce("f8") then

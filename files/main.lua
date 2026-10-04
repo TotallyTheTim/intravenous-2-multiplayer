@@ -4,7 +4,7 @@
 
 COOP = {
 	VERSION = "0.1.0",
-	DEBUG = true, -- F11 teleport-to-enemy, F8 kill primary (test helpers)
+	DEBUG = true, -- F7 P2-to-interactable, F11 teleport-to-enemy, F8 kill primary (test helpers)
 	players = {},      -- slot -> playerActor; slot 1 is always the game's own player
 	sources = {},      -- slot -> input source
 }

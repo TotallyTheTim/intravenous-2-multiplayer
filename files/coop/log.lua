@@ -74,7 +74,7 @@ function log.status()
 			ammo = " ammo=" .. (ok and tostring(txt) or "?")
 		end
 
-		return string.format("%d,%d hp=%s%s%s%s", p.x or 0, p.y or 0, tostring(p.health), ammo, p.dead and " DEAD" or "", p.inputEnabled and "" or " noinput")
+		return string.format("%d,%d hp=%s w=%d%s%s%s", p.x or 0, p.y or 0, tostring(p.health), #(p.weapons or {}), ammo, p.dead and " DEAD" or "", p.inputEnabled and "" or " noinput")
 	end
 
 	local targeting = p2 and COOP.ai and COOP.ai.countTargeting(p2) or 0

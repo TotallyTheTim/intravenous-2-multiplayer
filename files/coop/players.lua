@@ -244,6 +244,31 @@ function objectSelector.update(self, actorObj, ...)
 	return origSelectorUpdate(self, actorObj, ...)
 end
 
+-- P2 interaction: every interact path (pad action, playerActor.attemptInteract/Two) goes through
+-- objectSelector.attemptInteract. Fill the shared selector from P2's position and view first, interact,
+-- then let P1's next update refill it.
+-- ponytail: P1's prompt can show P2's options for one frame; give P2 its own selector if that shows.
+local origAttemptInteract = objectSelector.attemptInteract
+
+function objectSelector.attemptInteract(self, p, ...)
+	if p == game.playerActor and context.inSwap() and players.isCoopPlayer(p) then
+		local obj, opt = self.objectIndex, self.interactionIndex
+
+		self.objectIndex, self.interactionIndex = 1, 1
+		COOP.log.guard("p2 selector", origSelectorUpdate, self, p)
+
+		local n = #self.interactableObjects
+		local r = origAttemptInteract(self, p, ...)
+
+		COOP.log.info(string.format("P%d interact: %d objects in reach", p.coopSlot or 0, n))
+		self.objectIndex, self.interactionIndex = obj, opt
+
+		return r
+	end
+
+	return origAttemptInteract(self, p, ...)
+end
+
 -- Death: the game only knows "the player died → game over". While another player is alive, a dying
 -- player gets a quiet death; if that was the primary, the survivor becomes game.playerActor.
 local origDie = playerActor._die

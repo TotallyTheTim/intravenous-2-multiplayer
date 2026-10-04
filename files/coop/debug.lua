@@ -1,5 +1,5 @@
 -- Test helpers for automated verification. Off unless COOP.DEBUG is set in main.lua.
--- F11: move both players next to the nearest living hostile NPC (to test enemy targeting / death).
+-- F7: P2 to nearest interactable. F11: move both players next to the nearest living hostile NPC (to test enemy targeting / death).
 -- F8: kill P1 (tests the death handover to P2).
 
 local debug = {
@@ -50,6 +50,39 @@ function debug.teleportToEnemy()
 	end
 
 	COOP.log.info(string.format("debug: teleported near %s at %d,%d", tostring(npc.class), npc.x, npc.y))
+end
+
+-- F7: put P2 next to the nearest interactable object, facing it (tests P2 interaction).
+function debug.teleportToInteractable()
+	local p = COOP.players[2]
+
+	if not p or p.dead or not objectSelector.quadtree then
+		return
+	end
+
+	local r = 1500
+	local best, bestDist, bx, by
+
+	for _, o in ipairs(objectSelector.quadtree:query(p.x - r, p.y - r, r * 2, r * 2)) do
+		if o:isValid() and o:getCanInteract() then
+			local ox, oy = o:getObjectQueryPos(p)
+			local d = (ox - p.x) ^ 2 + (oy - p.y) ^ 2
+
+			if not bestDist or d < bestDist then
+				best, bestDist, bx, by = o, d, ox, oy
+			end
+		end
+	end
+
+	if not best then
+		COOP.log.info("debug: no interactable found")
+
+		return
+	end
+
+	p:setPos(p:adjustSpawnPosition(bx - 24, by))
+	p:setTargetViewAngle(math.atan2(by - p.y, bx - p.x))
+	COOP.log.info(string.format("debug: P2 next to %s at %d,%d", tostring(best.class or best), bx, by))
 end
 
 function debug.killPrimary()

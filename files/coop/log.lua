@@ -106,9 +106,9 @@ function render.onFrameFinished(self, ...)
 
 			local y = 8
 
-			g.setColor(0, 0, 0, 0.6)
+			g.setColorRaw(0, 0, 0, 0.6)
 			g.rectangle("fill", 4, 4, 620, 18 * (#log.lines + 1) + 8)
-			g.setColor(0.6, 1, 0.6, 1)
+			g.setColorRaw(0.6, 1, 0.6, 1)
 			g.print("[coop] " .. log.status(), 10, y)
 
 			for i = 1, #log.lines do
@@ -117,9 +117,9 @@ function render.onFrameFinished(self, ...)
 				y = y + 18
 
 				if line:sub(1, 4) == "ERR " then
-					g.setColor(1, 0.4, 0.4, 1)
+					g.setColorRaw(1, 0.4, 0.4, 1)
 				else
-					g.setColor(1, 1, 1, 1)
+					g.setColorRaw(1, 1, 1, 1)
 				end
 
 				g.print(line, 10, y)

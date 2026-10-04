@@ -220,7 +220,7 @@ local function wrapPadCallback(field)
 	local orig = joystickHandler[field]
 
 	joystickHandler[field] = function(joy, ...)
-		if input.claimed[joy] or inLevel() then
+		if input.claimed[joy] or (COOP.LOCAL_COOP and inLevel()) then
 			return
 		end
 
@@ -282,6 +282,10 @@ function input.poll(dt)
 		if pressedOnce("f8") then
 			COOP.log.guard("debug kill", COOP.debug.killPrimary)
 		end
+	end
+
+	if not COOP.LOCAL_COOP then
+		return
 	end
 
 	if pressedOnce("f10") and not COOP.net.session.role then

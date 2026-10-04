@@ -281,7 +281,7 @@ session.onState(function(state)
 	-- The host left mid-level: its world is gone, so the client's copy is meaningless.
 	if state == "offline" and game.worldObject and G.game.quitToMainMenu and sw.wasClientInLevel then
 		sw.wasClientInLevel = false
-		COOP.log.info("host left the game")
+		COOP.notify("The host left the game", 6)
 		G.game.quitToMainMenu()
 	end
 end)

@@ -19,9 +19,30 @@ function session.onState(fn)
 	session.stateHooks[#session.stateHooks + 1] = fn
 end
 
+local NOTICES = {
+	connecting = function(reason)
+		return "Connecting to " .. tostring(reason) .. "..."
+	end,
+	ready = function(reason)
+		return session.isHost() and "Your friend joined" or "Joined - loading the host's game"
+	end,
+	offline = function(reason)
+		return reason and reason ~= "left" and ("Disconnected: " .. reason) or nil
+	end,
+	listening = function(reason)
+		return reason == "client left" and "Your friend left the game" or nil
+	end,
+}
+
 local function setState(state, reason)
 	session.state = state
 	COOP.log.info("net: " .. state .. (reason and (" (" .. reason .. ")") or ""))
+
+	local notice = NOTICES[state] and NOTICES[state](reason)
+
+	if notice then
+		COOP.notify(notice, 5)
+	end
 
 	for _, fn in ipairs(session.stateHooks) do
 		COOP.log.guard("net state hook", fn, state)
@@ -44,14 +65,17 @@ function session.send(msg, reliable)
 	return transport.send(msg, reliable)
 end
 
-function session.host()
-	if not transport.available() then
-		COOP.log.error("net: networking unavailable (boot failed)")
+-- kind: "steam" (friends over Steam P2P) or "enet" (address; localhost testing / LAN).
+function session.host(kind)
+	kind = kind or "enet"
+
+	if not transport.available(kind) then
+		COOP.log.error("net: " .. kind .. " networking unavailable")
 
 		return
 	end
 
-	local ok, err = transport.listen()
+	local ok, err = transport.listen(kind)
 
 	if not ok then
 		COOP.log.error("net: cannot host: " .. err)
@@ -59,20 +83,21 @@ function session.host()
 		return
 	end
 
-	session.role = "host"
-	setState("listening", "port " .. transport.PORT)
+	session.role, session.kind = "host", kind
+	setState("listening", kind == "steam" and "Steam friends can join" or ("port " .. transport.PORT))
 end
 
-function session.join(address)
-	if not transport.available() then
-		COOP.log.error("net: networking unavailable (boot failed)")
+-- target: friend's SteamID key for "steam", "ip:port" for "enet". label: what to show while connecting.
+function session.join(kind, target, label)
+	if not transport.available(kind) then
+		COOP.log.error("net: " .. kind .. " networking unavailable")
 
 		return
 	end
 
-	session.role = "client"
-	transport.connect(address)
-	setState("connecting", address or "localhost")
+	session.role, session.kind = "client", kind
+	transport.connect(kind, target)
+	setState("connecting", label or target)
 end
 
 function session.leave(reason)

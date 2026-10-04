@@ -32,37 +32,17 @@ function menu.close()
 	menu.frame = nil
 end
 
-function menu.open()
+-- A dialog with one button per action: { label, fn } (fn nil = plain text row).
+function menu.dialog(title, actions)
 	menu.close()
-
-	local actions = {
-		{ "Invite Steam friend", function()
-			COOP.log.info("Steam invites arrive with the Steam transport; use Host/Join locally for now")
-		end },
-		{ "Host (local test)", function()
-			session.host()
-			menu.close()
-		end },
-		{ "Join localhost", function()
-			session.join("127.0.0.1:" .. COOP.net.transport.PORT)
-			menu.close()
-		end },
-	}
-
-	if session.role then
-		actions = { { "Leave " .. session.role .. " session", function()
-			session.leave("left")
-			menu.close()
-		end } }
-	end
 
 	local frame = gui.create("Frame")
 
 	frame:setAnimated(false)
 	frame:setAlphaTarget(1)
-	frame:setSize(300, 40 + 35 * #actions)
+	frame:setSize(320, 40 + 35 * #actions)
 	frame:setFont("pixellari24")
-	frame:setTitle("Multiplayer")
+	frame:setTitle(title)
 	frame:addDepth(1000)
 
 	local y = _S(35)
@@ -81,6 +61,64 @@ function menu.open()
 	frame:center()
 	frameController:push(frame)
 	menu.frame = frame
+end
+
+local steam = COOP.net.steam
+
+function menu.openJoinFriend()
+	local actions = {}
+
+	for _, f in ipairs(steam.friendsInGame()) do
+		actions[#actions + 1] = { "Join " .. f.name, function()
+			session.join("steam", f.key, f.name)
+			menu.close()
+		end }
+	end
+
+	if #actions == 0 then
+		actions[1] = { "No friends in Intravenous 2 right now" }
+	end
+
+	actions[#actions + 1] = { "Refresh", menu.openJoinFriend }
+	menu.dialog("Join friend", actions)
+end
+
+function menu.open()
+	local actions = {}
+
+	if session.role then
+		actions[1] = { "Leave " .. session.role .. " session", function()
+			session.leave("left")
+			menu.close()
+		end }
+	else
+		if steam.available then
+			actions[#actions + 1] = { "Host game", function()
+				session.host("steam")
+				COOP.notify("Hosting - load a level; friends join from Multiplayer > Join friend", 6)
+				menu.close()
+			end }
+			actions[#actions + 1] = { "Join friend", menu.openJoinFriend }
+			actions[#actions + 1] = { "Invite friends (Steam overlay)", function()
+				steam.openFriendsOverlay()
+			end }
+		else
+			actions[#actions + 1] = { "Steam networking unavailable" }
+		end
+
+		if COOP.DEBUG then
+			actions[#actions + 1] = { "Host (local test)", function()
+				session.host("enet")
+				menu.close()
+			end }
+			actions[#actions + 1] = { "Join localhost", function()
+				session.join("enet", "127.0.0.1:" .. COOP.net.transport.PORT)
+				menu.close()
+			end }
+		end
+	end
+
+	menu.dialog("Multiplayer", actions)
 end
 
 local function createButton(self, cfg, parent)

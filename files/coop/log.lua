@@ -3,7 +3,7 @@
 local log = {
 	lines = {},
 	max = 14,
-	visible = true,
+	visible = COOP.DEBUG, -- F9 toggles; release builds start without the debug overlay
 	errors = 0,
 }
 COOP.log = log
@@ -21,6 +21,11 @@ local function push(prefix, msg)
 	while #log.lines > log.max do
 		table.remove(log.lines, 1)
 	end
+end
+
+function COOP.notify(text, seconds)
+	COOP.toast = { text = tostring(text), untilTime = love.timer.getTime() + (seconds or 4) }
+	log.info(text)
 end
 
 function log.info(msg)
@@ -136,6 +141,28 @@ function render.onFrameFinished(self, ...)
 				g.print(line, 10, y)
 			end
 
+			g.pop()
+		end)
+	end
+
+	-- Short player-facing notices (COOP.notify): connection events etc., top of the screen.
+	if COOP.toast and love.timer.getTime() < COOP.toast.untilTime then
+		log.guard("toast", function()
+			local g = love.graphics
+
+			g.push("all")
+			g.origin()
+			g.setCanvas()
+			g.setShader()
+			log.toastFont = log.toastFont or g.newFont(20)
+			g.setFont(log.toastFont)
+
+			local w = love.graphics.getDimensions()
+
+			g.setColorRaw(0, 0, 0, 0.65)
+			g.rectangle("fill", 0, 60, w, 36)
+			g.setColorRaw(1, 1, 1, 1)
+			g.printf(COOP.toast.text, 10, 66, w - 20, "center")
 			g.pop()
 		end)
 	end

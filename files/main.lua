@@ -1,15 +1,18 @@
--- Intravenous 2 co-op (local and online).
+-- Intravenous 2 online co-op (Steam friends, host-authoritative).
 -- The mod env re-executes a file on every require (no cache), so each module is required exactly once
 -- here and shares state through the COOP global (mod files share one env table).
 
 COOP = {
-	VERSION = "0.1.0",
-	DEBUG = true, -- F7 P2-to-interactable, F11 teleport-to-enemy, F8 kill primary (test helpers)
+	VERSION = "0.2.0",
+	DEBUG = true, -- test build: agent bridge, overlay, F7/F8/F11 helpers, localhost menu (package.py sets false)
 	players = {},      -- slot -> playerActor; slot 1 is always the game's own player
 	sources = {},      -- slot -> input source
 	net = {},
 	frameFns = {},     -- called every frame (menus too) with dt
 }
+
+-- Couch co-op on one PC (pad or F10 keyboard as P2) is the base the online P2 is built on; dev builds only.
+COOP.LOCAL_COOP = COOP.DEBUG
 
 -- Full-env handles (_G, enet, ffi). Must run now: the loader only resolves mod paths during mod load.
 COOP.native = mapEditor:getMapConfigFileData("net/boot.lua")
@@ -21,6 +24,7 @@ require("coop/players")
 require("coop/ai")
 require("coop/camera")
 require("coop/debug")
+require("coop/net/steam")
 require("coop/net/transport")
 require("coop/net/session")
 require("coop/net/snapshot")
@@ -42,4 +46,4 @@ if not COOP.native then
 	COOP.log.error("net boot failed: online play unavailable")
 end
 
-COOP.log.info("co-op " .. COOP.VERSION .. " loaded. F9 overlay, any gamepad joins as P2, F10 toggles keyboard P2")
+COOP.log.info("co-op " .. COOP.VERSION .. " loaded. Multiplayer is in the main menu; F9 debug overlay")

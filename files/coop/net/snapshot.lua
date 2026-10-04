@@ -14,19 +14,6 @@ local session = COOP.net.session
 local G = COOP.native and COOP.native.G
 local bitser = COOP.native and COOP.native.bitser
 
--- Host P2 is driven by the remote client. Milestone 2: idle; sync_players fills in its state.
-local function netSource()
-	return {
-		name = "net",
-		net = true,
-		read = function(self, out)
-			return true
-		end,
-	}
-end
-
-snapshot.netSource = netSource
-
 local function build()
 	local g = G.game
 	local p2 = COOP.players[2]
@@ -78,11 +65,14 @@ function snapshot.send()
 		return
 	end
 
-	session.send({ t = "snapshot", data = data }, true)
+	local carry = {} -- host P1's loadout for the avatar the client spawns
+
+	COOP.log.guard("host carry", COOP.players[1].saveInterLevelData, COOP.players[1], carry)
+	session.send({ t = "snapshot", data = data, carry = carry }, true)
 	COOP.log.info(string.format("net: snapshot sent (%d KB)", math.floor(#data / 1024)))
 end
 
--- Host: keep a net-driven P2 while a client is connected; send the snapshot once P2 exists in the level.
+-- Host: send the snapshot once the client's P2 (attached by sync_players) exists in the level.
 function snapshot.tick(dt)
 	-- Client: no "press any key" after a join load; the host's game is already running.
 	if snapshot.autoContinue and G.loadingScreen.finished then
@@ -96,11 +86,6 @@ function snapshot.tick(dt)
 
 	if not session.ready() then
 		return
-	end
-
-	if not COOP.sources[2] then
-		COOP.input.attach(2, netSource())
-		snapshot.dirty = true
 	end
 
 	if snapshot.dirty and COOP.players[2] and game.worldObject and (game.levelTime or 0) > snapshot.MIN_LEVEL_TIME then
@@ -131,6 +116,7 @@ session.on("snapshot", function(msg)
 
 	local fs = G.love.filesystem
 
+	COOP.net.players.hostCarry = msg.carry
 	fs.write(snapshot.JOIN_FILE, msg.data)
 	snapshot.loading = true
 	COOP.log.info(string.format("net: loading host world (%d KB)", math.floor(#msg.data / 1024)))

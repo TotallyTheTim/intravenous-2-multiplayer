@@ -284,7 +284,7 @@ function input.poll(dt)
 		end
 	end
 
-	if pressedOnce("f10") then
+	if pressedOnce("f10") and not COOP.net.session.role then
 		if COOP.sources[2] then
 			input.detach(2)
 		else
@@ -299,7 +299,7 @@ function input.poll(dt)
 
 	local src = COOP.sources[2]
 
-	if src and src.joy then
+	if src and (src.joy or src.net) then
 		return
 	end
 

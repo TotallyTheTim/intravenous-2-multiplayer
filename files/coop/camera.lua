@@ -33,7 +33,8 @@ end
 local origSetPosition = camera.setPosition
 
 function camera.setPosition(self, x, y, snap, scripted, ...)
-	if not scripted and not COOP.context.inSwap() and game.playerActor and not game.playerActor.dead then
+	-- Online each instance follows its own player; the shared screen is local co-op only.
+	if not scripted and not COOP.net.session.role and not COOP.context.inSwap() and game.playerActor and not game.playerActor.dead then
 		local mx, my = midpoint()
 
 		if mx then
@@ -49,7 +50,7 @@ end
 function cam.constrain(p)
 	local primary = game.playerActor
 
-	if not primary or primary == p or primary.dead then
+	if not primary or primary == p or primary.dead or COOP.net.session.role then
 		return
 	end
 

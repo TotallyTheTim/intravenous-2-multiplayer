@@ -106,9 +106,12 @@ function players.spawn(slot)
 	P[slot] = p2
 
 	-- Same loadout: the game's own between-level carry-over data (weapons, ammo, gear).
-	local carry = {}
+	local carry = COOP.net.players and COOP.net.players.spawnCarry(slot)
 
-	COOP.log.guard("save loadout", p1.saveInterLevelData, p1, carry)
+	if not carry then
+		carry = {}
+		COOP.log.guard("save loadout", p1.saveInterLevelData, p1, carry)
+	end
 	context.run(p2, CONTROLLER, function()
 		p2:loadInterLevelData(carry)
 		p2:setInputState(true)

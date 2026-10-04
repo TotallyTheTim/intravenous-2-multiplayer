@@ -249,6 +249,16 @@ function input.poll(dt)
 		COOP.log.visible = not COOP.log.visible
 	end
 
+	if COOP.DEBUG then
+		if pressedOnce("f11") then
+			COOP.log.guard("debug teleport", COOP.debug.teleportToEnemy)
+		end
+
+		if pressedOnce("f8") then
+			COOP.log.guard("debug kill", COOP.debug.killPrimary)
+		end
+	end
+
 	if pressedOnce("f10") then
 		if COOP.sources[2] then
 			input.detach(2)

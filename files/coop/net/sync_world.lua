@@ -1,0 +1,205 @@
+-- World sync and online rules.
+--   int   (reliable, both ways): a local player's interaction (object ID + option index), replayed on that
+--         player's actor on the other side. Both worlds run the same interaction on the same object; the
+--         host's world wins any race (an object already gone there is ignored).
+--   doors (unreliable, host -> client): swing-door angles/locks, on change plus a full set every few
+--         seconds. Players push doors physically on the host (the client's player is P2 there), so the
+--         client only ever shows the host's doors.
+-- Online rules on the client: no level finish, no saving, no reset; the host decides and re-sends the
+-- world. Losing the host returns the client to the main menu.
+
+local sw = {
+	DOOR_RATE = 0.1,
+	DOOR_FULL_EVERY = 3,
+	timer = 0,
+	fullTimer = 0,
+	doors = nil, -- cached swing doors of the current world
+	doorWorld = nil,
+	lastDoor = {},
+}
+COOP.net.world = sw
+
+local session = COOP.net.session
+local context = COOP.context
+local P = COOP.players
+local CONTROLLER = inputService.INPUT_TYPES.CONTROLLER
+local G = COOP.native and COOP.native.G
+
+local function online()
+	return session.ready() and game.worldObject ~= nil
+end
+
+local function isClient()
+	return session.isClient() and online()
+end
+
+-- Interactions --------------------------------------------------------------------------------------------
+
+local origAttempt = objectSelector.attemptInteract
+
+function objectSelector.attemptInteract(self, p, optIndex, ...)
+	local list = self.interactableObjects
+
+	if p == P[1] and p == game.playerActor and not context.inSwap() and online() and #list > 0 then
+		local obj = list[self.objectIndex] and list[self.objectIndex]:getInteractObject()
+		local id = obj and obj.getID and obj:getID()
+
+		if id then
+			session.send({ t = "int", id = id, opt = optIndex or self.interactionIndex }, true)
+		end
+	end
+
+	return origAttempt(self, p, optIndex, ...)
+end
+
+session.on("int", function(msg)
+	local r = P[2]
+	local obj = game.getObjectByID(msg.id)
+
+	if not r or r.dead or not obj or not obj.getInteractOptions then
+		return
+	end
+
+	context.run(r, CONTROLLER, function()
+		local option = obj:getInteractOptions(r).options[msg.opt or 1]
+
+		if option and (not option.actionCheck or option.actionCheck(obj, r)) then
+			option.interact(obj, r)
+			obj:postInteract(r)
+		end
+	end)
+end)
+
+-- Doors ---------------------------------------------------------------------------------------------------
+
+local function swingDoors()
+	if sw.doorWorld ~= game.worldObject then
+		sw.doorWorld = game.worldObject
+		sw.doors, sw.lastDoor = {}, {}
+
+		for _, obj in ipairs(game.worldObject.objects or {}) do
+			if obj.setPivot and obj.jointX and obj.body and obj.getID and obj:getID() then
+				sw.doors[#sw.doors + 1] = obj
+			end
+		end
+	end
+
+	return sw.doors
+end
+
+local function sendDoors(full)
+	local list = {}
+
+	for _, d in ipairs(swingDoors()) do
+		if d._isValid ~= false and d.body and not d.body:isDestroyed() then
+			local a = math.floor(d.body:getAngle() * 100 + 0.5)
+			local lk = d.locked and true or false
+			local prev = sw.lastDoor[d]
+
+			if full or not prev or prev.a ~= a or prev.lk ~= lk then
+				sw.lastDoor[d] = { a = a, lk = lk }
+				list[#list + 1] = { id = d:getID(), a = a, lk = lk }
+			end
+		end
+	end
+
+	if #list > 0 then
+		session.send({ t = "doors", l = list }, false)
+	end
+end
+
+session.on("doors", function(msg)
+	if not isClient() then
+		return
+	end
+
+	for _, s in ipairs(msg.l) do
+		local d = game.getObjectByID(s.id)
+
+		if d and d.setPivot and d.body and not d.body:isDestroyed() then
+			local a = s.a / 100
+
+			if math.abs(d.body:getAngle() - a) > 0.01 then
+				d.moving = false
+				d.angle = a
+				d:setPivot(a)
+			end
+
+			if (d.locked and true or false) ~= s.lk and d.setLocked then
+				d:setLocked(s.lk)
+			end
+		end
+	end
+end)
+
+-- Client rules --------------------------------------------------------------------------------------------
+
+local origFinish = G.game.finishLevel
+
+G.game.finishLevel = function(...)
+	if isClient() then
+		return
+	end
+
+	return origFinish(...)
+end
+
+local origSave = G.game.save
+
+G.game.save = function(...)
+	if isClient() then
+		COOP.log.info("saving is up to the host")
+
+		return
+	end
+
+	return origSave(...)
+end
+
+local worldClass = G.world
+
+if worldClass and worldClass.beginReset then
+	local origReset = worldClass.beginReset
+
+	worldClass.beginReset = function(self, ...)
+		if isClient() then
+			COOP.log.info("waiting for the host to reset")
+
+			return
+		end
+
+		return origReset(self, ...)
+	end
+end
+
+session.onState(function(state)
+	-- The host left mid-level: its world is gone, so the client's copy is meaningless.
+	if state == "offline" and game.worldObject and G.game.quitToMainMenu and sw.wasClientInLevel then
+		sw.wasClientInLevel = false
+		COOP.log.info("host left the game")
+		G.game.quitToMainMenu()
+	end
+end)
+
+function sw.tick(dt)
+	sw.wasClientInLevel = isClient()
+
+	if not online() or not session.isHost() then
+		return
+	end
+
+	sw.timer = sw.timer - dt
+	sw.fullTimer = sw.fullTimer - dt
+
+	if sw.timer <= 0 then
+		sw.timer = sw.DOOR_RATE
+
+		local full = sw.fullTimer <= 0
+
+		if full then
+			sw.fullTimer = sw.DOOR_FULL_EVERY
+		end
+
+		sendDoors(full)
+	end
+end

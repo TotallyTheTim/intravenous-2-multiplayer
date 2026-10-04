@@ -102,6 +102,11 @@ function transport.poll(onMessage, onConnect, onDisconnect)
 			end
 		end
 
+		-- A callback may have closed the connection (leave on disconnect).
+		if transport.enetHost ~= host then
+			return
+		end
+
 		event = host:service(0)
 	end
 end

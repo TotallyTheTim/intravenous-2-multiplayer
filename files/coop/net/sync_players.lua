@@ -121,7 +121,7 @@ end)
 
 -- Host-authoritative health. Host slot 1 is the client's slot 2 and vice versa.
 local function hpOf(p)
-	return p and { hp = p.health, dead = p.dead and true or false } or nil
+	return p and { hp = p.health, dead = p.dead and true or false, x = p.x, y = p.y } or nil
 end
 
 local function sendHP()
@@ -136,6 +136,8 @@ local function applyHP(p, h)
 	sp.applying = true
 
 	if h.dead and not p.dead then
+		-- A dead player stops streaming ps, so the corpse goes where the host says it fell.
+		p:setPos(h.x, h.y)
 		COOP.log.guard("net death", p._die, p, {})
 	elseif not p.dead and p.health ~= h.hp then
 		p.health = h.hp

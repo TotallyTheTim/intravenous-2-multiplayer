@@ -25,6 +25,7 @@ require("coop/net/transport")
 require("coop/net/session")
 require("coop/net/snapshot")
 require("coop/net/sync_players")
+require("coop/net/sync_npcs")
 require("coop/menu")
 require("coop/agent")
 
@@ -32,6 +33,7 @@ table.insert(COOP.frameFns, COOP.log.tick)
 table.insert(COOP.frameFns, COOP.net.session.tick)
 table.insert(COOP.frameFns, COOP.net.snapshot.tick)
 table.insert(COOP.frameFns, COOP.net.players.tick)
+table.insert(COOP.frameFns, COOP.net.npcs.tick)
 table.insert(COOP.frameFns, COOP.agent.tick)
 
 if not COOP.native then

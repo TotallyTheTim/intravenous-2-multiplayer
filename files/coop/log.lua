@@ -74,12 +74,12 @@ function log.status()
 			ammo = " ammo=" .. (ok and tostring(txt) or "?")
 		end
 
-		return string.format("%d,%d hp=%s%s%s", p.x or 0, p.y or 0, tostring(p.health), ammo, p.dead and " DEAD" or "")
+		return string.format("%d,%d hp=%s%s%s%s", p.x or 0, p.y or 0, tostring(p.health), ammo, p.dead and " DEAD" or "", p.inputEnabled and "" or " noinput")
 	end
 
 	local targeting = p2 and COOP.ai and COOP.ai.countTargeting(p2) or 0
 
-	return string.format("P1 %s | P2 %s tgt=%d [%s]", desc(p1), desc(p2), targeting, COOP.sources[2] and COOP.sources[2].name or "no input")
+	return string.format("P1 %s | P2 %s tgt=%d ts=%.2f [%s]", desc(p1), desc(p2), targeting, game.timescale or -1, COOP.sources[2] and COOP.sources[2].name or "no input")
 end
 
 local origFrameFinished = render.onFrameFinished

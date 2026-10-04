@@ -169,7 +169,17 @@ end
 local origUpdate = playerActor.update
 
 function playerActor.update(self, dt)
-	origUpdate(self, dt)
+	local src = self == game.playerActor and self.coopSlot ~= 1 and COOP.sources[self.coopSlot]
+
+	if src and not context.inSwap() then
+		-- A co-op player that took over as primary keeps its own controls; P1's keyboard/mouse left with P1.
+		context.run(self, CONTROLLER, function()
+			COOP.input.dispatch(src, self)
+			origUpdate(self, dt)
+		end)
+	else
+		origUpdate(self, dt)
+	end
 
 	if not players.ticking and self == game.playerActor and not context.inSwap() then
 		players.ticking = true
@@ -226,16 +236,29 @@ function playerActor._die(self, info)
 	end
 
 	actor._die(self)
+	-- playerActor._die zeroes these; without it pending regen keeps healing the corpse
+	self.health = 0
+	self.healthRegen = 0
 	self.inputState = false
 	self:removeTalkText()
 	self:clearAimCone()
 	self:setInputState(false)
+
+	-- Real dead state for the corpse pose, minus what assumes the run is over: the camera grab
+	-- (state instances are per actor) and the game.gameOver flag its onEntered sets.
+	local deadState = self:getStateObject(self.state.deadStateID)
+
+	deadState.handleCamera = function() end
+	self:setState(deadState)
+	game.gameOver = false
 	COOP.log.info("P" .. tostring(self.coopSlot or 1) .. " is down")
 
 	if self == game.playerActor then
 		self:purgeWeaponUI()
 		self:setCameraEnabled(false)
 		survivor:setCameraEnabled(true)
+		-- hurt-effect desaturation, aim and slow-mo would otherwise keep tracking the corpse
+		restoreSingletons(survivor, self)
 		game.setPlayerActor(survivor)
 		COOP.log.info("camera/HUD now follow P" .. tostring(survivor.coopSlot or 1))
 	end

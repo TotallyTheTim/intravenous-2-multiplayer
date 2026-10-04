@@ -79,15 +79,26 @@ function log.status()
 
 	local targeting = p2 and COOP.ai and COOP.ai.countTargeting(p2) or 0
 
-	return string.format("P1 %s | P2 %s tgt=%d ts=%.2f [%s]", desc(p1), desc(p2), targeting, game.timescale or -1, COOP.sources[2] and COOP.sources[2].name or "no input")
+	local net = COOP.net.session and COOP.net.session.status() or "offline"
+	local pid = COOP.agent and COOP.agent.pid and ("pid" .. COOP.agent.pid .. " ") or ""
+
+	return string.format("%s[%s] P1 %s | P2 %s tgt=%d ts=%.2f [%s]", pid, net, desc(p1), desc(p2), targeting, game.timescale or -1, COOP.sources[2] and COOP.sources[2].name or "no input")
 end
 
 local origFrameFinished = render.onFrameFinished
 
 log.drawCalls = 0
 
+-- love.draw runs every frame in menus and levels alike, so the mod's per-frame work (network, agent,
+-- title) hangs off it rather than off the player update.
 function render.onFrameFinished(self, ...)
 	log.drawCalls = log.drawCalls + 1
+
+	local dt = love.timer.getDelta()
+
+	for _, fn in ipairs(COOP.frameFns) do
+		log.guard("frame", fn, dt)
+	end
 
 	if log.visible then
 		log.guard("overlay", function()

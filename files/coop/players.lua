@@ -143,7 +143,6 @@ end
 
 -- Runs after the primary's own update (main_state only updates game.playerActor).
 local function tickOthers(dt)
-	COOP.log.tick(dt)
 	COOP.input.poll(dt)
 
 	if players.pendingSpawn and COOP.sources[2] and not P[2] and (game.levelTime or 0) > players.SPAWN_DELAY then

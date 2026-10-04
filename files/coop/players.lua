@@ -79,6 +79,7 @@ local function restoreSingletons(primary, extra)
 	playerActor.sloMo:removeEventHandler()
 	playerActor.sloMo:initEventHandler()
 	mouseVisibilityHandler:removeBlocker(extra)
+	playerActor.aimLineRenderer:onWeaponChanged(primary.weapon)
 	extra:setID("coop_player2")
 	primary:setID("player")
 end
@@ -149,6 +150,41 @@ function players.despawn(slot)
 	players.killHUD(p)
 	COOP.ai.onPlayerRemoved(p)
 	COOP.log.info("P" .. slot .. " removed")
+end
+
+-- The aim line (laser line + red hit dot) is one class-level renderer that follows whatever weapon or
+-- aim mode it was last told about. Calls made on behalf of the other player (inside a context swap) would
+-- hand it that player's weapon and hit position, so it jumps between bodies. Only the primary drives it.
+do
+	local renderer = playerActor.aimLineRenderer
+
+	for _, name in ipairs({ "setHitPosition", "onWeaponChanged", "onAimModeEntered", "onAimModeLeft", "verifyVisibility", "attemptShow", "hide", "update" }) do
+		local orig = renderer[name]
+
+		if orig then
+			renderer[name] = function(self, ...)
+				if context.inSwap() then
+					return
+				end
+
+				return orig(self, ...)
+			end
+		end
+	end
+end
+
+-- HUD prompts a state creates for the other player ("Drop body", key hints) would show on this screen.
+-- They stay hidden and out of the HUD controller, so showing the HUD later can't bring them back.
+local origAddHUD = game.addHUDElement
+
+function game.addHUDElement(el, ...)
+	if context.inSwap() then
+		COOP.log.guard("hide other's hud", el.hide, el)
+
+		return
+	end
+
+	return origAddHUD(el, ...)
 end
 
 -- Each player's HUD frame is created lazily (playerActor.verifyHUD) and catches global player events; a

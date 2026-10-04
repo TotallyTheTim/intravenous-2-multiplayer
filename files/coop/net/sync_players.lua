@@ -24,10 +24,16 @@ local context = COOP.context
 local P = COOP.players
 local CONTROLLER = inputService.INPUT_TYPES.CONTROLLER
 
+-- Every playerActor method the game's key binds / pad actions call (key_binds.lua, input_joystick.lua),
+-- except movement/aim (streamed), slow-mo (host world only) and selection-cycling UI.
 local ACTIONS = {
 	"handleFireKey", "handleFireKeyRelease", "handleAimKey", "handleAimKeyRelease",
-	"attemptReload", "attemptReloadRelease", "attemptMelee", "attemptSprintStart", "attemptSprintEnd",
-	"attemptSelectWeapon", "attemptProne",
+	"attemptReload", "attemptReloadRelease", "attemptMelee", "attemptMeleeRelease",
+	"attemptSprintStart", "attemptSprintEnd", "attemptSelectWeapon", "attemptProne",
+	"attemptClimb", "attemptClimbEnd", "handleWeaponHolster", "handleWeaponHolsterRelease",
+	"handleDropWeapon", "handleDropWeaponRelease", "handleDropArmor", "attemptSwitchFiremode",
+	"attemptEndSwitchFiremode", "attemptStartSwitchAmmo", "handleFinishSwitchAmmo", "attemptWhistle",
+	"attemptUnloadNearbyWeapons", "attemptNightvision", "handleNVGUseRelease", "attemptUseMic", "attemptUseMicEnd",
 }
 
 function sp.online()
@@ -113,7 +119,70 @@ for _, name in ipairs(ACTIONS) do
 	end
 end
 
+-- Interact keys: an object interaction goes out as "int" (sync_world); when there is none the press goes
+-- to the player's state instead (drop a carried body, cancel lockpicking, ...), which is sent here.
+local origInteract, origInteractTwo = playerActor.attemptInteract, playerActor.attemptInteractTwo
+
+local function localOnline(self)
+	return self == P[1] and self == game.playerActor and not context.inSwap() and sp.online()
+end
+
+function playerActor.attemptInteract(self, ...)
+	if not localOnline(self) then
+		return origInteract(self, ...)
+	end
+
+	if not self.inputEnabled then
+		return
+	end
+
+	if not objectSelector:attemptInteract(self) then
+		session.send({ t = "act", a = "stateInteract" }, true)
+		self.state:handleInteract()
+	end
+end
+
+function playerActor.attemptInteractTwo(self, ...)
+	if not localOnline(self) then
+		return origInteractTwo(self, ...)
+	end
+
+	if not self.inputEnabled then
+		return true
+	end
+
+	if playerActor.mousewheelObjectInteraction and objectSelector:attemptInteract(self, 2) then
+		return true
+	end
+
+	session.send({ t = "act", a = "stateInteractTwo" }, true)
+
+	if not self.state:handleInteractTwo() and inputService:isKeyboard() and not playerActor.mousewheelObjectInteraction then
+		objectSelector:cycleInteractionObject(-1, self)
+	end
+end
+
+local STATE_ACTIONS = {
+	stateInteract = function(r)
+		r.state:handleInteract()
+	end,
+	stateInteractTwo = function(r)
+		r.state:handleInteractTwo()
+	end,
+}
+
 session.on("act", function(msg)
+	local stateAction = STATE_ACTIONS[msg.a]
+	local r = P[2]
+
+	if stateAction then
+		if r and not r.dead then
+			context.run(r, CONTROLLER, stateAction, r)
+		end
+
+		return
+	end
+
 	local r = P[2]
 
 	if r and not r.dead and playerActor[msg.a] then

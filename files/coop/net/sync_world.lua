@@ -11,6 +11,10 @@
 
 local sw = {
 	DOOR_RATE = 0.1,
+	LOCAL_DOOR_RANGE = 96, -- client reports doors this close to its player
+	LOCAL_GRACE = 1, -- seconds the client keeps its own door change over the host's older state
+	known = setmetatable({}, { __mode = "k" }), -- client: door -> last state agreed with the host
+	localUntil = setmetatable({}, { __mode = "k" }),
 	DOOR_FULL_EVERY = 3,
 	timer = 0,
 	fullTimer = 0,
@@ -63,10 +67,15 @@ session.on("int", function(msg)
 
 	context.run(r, CONTROLLER, function()
 		local option = obj:getInteractOptions(r).options[msg.opt or 1]
+		local ok = option and (not option.actionCheck or option.actionCheck(obj, r))
 
-		if option and (not option.actionCheck or option.actionCheck(obj, r)) then
+		if ok then
 			option.interact(obj, r)
 			obj:postInteract(r)
+		end
+
+		if COOP.DEBUG then
+			COOP.log.info(string.format("int %s opt=%s -> %s, state %s", msg.id, tostring(msg.opt), option and (ok and "done" or "check failed") or "no option", tostring(r.state and r.state.id)))
 		end
 	end)
 end)
@@ -134,38 +143,96 @@ local function sendDoors(full)
 	end
 end
 
+local function applyDoor(d, s)
+	if s.k == "swing" and d.setPivot then
+		local a = s.a / 100
+
+		if math.abs(d.body:getAngle() - a) > 0.01 then
+			d.moving = false
+			d.angle = a
+			d:setPivot(a)
+		end
+	elseif s.k == "slide" then
+		local x, y = d.body:getPosition()
+
+		if math.abs(x - s.x) > 1 or math.abs(y - s.y) > 1 then
+			d.body:setPosition(s.x, s.y)
+			d:setPos(s.x, s.y)
+		end
+	elseif s.k == "garage" and (d.opened and true or false) ~= s.op and d.interact and P[2] then
+		-- Opened on the other side (by its player or an NPC); play the same open/close here.
+		context.run(P[2], CONTROLLER, d.interact, d, P[2])
+	end
+
+	if (d.locked and true or false) ~= s.lk and d.setLocked then
+		d:setLocked(s.lk)
+	end
+end
+
+local function validDoor(d)
+	return d and d.body and not d.body:isDestroyed() and d._isValid ~= false
+end
+
 session.on("doors", function(msg)
 	if not isClient() then
+		return
+	end
+
+	local now = love.timer.getTime()
+
+	for _, s in ipairs(msg.l) do
+		local d = game.getObjectByID(s.id)
+
+		-- A door this client just changed keeps its local state until the host has caught up.
+		if validDoor(d) and (sw.localUntil[d] or 0) < now then
+			applyDoor(d, s)
+			sw.known[d] = s
+		end
+	end
+end)
+
+-- Doors the client's own player changes (pushes open, unlocks by lockpicking, opens) would otherwise be
+-- reverted by the host's stream, because the host's copy of that player doesn't touch them the same way.
+-- The client reports changes to doors near its player; the host applies them and broadcasts as usual.
+local function sendLocalDoorChanges()
+	local p = P[1]
+
+	if not p or p.dead then
+		return
+	end
+
+	local now, r2, list = love.timer.getTime(), sw.LOCAL_DOOR_RANGE ^ 2, {}
+
+	for _, d in ipairs(allDoors()) do
+		if validDoor(d) and (d.x - p.x) ^ 2 + (d.y - p.y) ^ 2 < r2 then
+			local s, k = doorState(d), sw.known[d]
+
+			if not k then
+				sw.known[d] = s -- first sight: nothing changed yet
+			elseif k.a ~= s.a or k.x ~= s.x or k.y ~= s.y or k.op ~= s.op or k.lk ~= s.lk then
+				sw.known[d] = s
+				sw.localUntil[d] = now + sw.LOCAL_GRACE
+				s.id = d:getID()
+				list[#list + 1] = s
+			end
+		end
+	end
+
+	if #list > 0 then
+		session.send({ t = "cdoors", l = list }, true)
+	end
+end
+
+session.on("cdoors", function(msg)
+	if not session.isHost() then
 		return
 	end
 
 	for _, s in ipairs(msg.l) do
 		local d = game.getObjectByID(s.id)
 
-		if d and d.body and not d.body:isDestroyed() then
-			if s.k == "swing" and d.setPivot then
-				local a = s.a / 100
-
-				if math.abs(d.body:getAngle() - a) > 0.01 then
-					d.moving = false
-					d.angle = a
-					d:setPivot(a)
-				end
-			elseif s.k == "slide" then
-				local x, y = d.body:getPosition()
-
-				if math.abs(x - s.x) > 1 or math.abs(y - s.y) > 1 then
-					d.body:setPosition(s.x, s.y)
-					d:setPos(s.x, s.y)
-				end
-			elseif s.k == "garage" and (d.opened and true or false) ~= s.op and d.interact and P[2] then
-				-- An NPC or the host opened it on the host; play the same open/close here.
-				context.run(P[2], CONTROLLER, d.interact, d, P[2])
-			end
-
-			if (d.locked and true or false) ~= s.lk and d.setLocked then
-				d:setLocked(s.lk)
-			end
+		if validDoor(d) then
+			applyDoor(d, s)
 		end
 	end
 end)
@@ -291,11 +358,21 @@ function sw.tick(dt)
 		COOP.banner = nil
 	end
 
-	if not online() or not session.isHost() then
+	if not online() then
 		return
 	end
 
 	sw.timer = sw.timer - dt
+
+	if session.isClient() then
+		if sw.timer <= 0 then
+			sw.timer = sw.DOOR_RATE
+			sendLocalDoorChanges()
+		end
+
+		return
+	end
+
 	sw.fullTimer = sw.fullTimer - dt
 
 	if sw.timer <= 0 then

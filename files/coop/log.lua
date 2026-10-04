@@ -55,7 +55,7 @@ function log.tick(dt)
 
 	if titleTimer <= 0 then
 		titleTimer = 0.5
-		title(log.status() .. " | " .. tostring(log.lines[#log.lines]) .. " | errs=" .. log.errors .. " " .. tostring(log.lastError or ""))
+		title(log.status() .. " | " .. tostring(log.lines[#log.lines]) .. " | draws=" .. log.drawCalls .. " errs=" .. log.errors .. " " .. tostring(log.lastError or ""))
 	end
 end
 
@@ -77,12 +77,18 @@ function log.status()
 		return string.format("%d,%d hp=%s%s%s", p.x or 0, p.y or 0, tostring(p.health), ammo, p.dead and " DEAD" or "")
 	end
 
-	return string.format("P1 %s | P2 %s [%s]", desc(p1), desc(p2), COOP.sources[2] and COOP.sources[2].name or "no input")
+	local targeting = p2 and COOP.ai and COOP.ai.countTargeting(p2) or 0
+
+	return string.format("P1 %s | P2 %s tgt=%d [%s]", desc(p1), desc(p2), targeting, COOP.sources[2] and COOP.sources[2].name or "no input")
 end
 
 local origFrameFinished = render.onFrameFinished
 
+log.drawCalls = 0
+
 function render.onFrameFinished(self, ...)
+	log.drawCalls = log.drawCalls + 1
+
 	if log.visible then
 		log.guard("overlay", function()
 			local g = love.graphics
@@ -91,6 +97,12 @@ function render.onFrameFinished(self, ...)
 			g.origin()
 			g.setCanvas()
 			g.setShader()
+			g.setScissor()
+			g.setStencilTest()
+			g.setColorMask(true, true, true, true)
+			g.setBlendMode("alpha")
+			log.font = log.font or g.newFont(14)
+			g.setFont(log.font)
 
 			local y = 8
 

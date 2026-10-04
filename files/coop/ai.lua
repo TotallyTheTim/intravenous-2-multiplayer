@@ -56,3 +56,16 @@ function ai.onPlayerRemoved(p)
 		npc.singleEnemy = #npc.enemies == 1
 	end)
 end
+
+-- Debug: how many NPCs currently list p as an enemy.
+function ai.countTargeting(p)
+	local n = 0
+
+	eachNPC(function(npc)
+		if npc.enemiesMap[p:getID()] then
+			n = n + 1
+		end
+	end)
+
+	return n
+end

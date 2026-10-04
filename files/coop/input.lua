@@ -10,7 +10,6 @@ local input = {
 		"leftshoulder", "rightshoulder", "dpup", "dpdown", "dpleft", "dpright",
 	},
 	AIM_DEADZONE = 0.3,
-	JOIN_HOLD = 1.2,
 	-- P2's own copies of the joystickHandler state that the game reads globally.
 	claimed = {},
 }
@@ -209,12 +208,17 @@ function input.dispatch(src, p)
 	joystickHandler.actionDown, joystickHandler.axisValue = gameDown, gameAxis
 end
 
--- Pads claimed by a co-op slot must not drive the game's own (P1) controller path.
+local function inLevel()
+	return game.worldObject ~= nil and game.playerActor ~= nil
+end
+
+-- In a level every gamepad belongs to the co-op slots, never to the game's own (P1) controller path:
+-- keyboard and mouse are P1, pads are P2. Menus outside a level keep normal pad navigation.
 local function wrapPadCallback(field)
 	local orig = joystickHandler[field]
 
 	joystickHandler[field] = function(joy, ...)
-		if input.claimed[joy] then
+		if input.claimed[joy] or inLevel() then
 			return
 		end
 
@@ -222,7 +226,7 @@ local function wrapPadCallback(field)
 	end
 end
 
-for _, f in ipairs({ "love_gamepadaxis", "love_gamepadpressed", "love_gamepadreleased", "love_joystickhat" }) do
+for _, f in ipairs({ "love_gamepadaxis", "love_gamepadpressed", "love_gamepadreleased", "love_joystickaxis", "love_joystickhat" }) do
 	wrapPadCallback(f)
 end
 
@@ -231,8 +235,7 @@ if joystickHandler:getEnabled() then
 	joystickHandler:onInputEnabled()
 end
 
--- Per-frame housekeeping: hotkeys and pad join (hold Back on an unclaimed pad).
-local held = {}
+-- Per-frame housekeeping: hotkeys and pad join (any input on a pad makes it P2's).
 local keyWas = {}
 
 local function pressedOnce(key)
@@ -242,6 +245,22 @@ local function pressedOnce(key)
 	keyWas[key] = down
 
 	return fire
+end
+
+local function padActive(joy)
+	for _, b in ipairs(input.BUTTONS) do
+		if joy:isGamepadDown(b) then
+			return true
+		end
+	end
+
+	for _, a in ipairs(input.AXES) do
+		if math.abs(joy:getGamepadAxis(a)) > 0.5 then
+			return true
+		end
+	end
+
+	return false
 end
 
 function input.poll(dt)
@@ -271,24 +290,23 @@ function input.poll(dt)
 		end
 	end
 
-	if COOP.sources[2] then
+	-- A pad used in the menu became the game's active joystick and flipped P1 to controller mode.
+	if joystickHandler:getActiveJoystick() then
+		joystickHandler:removeActiveJoystick()
+	end
+
+	local src = COOP.sources[2]
+
+	if src and src.joy then
 		return
 	end
 
 	for _, joy in ipairs(love.joystick.getJoysticks()) do
-		if joy:isGamepad() and not input.claimed[joy] then
-			if joy:isGamepadDown("back") then
-				held[joy] = (held[joy] or 0) + dt
+		if joy:isGamepad() and not input.claimed[joy] and padActive(joy) then
+			-- Takes over from the F10 keyboard stand-in without respawning P2.
+			attach(2, gamepadSource(joy))
 
-				if held[joy] >= input.JOIN_HOLD then
-					held[joy] = nil
-					attach(2, gamepadSource(joy))
-
-					return
-				end
-			else
-				held[joy] = nil
-			end
+			return
 		end
 	end
 end

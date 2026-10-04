@@ -17,4 +17,4 @@ require("coop/ai")
 require("coop/camera")
 require("coop/debug")
 
-COOP.log.info("co-op " .. COOP.VERSION .. " loaded. F9 overlay, F10 toggle keyboard P2, hold Back on a pad to join")
+COOP.log.info("co-op " .. COOP.VERSION .. " loaded. F9 overlay, any gamepad joins as P2, F10 toggles keyboard P2")

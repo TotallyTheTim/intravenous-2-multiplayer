@@ -92,3 +92,66 @@ function debug.killPrimary()
 		p:_die({})
 	end
 end
+
+-- Automated scenario tests (mp_scenarios.py drives these through the agent bridge) -----------------------
+
+-- A key press through the game's real input pipeline, as if typed.
+function debug.press(key)
+	local G = COOP.native.G
+
+	G.love.keypressed(key, key, false)
+	G.love.keyreleased(key, key)
+end
+
+local function pstate(p)
+	if not p then
+		return "-"
+	end
+
+	return string.format("%s/%s/%s/hp%s/%s", p.dead and "dead" or "alive", tostring(p.state and p.state.id),
+		p.inputEnabled and "in" or "noin", tostring(p.health and math.floor(p.health)), tostring(p.maxHealth and math.floor(p.maxHealth)))
+end
+
+-- One line of facts for assertions: PROBE key=value ...
+function debug.probe(tag)
+	local G = COOP.native.G
+	local s = COOP.net.session
+	local cs = G.cutscene and G.cutscene.state and G.cutscene.state.cutscene
+	local p = game.playerActor
+	local fields = {
+		"tag=" .. tostring(tag),
+		"role=" .. tostring(s.role) .. ":" .. tostring(s.state),
+		"inlevel=" .. tostring(game.worldObject ~= nil),
+		"cs=" .. tostring(cs and cs.configID or "none"),
+		"dlg=" .. tostring(G.dialogueHandler and G.dialogueHandler:isActive() or false),
+		"primary=" .. tostring(p and (p.coopSlot or "?")),
+		"P1=" .. pstate(COOP.players[1]),
+		"P2=" .. pstate(COOP.players[2]),
+		"over=" .. tostring(G.game.gameOver),
+		"resetting=" .. tostring(game.worldObject and game.worldObject.isResetting or false),
+		"saving=" .. tostring(G.game.savingGame),
+		"finished=" .. tostring(game.worldObject and game.worldObject:getLevelFinished() or false),
+		"banner=" .. tostring(COOP.banner and COOP.banner:gsub("%s", "_") or "none"),
+		"errs=" .. COOP.log.errors,
+	}
+
+	local line = "PROBE " .. table.concat(fields, " ")
+
+	if COOP.agent and COOP.agent.pid then
+		pcall(G.love.filesystem.write, "probe_" .. COOP.agent.pid .. ".txt", line)
+	end
+end
+
+-- One step through a cutscene as a player would: answer the dialogue with 1, or confirm the loadout menu.
+function debug.advanceCutscene()
+	local G = COOP.native.G
+	local lsm = G.loadoutSelectionMenu
+
+	if lsm and lsm.loadoutFrame and lsm.loadoutFrame.kill then
+		lsm.loadoutFrame:kill()
+	elseif G.dialogueHandler and G.dialogueHandler:isActive() then
+		-- 1 picks the answer, space continues the text (what a player mashes through dialogue).
+		debug.press("1")
+		debug.press("space")
+	end
+end

@@ -211,6 +211,8 @@ local function sendHP()
 	session.send({ t = "hp", host = hpOf(P[1]), client = hpOf(P[2]) }, true)
 end
 
+sp.sendHP = sendHP
+
 local function applyHP(p, h)
 	if not p or not h then
 		return

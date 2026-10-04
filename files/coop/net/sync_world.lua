@@ -299,6 +299,119 @@ session.onState(function(state)
 	end
 end)
 
+-- Cutscenes come from the host only. A client's own trigger would fire in its copy of the world, maybe while
+-- its player is dead and the camera follows the host's avatar, and the cutscene would then take over that
+-- avatar. Instead the host revives everyone, sends that revive first, then names the cutscene; the client
+-- plays it with its own (alive) player. All starts go through cutscene.state:start (triggers and the
+-- start_cutscene action alike).
+do
+	local cstate = cutscene.state
+	local origCsStart = cstate.start
+
+	cstate.start = function(self, id, ...)
+		if isClient() and not sw.applyingCutscene then
+			COOP.log.info("cutscene " .. tostring(id) .. ": local trigger ignored, the host starts cutscenes")
+
+			return
+		end
+
+		if session.isHost() and online() then
+			COOP.players.api.reviveAll()
+			COOP.net.players.sendHP() -- same reliable channel, so the revive arrives before the cutscene
+			session.send({ t = "cs", id = id }, true)
+		end
+
+		return origCsStart(self, id, ...)
+	end
+
+	session.on("cs", function(msg)
+		if isClient() then
+			sw.applyingCutscene = true
+			COOP.log.guard("cutscene " .. tostring(msg.id), cstate.start, cstate, msg.id)
+			sw.applyingCutscene = false
+		end
+	end)
+end
+
+-- Cutscene pacing. Both sides play the host's cutscene, each at its own pace (dialogue, loadout menu).
+-- Whoever is done first waits - input off, banner - until the other is done too, so both continue
+-- together and nobody wanders off while the other is still talking. While a cutscene runs on either
+-- side nobody takes damage (the host decides damage), so a cutscene can't be lost or be a death trap.
+local WAIT_TEXT = "Waiting for your friend to finish the cutscene"
+
+session.on("csstate", function(msg)
+	sw.remoteCs = msg.on and true or false
+end)
+
+function sw.anyCutscene()
+	return online() and (sw.localCs or sw.remoteCs) and true or false
+end
+
+local function paceCutscenes()
+	local nowCs = cutscene.state:getCutscene() ~= nil
+
+	if nowCs ~= sw.localCs then
+		sw.localCs = nowCs
+		session.send({ t = "csstate", on = nowCs }, true)
+	end
+
+	local p = P[1]
+	local wait = not nowCs and sw.remoteCs and p and not p.dead and p == game.playerActor
+
+	if wait and not sw.waiting then
+		sw.waiting = true
+		p:resetMoveState()
+		p:setInputState(false)
+		COOP.banner = WAIT_TEXT
+	elseif not wait and sw.waiting then
+		sw.waiting = false
+
+		if p and not p.dead then
+			p:setInputState(true)
+		end
+
+		if COOP.banner == WAIT_TEXT then
+			COOP.banner = nil
+		end
+	end
+end
+
+local origTakeDamageCs = playerActor.takeDamage
+
+function playerActor.takeDamage(self, ...)
+	if sw.anyCutscene() and P.api.isCoopPlayer(self) then
+		return
+	end
+
+	return origTakeDamageCs(self, ...)
+end
+
+-- Loadouts picked in a cutscene's loadout menu (or anywhere): the other side's copy of that player gets
+-- the same weapons/ammo/armor.
+events:addFunctionReceiver(sw, function()
+	local p = P[1]
+
+	if online() and p then
+		local carry = {}
+
+		COOP.log.guard("loadout save", p.saveInterLevelData, p, carry)
+		session.send({ t = "loadout", data = carry }, true)
+	end
+end, G.loadoutSelectionMenu.EVENTS.MENU_CLOSED)
+
+session.on("loadout", function(msg)
+	local r = P[2]
+
+	if r and not r.dead and msg.data then
+		context.run(r, CONTROLLER, function()
+			r:removeWeapons()
+			r:clearAmmo()
+			r:loadInterLevelData(msg.data)
+		end)
+		COOP.log.info("other player's loadout updated")
+	end
+end)
+
 -- Level end: the host moves on (scoreboard, next level); the client's copy is frozen until the next
 -- snapshot arrives, so say so.
 events:addFunctionReceiver(sw, function()
@@ -379,8 +492,25 @@ function sw.tick(dt)
 	end
 
 	if not online() then
+		sw.localCs, sw.remoteCs = false, false
+
+		-- The other player left while we waited for them: let go.
+		if sw.waiting then
+			sw.waiting = false
+
+			if P[1] and not P[1].dead then
+				P[1]:setInputState(true)
+			end
+
+			if COOP.banner == WAIT_TEXT then
+				COOP.banner = nil
+			end
+		end
+
 		return
 	end
+
+	paceCutscenes()
 
 	sw.timer = sw.timer - dt
 

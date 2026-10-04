@@ -129,7 +129,7 @@ function snapshot.send()
 	local carry = {} -- host P1's loadout for the avatar the client spawns
 
 	COOP.log.guard("host carry", COOP.players[1].saveInterLevelData, COOP.players[1], carry)
-	session.send({ t = "snapshot", data = data, carry = carry }, true)
+	session.send({ t = "snapshot", data = data, carry = carry, cs = cutscene.state:getCutscene() ~= nil }, true)
 	-- Until the client reports it loaded this world, its state updates describe the old one.
 	COOP.net.players.awaitingLoad = true
 	COOP.net.players.remote = nil
@@ -152,7 +152,11 @@ function snapshot.tick(dt)
 		return
 	end
 
-	if snapshot.dirty and COOP.players[2] and game.worldObject and (game.levelTime or 0) > snapshot.MIN_LEVEL_TIME then
+	-- Never ship a world in game over or mid-reset; the reset itself marks the snapshot dirty again.
+	local p1 = COOP.players[1]
+	local over = (p1 and p1.dead) or game.worldObject and game.worldObject.isResetting
+
+	if snapshot.dirty and not over and COOP.players[2] and game.worldObject and (game.levelTime or 0) > snapshot.MIN_LEVEL_TIME then
 		snapshot.dirty = false
 		snapshot.send()
 	end
@@ -193,6 +197,8 @@ session.on("snapshot", function(msg)
 	local fs = G.love.filesystem
 
 	COOP.net.players.hostCarry = msg.carry
+	COOP.net.world.remoteCs = msg.cs and true or false
+	COOP.net.world.localCs = false
 	fs.write(snapshot.JOIN_FILE, msg.data)
 	snapshot.loading = true
 	COOP.log.info(string.format("net: loading host world (%d KB)", math.floor(#msg.data / 1024)))

@@ -67,9 +67,17 @@ function E.rtt()
 	return E.peer and E.peer:round_trip_time() or nil
 end
 
+-- service() raises on socket errors, e.g. Windows' ICMP "connection reset" from a peer that restarted.
+-- Harmless: skip this frame's pump.
+local function service(host)
+	local ok, event = pcall(host.service, host, 0)
+
+	return ok and event or nil
+end
+
 function E.poll(onData, onConnect, onDisconnect)
 	local host = E.host
-	local event = host and host:service(0)
+	local event = host and service(host)
 
 	while event do
 		if event.type == "connect" then
@@ -94,7 +102,7 @@ function E.poll(onData, onConnect, onDisconnect)
 			return
 		end
 
-		event = host:service(0)
+		event = service(host)
 	end
 end
 

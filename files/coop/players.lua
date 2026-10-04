@@ -304,6 +304,12 @@ end
 local origUpdate = playerActor.update
 
 function playerActor.update(self, dt)
+	-- A weapon dropped on death keeps being referenced after a revive/reset in some paths; the game then
+	-- indexes weapon.owner every frame (and crashes on menu close). Give it back to its holder.
+	if self.weapon and self.weapon.owner == nil and players.isCoopPlayer(self) and self.weapon.setOwner then
+		self.weapon:setOwner(self)
+	end
+
 	local src = self == game.playerActor and players.survivorSource()
 
 	if src and not context.inSwap() then
@@ -389,10 +395,19 @@ function players.revive(p, x, y)
 
 	data.dead = false
 	data.x, data.y = x or p.x, y or p.y
+	-- The save holds the current state, player_dead: loading it would put the "revived" player straight
+	-- back into it (and player_dead.onEntered sets game.gameOver, which blocks dialogue and input).
+	data.state = nil
 	players.reviving = true
 	context.run(p, CONTROLLER, p.reset, p, data)
 	p.dead = false
 	p.health = p.maxHealth or p.health
+
+	if p.state and p.state.DEAD then
+		p:setState(p:getStateObject(p.startState))
+	end
+
+	game.gameOver = false
 
 	if p == P[1] and game.playerActor ~= p then
 		local other = game.playerActor

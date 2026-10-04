@@ -8,8 +8,15 @@ local log = {
 }
 COOP.log = log
 
+-- Mirror the latest line into the window title: readable from outside the game (automation, crashes
+-- in the overlay itself).
+local function title(line)
+	pcall(love.window.setTitle, "Intravenous 2 [coop] " .. line)
+end
+
 local function push(prefix, msg)
 	table.insert(log.lines, prefix .. tostring(msg))
+	title(prefix .. tostring(msg))
 
 	while #log.lines > log.max do
 		table.remove(log.lines, 1)
@@ -37,6 +44,18 @@ function log.guard(where, fn, ...)
 	end
 
 	return a, b, c
+end
+
+local titleTimer = 0
+
+-- Called from the per-frame tick: keeps the window title on the live status line.
+function log.tick(dt)
+	titleTimer = titleTimer - dt
+
+	if titleTimer <= 0 then
+		titleTimer = 0.5
+		title(log.status() .. " | " .. tostring(log.lines[#log.lines]) .. " | errs=" .. log.errors)
+	end
 end
 
 function log.status()

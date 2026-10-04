@@ -3,7 +3,7 @@
 -- F8: kill P1 (tests the death handover to P2).
 
 local debug = {
-	TELEPORT_DISTANCE = 140,
+	TELEPORT_DISTANCE = 90,
 }
 COOP.debug = debug
 
@@ -11,7 +11,7 @@ local function nearestEnemy(p)
 	local best, bestDist
 
 	for _, npc in ipairs(game.worldObject:getNPCs()) do
-		if npc.ENEMY and not npc:isDead() and npc.passesEnemyFilter and npc:passesEnemyFilter(p) then
+		if npc.ENEMY and not npc:isDead() and not npc.unconscious and npc.passesEnemyFilter and npc:passesEnemyFilter(p) then
 			local dx, dy = npc.x - p.x, npc.y - p.y
 			local d = dx * dx + dy * dy
 
@@ -39,17 +39,15 @@ function debug.teleportToEnemy()
 		return
 	end
 
-	-- Approach from the side we're on, so we tend to land in the same open space.
-	local dx, dy = p1.x - npc.x, p1.y - npc.y
-	local len = math.max(1, math.sqrt(dx * dx + dy * dy))
-	local nx, ny = dx / len, dy / len
-	local x, y = npc.x + nx * debug.TELEPORT_DISTANCE, npc.y + ny * debug.TELEPORT_DISTANCE
-
-	p1:setPos(p1:adjustSpawnPosition(x, y))
+	-- Put P2 in the enemy's line of sight, P1 further back on the same line.
+	local a = npc.viewAngleRad or 0
+	local fx, fy = math.cos(a), math.sin(a)
 
 	if p2 then
-		p2:setPos(p2:adjustSpawnPosition(x - ny * 32, y + nx * 32))
+		p2:setPos(p2:adjustSpawnPosition(npc.x + fx * debug.TELEPORT_DISTANCE, npc.y + fy * debug.TELEPORT_DISTANCE))
 	end
+
+	p1:setPos(p1:adjustSpawnPosition(npc.x + fx * debug.TELEPORT_DISTANCE * 2, npc.y + fy * debug.TELEPORT_DISTANCE * 2))
 
 	COOP.log.info(string.format("debug: teleported near %s at %d,%d", tostring(npc.class), npc.x, npc.y))
 end

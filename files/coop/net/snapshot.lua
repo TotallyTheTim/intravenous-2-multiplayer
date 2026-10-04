@@ -175,7 +175,8 @@ end, game.EVENTS.RESET_FINISHED)
 
 -- A level (re)load on the host: the client needs the new world.
 events:addFunctionReceiver(snapshot, function(_, p)
-	if session.isHost() and p ~= COOP.players[2] then -- P2 as new primary = death handover, same world
+	-- P2 as new primary = death handover; P1 back as primary after a revive. Same world either way.
+	if session.isHost() and p ~= COOP.players[2] and not COOP.players.api.reviving then
 		snapshot.dirty = true
 	end
 end, game.EVENTS.PLAYER_SET)

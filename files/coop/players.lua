@@ -215,8 +215,28 @@ function players.killHUD(p)
 	p.hudFrame = nil
 end
 
+-- Players don't collide with each other (they still do with everything else): story cutscenes snap "the
+-- player" onto fixed spots and could wedge both into one seat. Box2D: fixtures sharing a negative group
+-- index never collide. Re-applied every frame because the game resets filter data on some state changes.
+-- Roadmap (low prio): restore player-player collision outside cutscenes.
+players.NO_COLLIDE_GROUP = -21
+
+local function noPlayerCollision()
+	for _, p in ipairs(players.all()) do
+		if p.body and not p.body:isDestroyed() then
+			for _, f in ipairs(p.body:getFixtures()) do
+				if f:getGroupIndex() ~= players.NO_COLLIDE_GROUP then
+					f:setGroupIndex(players.NO_COLLIDE_GROUP)
+				end
+			end
+		end
+	end
+end
+
 -- Runs after the primary's own update (main_state only updates game.playerActor).
 local function tickOthers(dt)
+	noPlayerCollision()
+
 	COOP.input.poll(dt)
 
 	if players.pendingSpawn and COOP.sources[2] and not P[2] and (game.levelTime or 0) > players.SPAWN_DELAY then
@@ -340,6 +360,76 @@ function objectSelector.attemptInteract(self, p, ...)
 	end
 
 	return origAttemptInteract(self, p, ...)
+end
+
+-- Revive a dead co-op player from its own save data (alive, next to the survivor). playerActor.reset is
+-- what "reset to last save" uses; health comes back full. P1 takes the primary back after a handover.
+function players.revive(p, x, y)
+	if not p or not p.dead then
+		return
+	end
+
+	local data = context.run(p, CONTROLLER, p.save, p)
+
+	if not data then
+		return
+	end
+
+	data.dead = false
+	data.x, data.y = x or p.x, y or p.y
+	players.reviving = true
+	context.run(p, CONTROLLER, p.reset, p, data)
+	p.dead = false
+	p.health = p.maxHealth or p.health
+
+	if p == P[1] and game.playerActor ~= p then
+		local other = game.playerActor
+
+		other:setCameraEnabled(false)
+		p:setCameraEnabled(true)
+		restoreSingletons(p, other)
+		game.setPlayerActor(p)
+	elseif p ~= game.playerActor then
+		p:setCameraEnabled(false)
+	end
+
+	players.reviving = false
+	COOP.ai.onPlayerAdded(p)
+	COOP.log.info("P" .. tostring(p.coopSlot or 1) .. " revived")
+end
+
+-- Dead players come back next to a living one (cutscene starts, level end). Host/offline only; the client
+-- follows the host's health messages.
+function players.reviveAll()
+	if COOP.net.session.isClient() then
+		return
+	end
+
+	local alive = players.alive()[1]
+
+	if not alive then
+		return
+	end
+
+	for _, p in ipairs(players.all()) do
+		if p.dead then
+			local x, y = p:adjustSpawnPosition(alive.x + players.SPAWN_OFFSET, alive.y)
+
+			COOP.log.guard("revive", players.revive, p, x, y)
+		end
+	end
+end
+
+-- A cutscene acts on game.playerActor (input off, reset, snaps): it has to be P1, alive. Starting one with a
+-- teammate dead used to leave that player half dead after it ended; now the cutscene is the respawn point.
+do
+	local origStart = cutscene.start
+
+	cutscene.start = function(self, ...)
+		COOP.log.guard("cutscene revive", players.reviveAll)
+
+		return origStart(self, ...)
+	end
 end
 
 -- Death: the game only knows "the player died → game over". While another player is alive, a dying

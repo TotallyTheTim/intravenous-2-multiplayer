@@ -29,7 +29,8 @@ Join:  start the game, Multiplayer > Join friend, pick the host from the list (i
 Good to know
 ------------
 - The host's game is the real one: enemies, damage, deaths, doors, saving and level changes follow the host.
-- If you die, you watch your friend; if both die, the host resets and you rejoin automatically.
+- If you die, you watch your friend. A cutscene or the level exit brings you back next to them.
+- If both die, the host resets and you rejoin automatically.
 - Only the host can save. Reset, quickload and the next level are the host's call; the joiner follows.
 - Leaving: Multiplayer > Leave. If the host quits, the joiner returns to the main menu.
 
@@ -37,7 +38,7 @@ Troubleshooting
 ---------------
 - No "Multiplayer" button: check the folder layout above (mods\coop\files\main.lua).
 - Friend not in the Join list: they must be hosting and show as "In-Game: Intravenous 2" in Steam.
-- F9 shows a debug overlay with connection status and errors; include a screenshot of it in bug reports.
+- F8 shows a debug overlay with connection status and errors; include a screenshot of it in bug reports.
 
 Credits
 -------

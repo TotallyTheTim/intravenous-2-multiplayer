@@ -3,7 +3,7 @@
 local log = {
 	lines = {},
 	max = 14,
-	visible = COOP.DEBUG, -- F9 toggles; release builds start without the debug overlay
+	visible = COOP.DEBUG, -- F8 toggles; release builds start without the debug overlay
 	errors = 0,
 }
 COOP.log = log

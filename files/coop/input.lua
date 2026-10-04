@@ -266,7 +266,7 @@ local function padActive(joy)
 end
 
 function input.poll(dt)
-	if pressedOnce("f9") then
+	if pressedOnce("f8") then
 		COOP.log.visible = not COOP.log.visible
 	end
 
@@ -279,7 +279,7 @@ function input.poll(dt)
 			COOP.log.guard("debug interactable", COOP.debug.teleportToInteractable)
 		end
 
-		if pressedOnce("f8") then
+		if pressedOnce("f6") then
 			COOP.log.guard("debug kill", COOP.debug.killPrimary)
 		end
 	end

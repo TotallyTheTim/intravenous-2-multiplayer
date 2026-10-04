@@ -221,6 +221,8 @@ local function applyHP(p, h)
 		-- A dead player stops streaming ps, so the corpse goes where the host says it fell.
 		p:setPos(h.x, h.y)
 		COOP.log.guard("net death", p._die, p, {})
+	elseif not h.dead and p.dead then
+		COOP.log.guard("net revive", P.api.revive, p, h.x, h.y)
 	elseif not p.dead and p.health ~= h.hp then
 		p.health = h.hp
 	end

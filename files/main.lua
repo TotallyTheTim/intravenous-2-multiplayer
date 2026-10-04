@@ -3,8 +3,8 @@
 -- here and shares state through the COOP global (mod files share one env table).
 
 COOP = {
-	VERSION = "0.2.4",
-	DEBUG = true, -- test build: agent bridge, overlay, F7/F8/F11 helpers, localhost menu (package.py sets false)
+	VERSION = "0.2.5",
+	DEBUG = true, -- test build: agent bridge, overlay, F6/F7/F11 helpers, localhost menu (package.py sets false)
 	players = {},      -- slot -> playerActor; slot 1 is always the game's own player
 	sources = {},      -- slot -> input source
 	net = {},
@@ -48,4 +48,4 @@ if not COOP.native then
 	COOP.log.error("net boot failed: online play unavailable")
 end
 
-COOP.log.info("co-op " .. COOP.VERSION .. " loaded. Multiplayer is in the main menu; F9 debug overlay")
+COOP.log.info("co-op " .. COOP.VERSION .. " loaded. Multiplayer is in the main menu; F8 debug overlay")

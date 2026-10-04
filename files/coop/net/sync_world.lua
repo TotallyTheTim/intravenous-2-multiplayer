@@ -246,19 +246,32 @@ G.game.finishLevel = function(...)
 		return
 	end
 
+	-- Everyone leaves the level alive: the next level is built from the primary's data, which must be P1's.
+	COOP.players.api.reviveAll()
+
 	return origFinish(...)
 end
 
 local origSave = G.game.save
 
+-- A client save runs the game's whole save flow (beginSaving took the input handler and set savingGame;
+-- game.save gives them back) but never reaches the disk: saves are the host's.
 G.game.save = function(...)
-	if isClient() then
-		COOP.log.info("saving is up to the host")
-
-		return
+	if not isClient() then
+		return origSave(...)
 	end
 
-	return origSave(...)
+	local channel = G.game.GAME_SAVE_IN_CHANNEL
+
+	G.game.GAME_SAVE_IN_CHANNEL = { push = function() end }
+
+	local ok, err = pcall(origSave, ...)
+
+	G.game.GAME_SAVE_IN_CHANNEL = channel
+
+	if not ok then
+		COOP.log.error("client save flow: " .. tostring(err))
+	end
 end
 
 local worldClass = G.world

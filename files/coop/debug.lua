@@ -1,6 +1,6 @@
 -- Test helpers for automated verification. Off unless COOP.DEBUG is set in main.lua.
 -- F7: P2 to nearest interactable. F11: move both players next to the nearest living hostile NPC (to test enemy targeting / death).
--- F8: kill P1 (tests the death handover to P2).
+-- F6: kill P1 (tests the death handover to P2).
 
 local debug = {
 	TELEPORT_DISTANCE = 90,

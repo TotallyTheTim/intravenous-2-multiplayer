@@ -1,0 +1,282 @@
+-- Spawning, ticking and death handling for the extra player.
+-- Slot numbers are stable (slot 1 = the game's own player, keyboard/mouse; slot 2 = co-op). The
+-- "primary" is whichever player currently is game.playerActor: camera, HUD and fog of war follow it.
+
+local players = {
+	SPAWN_DELAY = 0.5, -- level seconds; P1 is moved onto its spawn point after setupPlayer
+	SPAWN_OFFSET = 32,
+	pendingSpawn = false,
+	ticking = false,
+}
+COOP.players.api = players -- COOP.players doubles as the slot table; keep functions off the array part
+COOP.players.onSourceAttached = function(slot)
+	players.pendingSpawn = true
+end
+COOP.players.onSourceDetached = function(slot)
+	players.despawn(slot)
+end
+
+local P = COOP.players
+local context = COOP.context
+local CONTROLLER = inputService.INPUT_TYPES.CONTROLLER
+
+local function alive(p)
+	return p and not p.dead and p._isValid ~= false
+end
+
+function players.primary()
+	return game.playerActor
+end
+
+function players.others()
+	local list = {}
+
+	for slot = 1, 2 do
+		local p = P[slot]
+
+		if p and p ~= game.playerActor then
+			list[#list + 1] = p
+		end
+	end
+
+	return list
+end
+
+function players.all()
+	local list = {}
+
+	for slot = 1, 2 do
+		if P[slot] then
+			list[#list + 1] = P[slot]
+		end
+	end
+
+	return list
+end
+
+function players.alive()
+	local list = {}
+
+	for _, p in ipairs(players.all()) do
+		if alive(p) then
+			list[#list + 1] = p
+		end
+	end
+
+	return list
+end
+
+function players.isCoopPlayer(p)
+	return p ~= nil and (p == P[1] or p == P[2])
+end
+
+-- playerActor.init binds several class-level singletons to the instance being built and claims the
+-- "player" object ID. Give them back to the primary.
+local function restoreSingletons(primary, extra)
+	playerActor.aimData:setPlayer(primary)
+	playerActor.hurtEffectState:setPlayerObject(primary)
+	playerActor.sloMo.playerObj = primary
+	playerActor.sloMo:removeEventHandler()
+	playerActor.sloMo:initEventHandler()
+	mouseVisibilityHandler:removeBlocker(extra)
+	extra:setID("coop_player2")
+	primary:setID("player")
+end
+
+function players.spawn(slot)
+	local p1 = game.playerActor
+
+	if not p1 or P[slot] or not game.worldObject then
+		return
+	end
+
+	local p2 = context.run(p1, nil, playerActor.new)
+
+	if not p2 then
+		return
+	end
+
+	restoreSingletons(p1, p2)
+
+	local x, y = p1:getPos()
+
+	p2:setPos(p2:adjustSpawnPosition(x + players.SPAWN_OFFSET, y))
+	p2:setCameraEnabled(false)
+	p2.coopSlot = slot
+	P[slot] = p2
+
+	-- Same loadout: the game's own between-level carry-over data (weapons, ammo, gear).
+	local carry = {}
+
+	COOP.log.guard("save loadout", p1.saveInterLevelData, p1, carry)
+	context.run(p2, CONTROLLER, function()
+		p2:loadInterLevelData(carry)
+		p2:setInputState(true)
+	end)
+
+	COOP.ai.onPlayerAdded(p2)
+	COOP.log.info(string.format("P%d spawned at %d,%d with %d weapons", slot, p2.x, p2.y, #p2.weapons))
+end
+
+function players.despawn(slot)
+	local p = P[slot]
+
+	if not p then
+		return
+	end
+
+	P[slot] = nil
+
+	if p == game.playerActor then
+		-- The co-op player had taken over after P1 died; nothing safe to fall back to mid-level.
+		return
+	end
+
+	context.run(p, CONTROLLER, function()
+		p:setInputState(false)
+		p:remove()
+	end)
+	events:removeDirectReceiver(p, playerActor.CATCHABLE_EVENTS)
+	COOP.ai.onPlayerRemoved(p)
+	COOP.log.info("P" .. slot .. " removed")
+end
+
+-- Runs after the primary's own update (main_state only updates game.playerActor).
+local function tickOthers(dt)
+	COOP.input.poll(dt)
+
+	if players.pendingSpawn and COOP.sources[2] and not P[2] and (game.levelTime or 0) > players.SPAWN_DELAY then
+		players.pendingSpawn = false
+		players.spawn(2)
+	end
+
+	for _, p in ipairs(players.others()) do
+		local src = COOP.sources[p.coopSlot]
+
+		context.run(p, CONTROLLER, function()
+			if src and alive(p) then
+				COOP.input.dispatch(src, p)
+				COOP.camera.constrain(p)
+			end
+
+			p:preUpdate()
+			p:update(dt)
+		end)
+	end
+end
+
+local origUpdate = playerActor.update
+
+function playerActor.update(self, dt)
+	origUpdate(self, dt)
+
+	if not players.ticking and self == game.playerActor and not context.inSwap() then
+		players.ticking = true
+		COOP.log.guard("tick", tickOthers, dt)
+		players.ticking = false
+	end
+end
+
+local origFinalize = playerActor.finalizeVisibility
+
+function playerActor.finalizeVisibility(self, ...)
+	local r = origFinalize(self, ...)
+
+	if self == game.playerActor and not context.inSwap() then
+		for _, p in ipairs(players.others()) do
+			context.run(p, CONTROLLER, origFinalize, p)
+		end
+	end
+
+	return r
+end
+
+-- Only the primary drives the shared interaction selector; otherwise P2's update would steal P1's
+-- highlighted door/item every frame. (P2 interaction is a later milestone.)
+local origSelectorUpdate = objectSelector.update
+
+function objectSelector.update(self, actorObj, ...)
+	if actorObj ~= nil and players.isCoopPlayer(actorObj) and context.inSwap() then
+		return
+	end
+
+	return origSelectorUpdate(self, actorObj, ...)
+end
+
+-- Death: the game only knows "the player died → game over". While another player is alive, a dying
+-- player gets a quiet death; if that was the primary, the survivor becomes game.playerActor.
+local origDie = playerActor._die
+
+function playerActor._die(self, info)
+	if self.dead or not players.isCoopPlayer(self) then
+		return origDie(self, info)
+	end
+
+	local survivor
+
+	for _, p in ipairs(players.alive()) do
+		if p ~= self then
+			survivor = p
+		end
+	end
+
+	if not survivor then
+		return origDie(self, info)
+	end
+
+	actor._die(self)
+	self.inputState = false
+	self:removeTalkText()
+	self:clearAimCone()
+	self:setInputState(false)
+	COOP.log.info("P" .. tostring(self.coopSlot or 1) .. " is down")
+
+	if self == game.playerActor then
+		self:purgeWeaponUI()
+		self:setCameraEnabled(false)
+		survivor:setCameraEnabled(true)
+		game.setPlayerActor(survivor)
+		COOP.log.info("camera/HUD now follow P" .. tostring(survivor.coopSlot or 1))
+	end
+end
+
+-- Level lifecycle. PLAYER_SET also fires for our own death handover, so track the primary here.
+events:addFunctionReceiver(players, function(_, p)
+	local handover = players.isCoopPlayer(p) and P[1] and P[2]
+
+	players.primaryActor = p
+
+	if handover then
+		return
+	end
+
+	P[1] = p
+	p.coopSlot = 1
+
+	if COOP.sources[2] then
+		players.pendingSpawn = true
+	end
+end, game.EVENTS.PLAYER_SET)
+
+-- The game removes only its primary; remove whichever co-op player it didn't know about.
+events:addFunctionReceiver(players, function()
+	local removed = players.primaryActor
+
+	for slot = 2, 1, -1 do
+		local p = P[slot]
+
+		if p and p ~= removed then
+			context.run(p, CONTROLLER, function()
+				p:setInputState(false)
+				p:remove()
+			end)
+			events:removeDirectReceiver(p, playerActor.CATCHABLE_EVENTS)
+			COOP.ai.onPlayerRemoved(p)
+		end
+
+		P[slot] = nil
+	end
+
+	players.primaryActor = nil
+	players.pendingSpawn = COOP.sources[2] ~= nil
+end, game.EVENTS.PLAYER_REMOVED)

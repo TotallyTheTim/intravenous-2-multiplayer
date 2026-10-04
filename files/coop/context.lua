@@ -1,0 +1,40 @@
+-- The game reads `game.playerActor` in ~450 places (input, HUD, weapons, objectives). Instead of patching
+-- those, anything done on behalf of a non-primary player runs with game.playerActor temporarily pointing
+-- at that player. The input type is swapped raw (no setInputType) so no INPUT_TYPE_CHANGED event fires
+-- and P1's HUD prompts don't flip to controller glyphs.
+
+local context = {
+	depth = 0,
+}
+COOP.context = context
+
+function context.run(p, inputType, fn, ...)
+	local prevPlayer = game.playerActor
+	local prevType, prevKb = inputService.inputType, inputService._isKeyboard
+
+	game.playerActor = p
+	context.depth = context.depth + 1
+
+	if inputType then
+		inputService.inputType = inputType
+		inputService._isKeyboard = inputType == inputService.INPUT_TYPES.KEYBOARD
+	end
+
+	local ok, a, b, c = pcall(fn, ...)
+
+	context.depth = context.depth - 1
+	game.playerActor = prevPlayer
+	inputService.inputType, inputService._isKeyboard = prevType, prevKb
+
+	if not ok then
+		COOP.log.error("ctx: " .. tostring(a))
+
+		return nil
+	end
+
+	return a, b, c
+end
+
+function context.inSwap()
+	return context.depth > 0
+end

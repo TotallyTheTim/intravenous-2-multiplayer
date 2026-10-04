@@ -1,0 +1,93 @@
+-- print() is a no-op outside DEBUG_MODE and mods get no filesystem, so the overlay is the only log.
+
+local log = {
+	lines = {},
+	max = 14,
+	visible = true,
+	errors = 0,
+}
+COOP.log = log
+
+local function push(prefix, msg)
+	table.insert(log.lines, prefix .. tostring(msg))
+
+	while #log.lines > log.max do
+		table.remove(log.lines, 1)
+	end
+end
+
+function log.info(msg)
+	push("", msg)
+end
+
+function log.error(msg)
+	log.errors = log.errors + 1
+	log.visible = true
+	push("ERR ", msg)
+end
+
+-- Every hook body runs through this so a mod bug degrades to an overlay line instead of a crash.
+function log.guard(where, fn, ...)
+	local ok, a, b, c = pcall(fn, ...)
+
+	if not ok then
+		log.error(where .. ": " .. tostring(a))
+
+		return nil
+	end
+
+	return a, b, c
+end
+
+function log.status()
+	local p1, p2 = COOP.players[1], COOP.players[2]
+	local function desc(p)
+		if not p then
+			return "-"
+		end
+
+		return string.format("%d,%d hp=%s%s", p.x or 0, p.y or 0, tostring(p.health), p.dead and " DEAD" or "")
+	end
+
+	return string.format("P1 %s | P2 %s [%s]", desc(p1), desc(p2), COOP.sources[2] and COOP.sources[2].name or "no input")
+end
+
+local origFrameFinished = render.onFrameFinished
+
+function render.onFrameFinished(self, ...)
+	if log.visible then
+		log.guard("overlay", function()
+			local g = love.graphics
+
+			g.push("all")
+			g.origin()
+			g.setCanvas()
+			g.setShader()
+
+			local y = 8
+
+			g.setColor(0, 0, 0, 0.6)
+			g.rectangle("fill", 4, 4, 620, 18 * (#log.lines + 1) + 8)
+			g.setColor(0.6, 1, 0.6, 1)
+			g.print("[coop] " .. log.status(), 10, y)
+
+			for i = 1, #log.lines do
+				local line = log.lines[i]
+
+				y = y + 18
+
+				if line:sub(1, 4) == "ERR " then
+					g.setColor(1, 0.4, 0.4, 1)
+				else
+					g.setColor(1, 1, 1, 1)
+				end
+
+				g.print(line, 10, y)
+			end
+
+			g.pop()
+		end)
+	end
+
+	return origFrameFinished(self, ...)
+end

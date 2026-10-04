@@ -338,6 +338,13 @@ events:addFunctionReceiver(sw, function()
 	end
 end, game.EVENTS.FINISHED_LOAD)
 
+-- A client is connected before the host has a level to send; say what it's waiting for.
+session.onState(function(state)
+	if session.isClient() and state == "ready" and not game.worldObject then
+		COOP.banner = "Connected - waiting for the host to load a level"
+	end
+end)
+
 -- Host pause (its in-game menu stops its world): tell the client, which shows a banner. A client's own
 -- menu only pauses its own copy; the host's world keeps going.
 session.on("pause", function(msg)
@@ -354,7 +361,7 @@ function sw.tick(dt)
 			sw.paused = paused
 			session.send({ t = "pause", on = paused }, true)
 		end
-	elseif not isClient() then
+	elseif not session.role then
 		COOP.banner = nil
 	end
 

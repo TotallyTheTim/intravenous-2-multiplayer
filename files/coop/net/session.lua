@@ -24,7 +24,7 @@ local NOTICES = {
 		return "Connecting to " .. tostring(reason) .. "..."
 	end,
 	ready = function(reason)
-		return session.isHost() and "Your friend joined" or "Joined - loading the host's game"
+		return session.isHost() and "Your friend joined" or nil
 	end,
 	offline = function(reason)
 		return reason and reason ~= "left" and ("Disconnected: " .. reason) or nil

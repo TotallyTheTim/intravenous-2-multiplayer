@@ -125,9 +125,10 @@ function St.connect(key)
 end
 
 function St.close()
+	-- No CloseP2PSessionWithUser here: it discards the queued _bye, and the host then keeps the old
+	-- connection and mistakes a rejoin for a duplicate. Steam ends idle sessions by itself.
 	if St.peer then
 		pcall(stSend, "_bye", true)
-		pcall(steam.close, St.peer)
 	end
 
 	St.peer, St.connected, St.role, St.rttMs = nil, false, nil, nil
@@ -215,13 +216,20 @@ function St.poll(onData, onConnect, onDisconnect)
 		end
 
 		if St.role == "host" and not St.peer and t == "_syn" then
-			St.peer, St.connected, St.lastHeard = sender, true, now
+			St.peer, St.connected, St.lastHeard, St.connectedAt = sender, true, now, now
 			stSend("_ack", true)
 			onConnect()
 		elseif St.peer and sender == St.peer then
 			St.lastHeard = now
 
-			if t == "_syn" then
+			if t == "_syn" and St.role == "host" and now - (St.connectedAt or now) > 3 then
+				-- The joiner started over (left and rejoined, or never got our _ack): fresh connection.
+				COOP.log.info("steam: " .. steam.friendName(sender) .. " rejoined")
+				onDisconnect()
+				St.peer, St.connected, St.lastHeard, St.connectedAt = sender, true, now, now
+				stSend("_ack", true)
+				onConnect()
+			elseif t == "_syn" then
 				stSend("_ack", true) -- our earlier _ack may have been lost
 			elseif t == "_ack" then
 				if not St.connected then
@@ -238,6 +246,12 @@ function St.poll(onData, onConnect, onDisconnect)
 
 				return
 			elseif St.connected then
+				onData(data)
+			elseif St.role == "client" and t and t:sub(1, 1) ~= "_" then
+				-- Game data from the host means it took us in, even if its _ack got lost.
+				COOP.log.info("steam: host is sending game data, treating as joined")
+				St.connected = true
+				onConnect()
 				onData(data)
 			end
 		end

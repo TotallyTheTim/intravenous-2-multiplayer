@@ -3,7 +3,7 @@
 -- here and shares state through the COOP global (mod files share one env table).
 
 COOP = {
-	VERSION = "0.2.0",
+	VERSION = "0.2.1",
 	DEBUG = true, -- test build: agent bridge, overlay, F7/F8/F11 helpers, localhost menu (package.py sets false)
 	players = {},      -- slot -> playerActor; slot 1 is always the game's own player
 	sources = {},      -- slot -> input source
@@ -41,6 +41,8 @@ table.insert(COOP.frameFns, COOP.net.players.tick)
 table.insert(COOP.frameFns, COOP.net.npcs.tick)
 table.insert(COOP.frameFns, COOP.net.world.tick)
 table.insert(COOP.frameFns, COOP.agent.tick)
+
+COOP.log.info("---- co-op " .. COOP.VERSION .. " started, steam " .. (COOP.net.steam.available and ("ok as " .. COOP.net.steam.myName()) or ("unavailable: " .. tostring(COOP.net.steam.error))))
 
 if not COOP.native then
 	COOP.log.error("net boot failed: online play unavailable")

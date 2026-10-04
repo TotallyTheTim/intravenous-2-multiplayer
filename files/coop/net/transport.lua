@@ -13,6 +13,7 @@ local transport = {
 	STEAM_SYN_EVERY = 1,
 	STEAM_ACCEPT_EVERY = 1,
 	STEAM_PING_EVERY = 2,
+	STEAM_JOIN_GIVE_UP = 30, -- s of _syn without an _ack
 }
 COOP.net.transport = transport
 
@@ -116,7 +117,9 @@ end
 
 function St.connect(key)
 	St.role, St.peer, St.connected = "client", steam.id(key), false
-	St.synTimer = 0
+	St.synTimer, St.synCount, St.joinStart = 0, 0, love.timer.getTime()
+	St.peerName = steam.friendName(St.peer)
+	COOP.log.info("steam: joining " .. St.peerName .. " (" .. key .. "), me " .. steam.key(steam.me()))
 
 	return true
 end
@@ -147,8 +150,18 @@ function St.poll(onData, onConnect, onDisconnect)
 		if St.acceptTimer <= 0 then
 			St.acceptTimer = transport.STEAM_ACCEPT_EVERY
 
+			local names = {}
+
 			for _, f in ipairs(steam.friendsInGame()) do
 				steam.accept(f.id)
+				names[#names + 1] = f.name
+			end
+
+			local list = table.concat(names, ", ")
+
+			if list ~= St.acceptList then
+				St.acceptList = list
+				COOP.log.info("steam: accepting connections from friends in-game: " .. (list ~= "" and list or "(none)"))
 			end
 		end
 	elseif not St.connected and St.peer then
@@ -156,7 +169,25 @@ function St.poll(onData, onConnect, onDisconnect)
 
 		if St.synTimer <= 0 then
 			St.synTimer = transport.STEAM_SYN_EVERY
-			stSend("_syn", false)
+			St.synCount = St.synCount + 1
+
+			-- Reliable: Steam drops unreliable packets until a session exists, and this one opens it.
+			local sent = steam.send(St.peer, bitser.dumps({ t = "_syn", ts = now }), true)
+			local state = steam.sessionState(St.peer)
+
+			COOP.log.info(string.format("steam: join request #%d to %s sent=%s | %s", St.synCount, St.peerName, tostring(sent), state))
+
+			if St.synCount % 3 == 1 then
+				COOP.notify(string.format("Connecting to %s... attempt %d (%s)", St.peerName, St.synCount, state:match("error=([^ ]+)") or "?"), 3.5)
+			end
+
+			if now - St.joinStart > transport.STEAM_JOIN_GIVE_UP then
+				COOP.log.error("steam: no answer from " .. St.peerName .. " after " .. transport.STEAM_JOIN_GIVE_UP .. " s | " .. state)
+				St.role = nil
+				onDisconnect("no answer from " .. St.peerName .. " - is the host in Multiplayer > Host game with the same mod version?")
+
+				return
+			end
 		end
 	end
 
@@ -169,6 +200,10 @@ function St.poll(onData, onConnect, onDisconnect)
 
 		local ok, msg = pcall(bitser.loads, data)
 		local t = ok and type(msg) == "table" and msg.t
+
+		if not St.peer or sender ~= St.peer or not St.connected then
+			COOP.log.info(string.format("steam: packet %s from %s (%s)", tostring(t), steam.friendName(sender), steam.key(sender)))
+		end
 
 		if St.role == "host" and not St.peer and t == "_syn" then
 			St.peer, St.connected, St.lastHeard = sender, true, now

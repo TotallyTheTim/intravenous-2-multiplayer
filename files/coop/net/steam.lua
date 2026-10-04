@@ -38,6 +38,8 @@ if ffi then
 		bool SteamAPI_ISteamNetworking_AcceptP2PSessionWithUser(void*, uint64_t);
 		bool SteamAPI_ISteamNetworking_CloseP2PSessionWithUser(void*, uint64_t);
 		bool SteamAPI_ISteamNetworking_AllowP2PPacketRelay(void*, bool);
+		typedef struct { uint8_t active, connecting, error, relay; int32_t bytesQueued, packetsQueued; uint32_t ip; uint16_t port; } coop_P2PState;
+		bool SteamAPI_ISteamNetworking_GetP2PSessionState(void*, uint64_t, coop_P2PState*);
 	]])
 
 	local ok, err = pcall(function()
@@ -137,6 +139,19 @@ function steam.read()
 	end
 
 	return ffi.string(readBuf, gotBuf[0]), senderBuf[0]
+end
+
+local P2P_ERRORS = { [0] = "none", "host not running the game", "no rights to app", "host not logged in", "timeout" }
+
+-- Human-readable Steam P2P session status with a user, for logs.
+function steam.sessionState(id)
+	local st = ffi.new("coop_P2PState")
+
+	if not S.SteamAPI_ISteamNetworking_GetP2PSessionState(net, id, st) then
+		return "no session"
+	end
+
+	return string.format("active=%d connecting=%d relay=%d error=%s queued=%d", st.active, st.connecting, st.relay, P2P_ERRORS[st.error] or tostring(st.error), st.packetsQueued)
 end
 
 function steam.accept(id)

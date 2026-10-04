@@ -144,9 +144,9 @@ local function onConnect()
 	end
 end
 
-local function onDisconnect()
+local function onDisconnect(reason)
 	if session.isClient() then
-		session.leave("host gone")
+		session.leave(reason or "host gone")
 	else
 		setState("listening", "client left")
 	end

@@ -14,7 +14,17 @@ local function title(line)
 	pcall(love.window.setTitle, "Intravenous 2 [coop] " .. line)
 end
 
+-- Everything also goes to <save dir>\coop_log.txt (%APPDATA%\intravenous2), so players can send it in.
+local G = COOP.native and COOP.native.G
+
+local function toFile(line)
+	if G and G.love and G.love.filesystem then
+		pcall(G.love.filesystem.append, "coop_log.txt", G.os.date("%H:%M:%S ") .. line .. "\n")
+	end
+end
+
 local function push(prefix, msg)
+	toFile(prefix .. tostring(msg))
 	table.insert(log.lines, prefix .. tostring(msg))
 	title(prefix .. tostring(msg))
 

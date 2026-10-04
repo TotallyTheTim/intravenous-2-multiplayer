@@ -116,6 +116,8 @@ local function attach(slot, src)
 	return src
 end
 
+input.attach = attach
+
 function input.detach(slot)
 	local src = COOP.sources[slot]
 

@@ -150,18 +150,27 @@ function St.poll(onData, onConnect, onDisconnect)
 		if St.acceptTimer <= 0 then
 			St.acceptTimer = transport.STEAM_ACCEPT_EVERY
 
-			local names = {}
+			-- Steam reports a friend's join request as a pending session before anyone accepts it. Accept those,
+			-- plus friends shown in IV2. Steam's in-game flag alone isn't enough: a joiner's game details can
+			-- be hidden. Accepting every friend blindly would open sessions with all of them.
+			local inGame, pending = {}, {}
 
 			for _, f in ipairs(steam.friendsInGame()) do
-				steam.accept(f.id)
-				names[#names + 1] = f.name
+				inGame[f.key] = true
 			end
 
-			local list = table.concat(names, ", ")
+			for _, id in ipairs(steam.allFriends()) do
+				if inGame[steam.key(id)] or steam.sessionPending(id) then
+					steam.accept(id)
+					pending[#pending + 1] = steam.friendName(id)
+				end
+			end
 
-			if list ~= St.acceptList then
-				St.acceptList = list
-				COOP.log.info("steam: accepting connections from friends in-game: " .. (list ~= "" and list or "(none)"))
+			local summary = #pending > 0 and table.concat(pending, ", ") or "nobody yet"
+
+			if summary ~= St.acceptList then
+				St.acceptList = summary
+				COOP.log.info("steam: accepting joins from: " .. summary)
 			end
 		end
 	elseif not St.connected and St.peer then

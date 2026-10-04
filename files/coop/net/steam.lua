@@ -89,6 +89,23 @@ function steam.friendName(id)
 	return ffi.string(S.SteamAPI_ISteamFriends_GetFriendPersonaName(friends, id))
 end
 
+function steam.allFriends()
+	local list = {}
+
+	for i = 0, S.SteamAPI_ISteamFriends_GetFriendCount(friends, steam.FRIEND_FLAGS) - 1 do
+		list[#list + 1] = S.SteamAPI_ISteamFriends_GetFriendByIndex(friends, i, steam.FRIEND_FLAGS)
+	end
+
+	return list
+end
+
+-- True while a P2P session with this user is being set up or open (an incoming join shows up here).
+function steam.sessionPending(id)
+	local st = ffi.new("coop_P2PState")
+
+	return S.SteamAPI_ISteamNetworking_GetP2PSessionState(net, id, st) and (st.connecting ~= 0 or st.active ~= 0)
+end
+
 -- Friends whose Steam status says they are in Intravenous 2 right now.
 function steam.friendsInGame()
 	local list, info = {}, ffi.new("coop_FriendGameInfo")

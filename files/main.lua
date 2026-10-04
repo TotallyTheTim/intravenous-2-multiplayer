@@ -3,7 +3,7 @@
 -- here and shares state through the COOP global (mod files share one env table).
 
 COOP = {
-	VERSION = "0.2.1",
+	VERSION = "0.2.3",
 	DEBUG = true, -- test build: agent bridge, overlay, F7/F8/F11 helpers, localhost menu (package.py sets false)
 	players = {},      -- slot -> playerActor; slot 1 is always the game's own player
 	sources = {},      -- slot -> input source

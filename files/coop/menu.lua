@@ -104,6 +104,18 @@ if mainMenu and mainMenu.menuCreators then
 
 	table.insert(mainMenu.menuCreators, at, { createButton })
 
+	-- Seen twice in testing: the main menu drawn over a running level, cause unknown and not reproducible
+	-- on demand. Leave a trace if it happens again.
+	local origCreate = mainMenu.create
+
+	mainMenu.create = function(self, ...)
+		if game.worldObject and game.playerActor and G.debug then
+			COOP.log.error("main menu built during a level: " .. (G.debug.traceback():gsub("\n%s*", " / ")):sub(1, 600))
+		end
+
+		return origCreate(self, ...)
+	end
+
 	-- Mods may load after the first main menu was built.
 	if mainMenu.active and not game.worldObject then
 		COOP.log.guard("menu rebuild", mainMenu.create, mainMenu)

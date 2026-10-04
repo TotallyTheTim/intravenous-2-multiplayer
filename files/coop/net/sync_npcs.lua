@@ -73,6 +73,7 @@ local function stateOf(npc)
 		an = npc.avatar and npc.avatar.animationName,
 		hp = npc.health,
 		unc = npc.unconscious and true or false,
+		al = npc.alertnessID,
 	}
 end
 
@@ -147,6 +148,14 @@ local function applyTargets(dt)
 			if s.unc ~= (npc.unconscious and true or false) then
 				COOP.log.guard("npc unconscious", npc.setUnconscious, npc, s.unc)
 			end
+
+			-- Alertness feeds the global counters behind combat state and music (npcAlertnessStates).
+			if s.al ~= npc.alertnessID then
+				npc.prevAlertnessID = npc.alertnessID
+				npc.alertnessID = s.al
+				COOP.log.guard("npc alertness", npc.relayAlertness, npc)
+				npc.prevAlertnessID = s.al
+			end
 		end
 	end
 end
@@ -201,6 +210,37 @@ if goon then
 else
 	COOP.log.error("goon class not found; NPC sync off")
 end
+
+-- NPC speech (barks, swears, alerts): the host's lines, not the puppets' own.
+local origTalk = actor.attemptTalk
+
+function actor.attemptTalk(self, textID, force, ...)
+	if self.PLAYER then
+		return origTalk(self, textID, force, ...)
+	end
+
+	if puppets() and not sn.applying then
+		return false
+	end
+
+	local said = origTalk(self, textID, force, ...)
+
+	if said and session.isHost() and session.ready() and self.getID then
+		session.send({ t = "ntalk", id = self:getID(), txt = textID }, true)
+	end
+
+	return said
+end
+
+session.on("ntalk", function(msg)
+	local npc = puppets() and game.getObjectByID(msg.id)
+
+	if npc and not npc.dead then
+		sn.applying = true
+		COOP.log.guard("npc talk", origTalk, npc, msg.txt, true)
+		sn.applying = false
+	end
+end)
 
 session.on("ndie", function(msg)
 	local npc = puppets() and game.getObjectByID(msg.id)

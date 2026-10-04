@@ -130,6 +130,9 @@ function snapshot.send()
 
 	COOP.log.guard("host carry", COOP.players[1].saveInterLevelData, COOP.players[1], carry)
 	session.send({ t = "snapshot", data = data, carry = carry }, true)
+	-- Until the client reports it loaded this world, its state updates describe the old one.
+	COOP.net.players.awaitingLoad = true
+	COOP.net.players.remote = nil
 	COOP.log.info(string.format("net: snapshot sent (%d KB)", math.floor(#data / 1024)))
 end
 
@@ -177,6 +180,10 @@ events:addFunctionReceiver(snapshot, function(_, p)
 	end
 end, game.EVENTS.PLAYER_SET)
 
+session.on("loaded", function()
+	COOP.net.players.awaitingLoad = false
+end)
+
 session.on("snapshot", function(msg)
 	if not session.isClient() then
 		return
@@ -196,6 +203,7 @@ events:addFunctionReceiver(snapshot, function()
 		snapshot.loading = false
 		G.love.filesystem.remove(snapshot.JOIN_FILE)
 		snapshot.autoContinue = true
+		session.send({ t = "loaded" }, true)
 		COOP.log.info("net: host world loaded")
 	end
 end, game.EVENTS.FINISHED_LOAD)

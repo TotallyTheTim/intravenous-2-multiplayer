@@ -6,6 +6,9 @@
 local transport = {
 	PORT = 27961,
 	CHANNELS = 2, -- 0: reliable ordered (events, snapshots), 1: unreliable (state streams)
+	-- Loading a level blocks the game loop (and the socket) for seconds; enet's default would drop the peer.
+	TIMEOUT_MIN_MS = 20000,
+	TIMEOUT_MAX_MS = 60000,
 }
 COOP.net.transport = transport
 
@@ -85,6 +88,7 @@ function transport.poll(onMessage, onConnect, onDisconnect)
 				event.peer:disconnect_now() -- two players only
 			else
 				transport.peer = event.peer
+				transport.peer:timeout(32, transport.TIMEOUT_MIN_MS, transport.TIMEOUT_MAX_MS)
 				onConnect()
 			end
 		elseif event.type == "disconnect" then

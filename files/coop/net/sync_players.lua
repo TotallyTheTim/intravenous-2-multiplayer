@@ -91,7 +91,9 @@ local function sendState()
 end
 
 session.on("ps", function(msg)
-	sp.remote = msg
+	if not sp.awaitingLoad then
+		sp.remote = msg
+	end
 end)
 
 -- Local actions -> remote replay.
@@ -183,6 +185,16 @@ function playerActor._die(self, ...)
 
 	return origDie(self, ...)
 end
+
+-- The networked slot only exists while connected; offline play has no remote player.
+session.onState(function(state)
+	if state ~= "ready" and COOP.sources[2] and COOP.sources[2].net then
+		COOP.input.detach(2)
+	end
+
+	sp.awaitingLoad = false
+	sp.remote = nil
+end)
 
 -- Host P1's loadout for the avatar the client spawns (sent with the snapshot).
 function sp.spawnCarry(slot)

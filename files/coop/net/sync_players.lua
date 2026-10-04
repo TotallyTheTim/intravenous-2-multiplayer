@@ -93,6 +93,7 @@ local function sendState()
 		mx = mx,
 		my = my,
 		look = p.targetLookAngRad or p:getViewAngleRad(),
+		use = COOP.revive and COOP.revive.holdingInteract() or nil, -- holding E: teammate revive
 	}, false)
 end
 
@@ -203,7 +204,7 @@ end)
 
 -- Host-authoritative health. Host slot 1 is the client's slot 2 and vice versa.
 local function hpOf(p)
-	return p and { hp = p.health, dead = p.dead and true or false, x = p.x, y = p.y } or nil
+	return p and { hp = p.health, max = p.maxHealth, dead = p.dead and true or false, x = p.x, y = p.y } or nil
 end
 
 local function sendHP()
@@ -225,6 +226,12 @@ local function applyHP(p, h)
 		COOP.log.guard("net revive", P.api.revive, p, h.x, h.y)
 	elseif not p.dead and p.health ~= h.hp then
 		p.health = h.hp
+	end
+
+	-- Max health can be cut by reviving (coop/revive.lua); the host's value is the real one.
+	if h.max and not p.dead then
+		p.coopMaxCap = h.max
+		p.maxHealth = h.max
 	end
 
 	sp.applying = false

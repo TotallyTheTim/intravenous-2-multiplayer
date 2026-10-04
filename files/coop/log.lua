@@ -140,5 +140,26 @@ function render.onFrameFinished(self, ...)
 		end)
 	end
 
+	if COOP.banner then
+		log.guard("banner", function()
+			local g = love.graphics
+
+			g.push("all")
+			g.origin()
+			g.setCanvas()
+			g.setShader()
+			log.bannerFont = log.bannerFont or g.newFont(28)
+			g.setFont(log.bannerFont)
+
+			local w, h = love.graphics.getDimensions()
+
+			g.setColorRaw(0, 0, 0, 0.6)
+			g.rectangle("fill", 0, h * 0.4 - 10, w, 54)
+			g.setColorRaw(1, 1, 1, 1)
+			g.printf(COOP.banner, 0, h * 0.4, w, "center")
+			g.pop()
+		end)
+	end
+
 	return origFrameFinished(self, ...)
 end

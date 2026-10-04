@@ -181,8 +181,25 @@ session.onState(function(state)
 	end
 end)
 
+-- Host pause (its in-game menu stops its world): tell the client, which shows a banner. A client's own
+-- menu only pauses its own copy; the host's world keeps going.
+session.on("pause", function(msg)
+	COOP.banner = msg.on and "Host paused" or nil
+end)
+
 function sw.tick(dt)
 	sw.wasClientInLevel = isClient()
+
+	if session.isHost() and session.ready() then
+		local paused = G.mainMenu:getIngameMenuCreated() and true or false
+
+		if paused ~= sw.paused then
+			sw.paused = paused
+			session.send({ t = "pause", on = paused }, true)
+		end
+	elseif not isClient() then
+		COOP.banner = nil
+	end
 
 	if not online() or not session.isHost() then
 		return

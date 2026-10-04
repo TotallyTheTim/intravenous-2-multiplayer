@@ -14,6 +14,67 @@ local session = COOP.net.session
 local G = COOP.native and COOP.native.G
 local bitser = COOP.native and COOP.native.bitser
 
+-- world:save() doubles as the in-memory "reset to last save" checkpoint (world.reset reads what it stores)
+-- and clears the world's change-tracking lists. A snapshot must not move the host's checkpoint, so every
+-- world field is put back exactly as it was (table fields keep their identity, contents restored).
+local function saveWorldUntouched(w)
+	local before = {}
+
+	for k, v in pairs(w) do
+		if type(v) == "table" then
+			local c = {}
+
+			for k2, v2 in pairs(v) do
+				c[k2] = v2
+			end
+
+			before[k] = { v, c }
+		else
+			before[k] = { v }
+		end
+	end
+
+	local resetList = {}
+
+	for i, o in ipairs(w.objectsToReset or {}) do
+		resetList[i] = o
+	end
+
+	local ok, data = pcall(w.save, w)
+
+	for k in pairs(w) do
+		if before[k] == nil then
+			w[k] = nil
+		end
+	end
+
+	for k, b in pairs(before) do
+		local t = b[1]
+
+		if b[2] then
+			for k2 in pairs(t) do
+				t[k2] = nil
+			end
+
+			for k2, v2 in pairs(b[2]) do
+				t[k2] = v2
+			end
+		end
+
+		w[k] = t
+	end
+
+	for _, o in ipairs(resetList) do
+		o.IN_RESETLIST = true
+	end
+
+	if not ok then
+		error(data)
+	end
+
+	return data
+end
+
 local function build()
 	local g = G.game
 	local p2 = COOP.players[2]
@@ -34,7 +95,7 @@ local function build()
 	d.curDeaths = g.curDeaths
 	d.quicksaves = g.quicksaves
 	d.lowestDifficultyID = g.lowestDifficultyID
-	d.world = g.worldObject:save()
+	d.world = saveWorldUntouched(g.worldObject)
 	d.remainingSaves = g.remainingSaves
 	d.levelTime = g.levelTime
 	d.levelStartData = g.levelStartData
@@ -101,6 +162,13 @@ session.onState(function(state)
 		COOP.input.detach(2)
 	end
 end)
+
+-- Reset to last save happens in place (no PLAYER_SET); the client needs the reset world too.
+events:addFunctionReceiver(snapshot, function()
+	if session.isHost() then
+		snapshot.dirty = true
+	end
+end, game.EVENTS.RESET_FINISHED)
 
 -- A level (re)load on the host: the client needs the new world.
 events:addFunctionReceiver(snapshot, function(_, p)

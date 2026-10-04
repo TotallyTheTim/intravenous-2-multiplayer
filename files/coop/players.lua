@@ -83,6 +83,8 @@ local function restoreSingletons(primary, extra)
 	primary:setID("player")
 end
 
+players.restoreSingletons = restoreSingletons
+
 function players.spawn(slot)
 	local p1 = game.playerActor
 
@@ -320,6 +322,27 @@ function playerActor._die(self, info)
 		COOP.log.info("camera/HUD now follow P" .. tostring(survivor.coopSlot or 1))
 	end
 end
+
+-- Reset to last save resets game.playerActor in place from the checkpoint, which holds P1's state. After a
+-- death handover the primary is P2, so hand it back to P1 first; afterwards P2 respawns next to P1 (it
+-- has no checkpoint of its own).
+events:addFunctionReceiver(players, function()
+	local p1, p2 = P[1], P[2]
+
+	if p1 and p2 and game.playerActor == p2 then
+		p2:setCameraEnabled(false)
+		p1:setCameraEnabled(true)
+		restoreSingletons(p1, p2)
+		game.setPlayerActor(p1)
+	end
+end, game.EVENTS.RESET_STARTED)
+
+events:addFunctionReceiver(players, function()
+	if P[2] then
+		players.despawn(2)
+		players.pendingSpawn = COOP.sources[2] ~= nil
+	end
+end, game.EVENTS.RESET_FINISHED)
 
 -- Level lifecycle. PLAYER_SET also fires for our own death handover, so track the primary here.
 events:addFunctionReceiver(players, function(_, p)

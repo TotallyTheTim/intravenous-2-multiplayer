@@ -101,7 +101,9 @@ for _, name in ipairs(ACTIONS) do
 	if orig then
 		playerActor[name] = function(self, ...)
 			if self == P[1] and self == game.playerActor and not context.inSwap() and sp.online() then
-				session.send({ t = "act", a = name, arg = (...) }, true)
+				-- Exact aim and spot ride along so a replayed shot leaves where it left here, not where the
+				-- last 30 Hz state put it.
+				session.send({ t = "act", a = name, arg = (...), look = self.targetLookAngRad, x = self.x, y = self.y }, true)
 			end
 
 			return orig(self, ...)
@@ -113,6 +115,15 @@ session.on("act", function(msg)
 	local r = P[2]
 
 	if r and not r.dead and playerActor[msg.a] then
+		if msg.look then
+			r:setLookDelta(math.cos(msg.look), math.sin(msg.look))
+			r:snapLookAngle()
+		end
+
+		if msg.x and ((r.x - msg.x) ^ 2 + (r.y - msg.y) ^ 2) > 16 then
+			r:setPos(msg.x, msg.y)
+		end
+
 		context.run(r, CONTROLLER, function()
 			playerActor[msg.a](r, msg.arg)
 		end)

@@ -92,7 +92,11 @@ function players.spawn(slot)
 		return
 	end
 
+	players.spawning = true
+
 	local p2 = context.run(p1, nil, playerActor.new)
+
+	players.spawning = false
 
 	if not p2 then
 		return
@@ -142,8 +146,37 @@ function players.despawn(slot)
 		p:remove()
 	end)
 	events:removeDirectReceiver(p, playerActor.CATCHABLE_EVENTS)
+	players.killHUD(p)
 	COOP.ai.onPlayerRemoved(p)
 	COOP.log.info("P" .. slot .. " removed")
+end
+
+-- Each player's HUD frame is created lazily (playerActor.verifyHUD) and catches global player events; a
+-- second one sits exactly on top of P1's and outlives its actor on remove. Extra co-op players only get a
+-- HUD once they really are the primary (death handover).
+local function hudless(p)
+	return players.spawning or (p.coopSlot ~= nil and p.coopSlot ~= 1 and (context.inSwap() or p ~= game.playerActor))
+end
+
+-- verifyWeaponUI dereferences hudFrame unguarded, so it is skipped together with verifyHUD.
+for _, name in ipairs({ "verifyHUD", "verifyWeaponUI" }) do
+	local orig = playerActor[name]
+
+	playerActor[name] = function(self, ...)
+		if hudless(self) then
+			return
+		end
+
+		return orig(self, ...)
+	end
+end
+
+function players.killHUD(p)
+	if p.hudFrame and p.hudFrame.kill then
+		COOP.log.guard("kill hud", p.hudFrame.kill, p.hudFrame)
+	end
+
+	p.hudFrame = nil
 end
 
 -- Runs after the primary's own update (main_state only updates game.playerActor).
@@ -375,6 +408,7 @@ events:addFunctionReceiver(players, function()
 				p:remove()
 			end)
 			events:removeDirectReceiver(p, playerActor.CATCHABLE_EVENTS)
+			players.killHUD(p)
 			COOP.ai.onPlayerRemoved(p)
 		end
 

@@ -20,14 +20,18 @@ function context.run(p, inputType, fn, ...)
 		inputService._isKeyboard = inputType == inputService.INPUT_TYPES.KEYBOARD
 	end
 
-	local ok, a, b, c = pcall(fn, ...)
+	local args, n = { ... }, select("#", ...)
+	local G = COOP.native and COOP.native.G
+	local ok, a, b, c = xpcall(function()
+		return fn(unpack(args, 1, n))
+	end, G and G.debug and G.debug.traceback or tostring)
 
 	context.depth = context.depth - 1
 	game.playerActor = prevPlayer
 	inputService.inputType, inputService._isKeyboard = prevType, prevKb
 
 	if not ok then
-		COOP.log.error("ctx: " .. tostring(a))
+		COOP.log.error("ctx: " .. (tostring(a):gsub("\n%s*", " / ")))
 
 		return nil
 	end

@@ -30,7 +30,9 @@ Good to know
 ------------
 - The host's game is the real one: enemies, damage, deaths, doors, saving and level changes follow the host.
 - If you die, you watch your friend. A cutscene or the level exit brings you back next to them.
-- If both die, the host resets and you rejoin automatically.
+- If both die, the host presses R (or F9 for the last quicksave); the joiner follows automatically.
+- Downed teammate: stand on them and hold E for 3 s to revive them. It costs you half your max health
+  for the rest of the level, so every revive makes you easier to kill.
 - Only the host can save. Reset, quickload and the next level are the host's call; the joiner follows.
 - Leaving: Multiplayer > Leave. If the host quits, the joiner returns to the main menu.
 

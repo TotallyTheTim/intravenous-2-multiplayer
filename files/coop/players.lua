@@ -269,19 +269,31 @@ end
 
 local origCheckKey = keyBinding.checkKey
 
-function keyBinding.checkKey(self, ...)
-	if players.survivorSource() then
+-- Not gameplay: these act on the whole game (quickload = reset to the last save), never on the survivor.
+local SYSTEM_COMMANDS = {
+	[keyBinding.COMMANDS.QUICKLOAD] = true,
+	[keyBinding.COMMANDS.QUICKSAVE] = true,
+}
+
+-- While a teammate who took over is alive, P1's keys must not steer them. Once everyone is down (game
+-- over) the keys belong to the game again: R on the death screen resets.
+local function blockForSurvivor()
+	return players.survivorSource() ~= nil and not game.playerActor.dead
+end
+
+function keyBinding.checkKey(self, key, ...)
+	if blockForSurvivor() and not SYSTEM_COMMANDS[self.assignedKeys[key]] then
 		return nil
 	end
 
-	return origCheckKey(self, ...)
+	return origCheckKey(self, key, ...)
 end
 
 for _, name in ipairs({ "handleMouseClick", "handleMouseRelease" }) do
 	local orig = playerActor[name]
 
 	playerActor[name] = function(self, ...)
-		if self == game.playerActor and players.survivorSource() and not context.inSwap() then
+		if self == game.playerActor and blockForSurvivor() and not context.inSwap() then
 			return nil
 		end
 

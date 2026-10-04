@@ -241,6 +241,15 @@ session.on("hp", function(msg)
 	if session.isClient() then
 		applyHP(P[1], msg.client)
 		applyHP(P[2], msg.host)
+
+		-- The client's own death screen offers R, but resets are the host's call.
+		local allDown = msg.client and msg.client.dead and msg.host and msg.host.dead
+
+		if allDown then
+			COOP.banner = "Both down - waiting for the host to press R"
+		elseif COOP.banner == "Both down - waiting for the host to press R" then
+			COOP.banner = nil
+		end
 	end
 end)
 

@@ -16,6 +16,8 @@ local sp = {
 	hpTimer = 0,
 	states = {}, -- latest ps per remote player (network ID -> msg)
 	joinerCarry = {}, -- host: each joiner's loadout (network ID -> carry), last pick or checkpoint
+	carries = {}, -- joiner: every player's loadout from the last snapshot (network ID -> carry)
+	awaiting = {}, -- host: joiners that haven't loaded the world they were sent yet (network ID -> true)
 	applying = false, -- true while applying host-authoritative damage/death on the client
 }
 COOP.net.players = sp
@@ -250,7 +252,7 @@ session.on("climb", function(msg)
 end)
 
 session.on("ps", function(msg)
-	if not sp.awaitingLoad then
+	if not sp.awaiting[msg.n] then
 		sp.states[msg.n] = msg
 	end
 end)
@@ -447,6 +449,7 @@ local function releaseSlot(n)
 
 	sp.slots[n] = nil
 	sp.states[n] = nil
+	sp.awaiting[n] = nil
 
 	if slot and COOP.sources[slot] and COOP.sources[slot].net then
 		COOP.input.detach(slot) -- despawns that player (players.onSourceDetached)
@@ -493,7 +496,7 @@ session.onState(function(state)
 		end
 	end
 
-	sp.awaitingLoad = false
+	sp.awaiting = {}
 	sp.states = {}
 end)
 
@@ -501,8 +504,8 @@ end)
 function sp.spawnCarry(slot)
 	local n = COOP.sources[slot] and COOP.sources[slot].netId
 
-	if session.isClient() and n == 1 then
-		return sp.hostCarry
+	if session.isClient() and n then
+		return sp.carries[n]
 	elseif session.isHost() and n then
 		return sp.joinerCarry[n] -- that joiner's own loadout (last pick or checkpoint), nil before the first
 	end

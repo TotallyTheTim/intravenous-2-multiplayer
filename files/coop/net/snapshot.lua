@@ -7,9 +7,12 @@ local snapshot = {
 	JOIN_FILE = "coop_join.gds",
 	MIN_LEVEL_TIME = 1, -- real seconds after the host's level loaded before sending (P2 spawn delay + settling)
 	loadedAt = 0,
-	dirty = false,
 }
 COOP.net.snapshot = snapshot
+
+-- One file per running game: several instances on one PC share the save folder, and one deleted the
+-- snapshot another was still loading (crash: decompress got nil).
+snapshot.JOIN_FILE = "coop_join_" .. (tostring(snapshot):match("0x(%x+)") or tostring(math.random(1e6))) .. ".gds"
 
 local session = COOP.net.session
 local G = COOP.native and COOP.native.G
@@ -76,9 +79,9 @@ local function saveWorldUntouched(w)
 	return data
 end
 
-local function build()
+-- Everything but the player: built once per round, shared by every joiner's snapshot.
+local function buildCommon()
 	local g = G.game
-	local p2 = COOP.players[2] -- 4-player rework phase 3: one snapshot per joiner
 	local d = { achievements = G.achievements:save() }
 
 	if g.difficulty then
@@ -109,8 +112,12 @@ local function build()
 		d.loadComponents[c.id] = c:save(d)
 	end
 
-	-- The client plays host P2; host P1 is added on the client as the remote player.
-	local pd = COOP.context.run(p2, nil, p2.save, p2)
+	return d
+end
+
+-- That joiner's snapshot: the shared world with its own player (the host's copy of it) as "player".
+local function buildFor(d, r)
+	local pd = COOP.context.run(r, nil, r.save, r)
 
 	pd.id = "player"
 	d.world.player = pd
@@ -118,26 +125,61 @@ local function build()
 	return G.love.data.compress("string", "lz4", bitser.dumps(d), 9)
 end
 
-function snapshot.send()
-	local ok, data = pcall(build)
+-- Every player's loadout by network ID: a joiner spawns its teammates with theirs.
+local function allCarries()
+	local carries = {}
+	local api = COOP.players.api
+
+	for _, p in ipairs(api.all()) do
+		local n = api.netId(p)
+		local carry = {}
+
+		if n and pcall(p.saveInterLevelData, p, carry) then
+			carries[n] = carry
+		end
+	end
+
+	return carries
+end
+
+-- Send to these joiners (network IDs) whose player exists here.
+function snapshot.send(targets)
+	local ok, common = pcall(buildCommon)
 
 	if not ok then
-		COOP.log.error("snapshot build: " .. tostring(data))
+		COOP.log.error("snapshot build: " .. tostring(common))
 
 		return
 	end
 
-	local carry = {} -- host P1's loadout for the avatar the client spawns
-
-	COOP.log.guard("host carry", COOP.players[1].saveInterLevelData, COOP.players[1], carry)
+	local carries = allCarries()
 	local cs = cutscene.state:getCutscene()
+	local sp = COOP.net.players
 
-	-- csid: a client joining mid-cutscene (level intro) plays it too; it missed the "cs" message.
-	session.send({ t = "snapshot", data = data, carry = carry, cs = cs ~= nil, csid = cs and cs.configID }, true)
-	-- Until the client reports it loaded this world, its state updates describe the old one.
-	COOP.net.players.awaitingLoad = true
-	COOP.net.players.states = {}
-	COOP.log.info(string.format("net: snapshot sent (%d KB)", math.floor(#data / 1024)))
+	for _, n in ipairs(targets) do
+		local r = COOP.players.api.actorFor(n)
+		local okFor, data = pcall(buildFor, common, r)
+
+		if okFor then
+			-- csid: a client joining mid-cutscene (level intro) plays it too; it missed the "cs" message.
+			session.send({ t = "snapshot", data = data, carries = carries, cs = cs ~= nil, csid = cs and cs.configID }, true, n)
+			-- Until that joiner reports it loaded this world, its state updates describe the old one.
+			sp.awaiting[n] = true
+			sp.states[n] = nil
+			COOP.log.info(string.format("net: snapshot sent to player %d (%d KB)", n, math.floor(#data / 1024)))
+		else
+			COOP.log.error("snapshot for player " .. n .. ": " .. tostring(data))
+		end
+	end
+end
+
+-- Pending snapshots: network ID -> true. A new joiner needs only its own; a reset or new level, everyone's.
+snapshot.pending = {}
+
+function snapshot.markAll()
+	for _, n in ipairs(session.peerIds()) do
+		snapshot.pending[n] = true
+	end
 end
 
 -- Host: send the snapshot once the client's P2 (attached by sync_players) exists in the level.
@@ -160,29 +202,44 @@ function snapshot.tick(dt)
 	local p1 = COOP.players[1]
 	local over = (p1 and p1.dead) or game.worldObject and game.worldObject.isResetting
 
-	if snapshot.dirty and not over and COOP.players.api.remotes()[1] and game.worldObject and love.timer.getTime() - snapshot.loadedAt > snapshot.MIN_LEVEL_TIME then
-		snapshot.dirty = false
-		snapshot.send()
+	if next(snapshot.pending) and not over and game.worldObject and love.timer.getTime() - snapshot.loadedAt > snapshot.MIN_LEVEL_TIME then
+		local targets = {}
+
+		for n in pairs(snapshot.pending) do
+			if COOP.players.api.actorFor(n) then -- its player has spawned here
+				targets[#targets + 1] = n
+			elseif not session.roster[n] then
+				snapshot.pending[n] = nil -- left meanwhile
+			end
+		end
+
+		for _, n in ipairs(targets) do
+			snapshot.pending[n] = nil
+		end
+
+		if #targets > 0 then
+			snapshot.send(targets)
+		end
 	end
 end
 
 session.onState(function(state)
 	if session.isHost() and state == "ready" then
-		snapshot.dirty = true
+		snapshot.markAll()
 	end
 end)
 
--- A joiner arriving while others play: it needs the world too (phase 3: only that joiner reloads).
-session.onPlayer(function(event)
+-- A joiner arriving while others play: only that joiner loads the world.
+session.onPlayer(function(event, n)
 	if event == "joined" and session.isHost() then
-		snapshot.dirty = true
+		snapshot.pending[n] = true
 	end
 end)
 
 -- Reset to last save happens in place (no PLAYER_SET); the client needs the reset world too.
 events:addFunctionReceiver(snapshot, function()
 	if session.isHost() then
-		snapshot.dirty = true
+		snapshot.markAll()
 	end
 end, game.EVENTS.RESET_FINISHED)
 
@@ -192,7 +249,7 @@ events:addFunctionReceiver(snapshot, function(_, p)
 	local remote = p and p ~= COOP.players[1] and COOP.players.api.isCoopPlayer(p)
 
 	if session.isHost() and not remote and not COOP.players.api.reviving then
-		snapshot.dirty = true
+		snapshot.markAll()
 	end
 end, game.EVENTS.PLAYER_SET)
 
@@ -203,8 +260,8 @@ events:addFunctionReceiver({}, function()
 	snapshot.loadedAt = love.timer.getTime()
 end, game.EVENTS.FINISHED_LOAD)
 
-session.on("loaded", function()
-	COOP.net.players.awaitingLoad = false
+session.on("loaded", function(msg)
+	COOP.net.players.awaiting[msg.n] = nil
 end)
 
 session.on("snapshot", function(msg)
@@ -214,7 +271,7 @@ session.on("snapshot", function(msg)
 
 	local fs = G.love.filesystem
 
-	COOP.net.players.hostCarry = msg.carry
+	COOP.net.players.carries = msg.carries or {}
 	COOP.net.world.remoteCs = msg.cs and true or false
 	COOP.net.world.localCs = false
 	COOP.net.world.pendingCs, COOP.net.world.pendingCsPos = msg.csid, nil -- starts once this world is loaded

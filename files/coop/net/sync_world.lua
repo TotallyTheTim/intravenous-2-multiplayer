@@ -695,7 +695,7 @@ end
 
 -- Host: the client hasn't loaded the world it was sent yet.
 local function friendLoading()
-	return session.isHost() and COOP.net.players.awaitingLoad and P.api.remotes()[1] ~= nil
+	return session.isHost() and next(COOP.net.players.awaiting) ~= nil
 end
 
 function sw.anyCutscene()

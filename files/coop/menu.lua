@@ -210,6 +210,23 @@ function color.toOklch(hex)
 	return L, math.sqrt(A * A + B * B), (math.deg(math.atan2(B, A)) + 360) % 360
 end
 
+-- The most vivid chroma a screen can show at this lightness and hue: the Chroma slider's 100%.
+function color.maxChroma(L, H)
+	local lo, hi = 0, 0.4
+
+	for _ = 1, 16 do
+		local mid = (lo + hi) / 2
+
+		if inGamut(oklchToLinear(L, mid, H)) then
+			lo = mid
+		else
+			hi = mid
+		end
+	end
+
+	return lo
+end
+
 -- Random: a new hue at a fixed lightness and chroma, so every pick is equally bright and vivid.
 color.RANDOM_L, color.RANDOM_C = 0.78, 0.15
 
@@ -250,6 +267,16 @@ gui.register("CoopSlider", {
 		end
 
 		return r
+	end,
+	-- The value written on the bar ("72%", "210").
+	getDrawText = function(self, ...)
+		if self.coopFormat then
+			return self.coopFormat(self:getValue())
+		end
+
+		local base = self.baseClass.getDrawText
+
+		return base and base(self, ...)
 	end,
 }, "Slider")
 
@@ -320,8 +347,11 @@ gui.register("CoopMenuFrame", {
 	end,
 }, "Frame")
 
-local W = 460 -- panel width (unscaled)
-local GOLD, GREEN, RED, GREY = "#ffd34d", "#7dff8a", "#ff6b6b", "#9aa3a8"
+local W = 480 -- panel width (unscaled)
+local GOLD, GREEN, RED, GREY, LINE = "#ffd34d", "#7dff8a", "#ff6b6b", "#9aa3a8", "#3a4448"
+
+-- The name randomizer only knows two names.
+menu.RANDOM_NAMES = { "Steve", "Sean" }
 
 local function count()
 	local c = 0
@@ -451,17 +481,30 @@ function menu.open()
 		y = y + (h or 35)
 	end
 
+	local function divider()
+		swatch(frame, 10, y + 4, W - 20, 2, LINE)
+		y = y + 14
+	end
+
+	local function heading(text)
+		label(text:upper(), 10, GREY, "pixellari18")
+		y = y + 26
+	end
+
 	local statusHex, statusText = status()
 
 	paragraph(statusText, statusHex)
+	divider()
 
 	-- You: name and colour --------------------------------------------------------------------------------
+	heading("You")
+
 	local steamName = steam.available and steam.myName() or "Player"
 
 	label("Name", 10)
 	local name = gui.create("CoopTextBox", frame)
 	name:setPos(_S(120), _S(y))
-	name:setSize(W - 130, 30)
+	name:setSize(W - 230, 30)
 	name:setFont("pixellari22")
 	name:setMaxText(24)
 	name:setGhostText(steamName)
@@ -470,6 +513,21 @@ function menu.open()
 		s.name = t
 		menu.identityChanged()
 	end
+	button("Random", W - 102, 92, function()
+		local names = menu.RANDOM_NAMES
+		local pick = names[math.random(#names)]
+
+		-- Pressing it again always changes the name.
+		for i, n in ipairs(names) do
+			if n == s.name then
+				pick = names[i % #names + 1]
+			end
+		end
+
+		s.name = pick
+		name:setText(pick)
+		menu.identityChanged()
+	end).coopId = "randomName"
 	row()
 
 	-- Colour: hex box, preview, Random and Auto, then OKLCH sliders. Auto (nothing saved) = the colour of your
@@ -477,8 +535,37 @@ function menu.open()
 	local myN = session.role and session.myId()
 	local autoHex = session.DEFAULT_COLORS[myN or 1]
 	local shown = s.color or autoHex
-	local L, C, H = color.toOklch(shown)
+	-- Chroma is relative: 0-100% of the most vivid colour the screen can show at this lightness and hue, so
+	-- the whole slider does something (absolute chroma ran out of gamut halfway for most hues).
+	local L, Crel, H
 	local sliders, preview, hexBox = {}, nil, nil
+
+	local function fromHex(hex6)
+		local c
+
+		L, c, H = color.toOklch(hex6)
+
+		local max = color.maxChroma(L, H)
+
+		Crel = max > 0 and math.min(1, c / max) or 0
+	end
+
+	local function current()
+		return color.fromOklch(L, Crel * color.maxChroma(L, H), H)
+	end
+
+	fromHex(shown)
+
+	-- Under each slider a strip of where it goes from here.
+	local STRIP = 24
+
+	local function updateStrips()
+		for _, sl in ipairs(sliders) do
+			for i, cell in ipairs(sl.coopStrip) do
+				cell.drawColor = rgb(sl.coopAt((i - 0.5) / STRIP))
+			end
+		end
+	end
 
 	local function apply(newHex, from)
 		s.color = newHex
@@ -490,7 +577,7 @@ function menu.open()
 		end
 
 		if from ~= "slider" then
-			L, C, H = color.toOklch(shown)
+			fromHex(shown)
 
 			for _, sl in ipairs(sliders) do
 				sl.coopSilent = true
@@ -499,6 +586,7 @@ function menu.open()
 			end
 		end
 
+		updateStrips()
 		menu.identityChanged()
 	end
 
@@ -520,46 +608,64 @@ function menu.open()
 			apply(nil, "hex")
 		end
 	end
-	preview = swatch(frame, 238, y, 40, 30, shown)
-	button("Random", 286, 92, function()
+	preview = swatch(frame, 238, y, 34, 30, shown)
+	button("Random", W - 200, 92, function()
 		apply(color.random())
-	end)
-	button("Auto", 384, 66, function()
+	end).coopId = "randomColor"
+	button("Auto", W - 102, 92, function()
 		apply(nil)
 	end)
-	row()
+	row(38)
 
-	local function slider(title, min, max, get, set)
+	local function slider(title, max, get, set, fmt, at)
 		label(title, 10, nil, "pixellari18")
 
 		local sl = gui.create("CoopSlider", frame)
+		local w = W - 130
 
 		sl:setPos(_S(120), _S(y + 2))
-		sl:setSize(W - 130, 24)
+		sl:setSize(w, 22)
 		sl:setFont("pixellari18")
 		sl:setBaseText("")
-		sl:setMinMax(min, max)
+		sl:setMinMax(0, max)
+		sl.coopFormat = fmt
 		sl.coopGet = get
+		sl.coopAt = at
+		sl.coopStrip = {}
+
+		for i = 1, STRIP do
+			local x0 = math.floor((i - 1) * w / STRIP)
+
+			sl.coopStrip[i] = swatch(frame, 120 + x0, y + 26, math.floor(i * w / STRIP) - x0, 5, "#000000")
+		end
+
 		sl.coopSilent = true
 		sl:setValue(get())
 		sl.coopSilent = false
 		sl.coopChanged = function(v)
 			set(v)
-			apply(color.fromOklch(L, C, H), "slider")
+			apply(current(), "slider")
 		end
 		sliders[#sliders + 1] = sl
-		y = y + 30
+		y = y + 38
 	end
 
-	slider("Lightness", 0, 100, function() return L * 100 end, function(v) L = v / 100 end)
-	slider("Chroma", 0, 37, function() return C * 100 end, function(v) C = v / 100 end)
-	slider("Hue", 0, 360, function() return H end, function(v) H = v end)
-	paragraph("Auto picks your player slot's colour: cyan, orange, green or pink.", GREY)
+	slider("Lightness", 100, function() return L * 100 end, function(v) L = v / 100 end,
+		function(v) return string.format("%d%%", v + 0.5) end,
+		function(t) return color.fromOklch(t, Crel * color.maxChroma(t, H), H) end)
+	slider("Chroma", 100, function() return Crel * 100 end, function(v) Crel = v / 100 end,
+		function(v) return string.format("%d%%", v + 0.5) end,
+		function(t) return color.fromOklch(L, t * color.maxChroma(L, H), H) end)
+	slider("Hue", 360, function() return H end, function(v) H = v end,
+		function(v) return string.format("%d", v + 0.5) end,
+		function(t) return color.fromOklch(L, Crel * color.maxChroma(L, t * 360), t * 360) end)
+	updateStrips()
+	paragraph("Auto gives you your player slot's colour: cyan, orange, green or pink.", GREY)
+	divider()
 
 	if session.role then
 		-- Lobby: who's here -----------------------------------------------------------------------------------
-		label(string.format("Players %d/%d", count(), session.maxPlayers), 10)
-		row(30)
+		heading(string.format("Lobby  %d/%d", count(), session.maxPlayers))
 
 		frame.coopRows = {}
 
@@ -600,10 +706,11 @@ function menu.open()
 		row()
 	else
 		-- Host / join ---------------------------------------------------------------------------------------------
+		heading("Play")
 		label("Max players", 10)
 
 		for n = 2, 4 do
-			button(n == s.maxPlayers and ("> " .. n .. " <") or tostring(n), 170 + (n - 2) * 95, 90, function()
+			button(n == s.maxPlayers and ("> " .. n .. " <") or tostring(n), 170 + (n - 2) * 102, 96, function()
 				s.maxPlayers = n
 				menu.saveSettings()
 				menu.open()

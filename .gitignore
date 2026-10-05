@@ -3,3 +3,5 @@
 *.exe
 decomp/
 dist/
+# test screenshots stay local
+*.png

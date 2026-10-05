@@ -50,8 +50,9 @@ function objectSelector.attemptInteract(self, p, optIndex, ...)
 		local id = obj and obj.getID and obj:getID()
 
 		-- Player bodies have different IDs on each side; their only option (revive) has its own message.
+		-- Dropped guns go by their network tag (coop/net/sync_players.lua): their IDs differ per machine.
 		if id and not P.api.isCoopPlayer(obj) then
-			session.send({ t = "int", id = id, opt = optIndex or self.interactionIndex }, true)
+			session.send({ t = "int", id = id, wid = obj.coopWid, opt = optIndex or self.interactionIndex }, true)
 		end
 	end
 
@@ -165,7 +166,14 @@ end)
 
 session.on("int", function(msg)
 	local r = P.api.actorFor(msg.n)
-	local obj = game.getObjectByID(msg.id)
+	-- A tagged gun is found by its tag only: the same ID here can be a different gun.
+	local obj
+
+	if msg.wid then
+		obj = COOP.net.players.findDropped(msg.wid)
+	else
+		obj = game.getObjectByID(msg.id)
+	end
 
 	if not r or r.dead or not obj or not obj.getInteractOptions then
 		return
@@ -264,18 +272,31 @@ session.on("cams", function(msg)
 
 		if c and c.class == "security_camera" and c:isValid() then
 			COOP.log.guard("camera state", function()
+				-- breakCam, not setBroken: it also turns the light off. Setting only the flag made the camera
+				-- ignore this side's own hits afterwards (breakCam returns early when broken), so it never broke.
+				if s[6] then
+					if not c.broken then
+						applyingCam = true
+						c:breakCam(nil, true)
+						applyingCam = false
+					end
+
+					-- A copy already flagged broken some other way kept its light on (breakCam returned early);
+					-- and moving a dead camera re-aims its light buffer.
+					if c.lightBuffer then
+						c:disableLight()
+						c:disableLightSoft()
+					end
+
+					return
+				elseif c.broken then
+					return -- broken here, the host hasn't heard yet: leave it dead
+				end
+
 				c:loadCamMoveData({ curViewAng = s[2], turnDir = s[3], turnTime = s[4] })
 
 				if (c.disrupted and true or false) ~= s[5] then
 					c:setDisrupted(s[5])
-				end
-
-				-- breakCam, not setBroken: it also turns the light off. Setting only the flag made the camera
-				-- ignore this side's own hits afterwards (breakCam returns early when broken), so it never broke.
-				if s[6] and not c.broken then
-					applyingCam = true
-					c:breakCam(nil, true)
-					applyingCam = false
 				end
 			end)
 		end

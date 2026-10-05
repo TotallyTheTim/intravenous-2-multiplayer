@@ -296,6 +296,18 @@ function game.addHUDElement(el, ...)
 	return origAddHUD(el, ...)
 end
 
+-- The vault prompt ("climb destination" marker) is per actor but drawn on this screen: a teammate's showed
+-- here whenever they stood at a window. Only this screen's player gets one.
+local origClimbDisplay = playerActor.updateClimbDestinationDisplay
+
+function playerActor.updateClimbDestinationDisplay(self, ...)
+	if self ~= context.screenPlayer() then
+		return self:removeClimbDestinationDisplay()
+	end
+
+	return origClimbDisplay(self, ...)
+end
+
 -- Each player's HUD frame is created lazily (playerActor.verifyHUD) and catches global player events; a
 -- second one sits exactly on top of P1's and outlives its actor on remove. Extra co-op players only get a
 -- HUD once they really are the primary (death handover).
@@ -420,6 +432,25 @@ for _, name in ipairs({ "handleMouseClick", "handleMouseRelease" }) do
 	end
 end
 
+-- A teammate's unarmed kick (goons trip; players can't) shoves you away instead. Each machine moves its own
+-- player, so the shove that counts is the one on the kicked player's own screen (from the kick's replay).
+players.KNOCKBACK_DIST = 128 -- world units (a player is ~38 wide): "about 2 meters"
+players.KNOCKBACK_TIME = 0.25
+
+local origOnKicked = playerActor.onKicked
+
+function playerActor.onKicked(self, kicker, ...)
+	if players.isCoopPlayer(self) and players.isCoopPlayer(kicker) and not self.dead then
+		local dx, dy = self.x - kicker.x, self.y - kicker.y
+		local d = math.max(0.001, math.sqrt(dx * dx + dy * dy))
+		local speed = players.KNOCKBACK_DIST / players.KNOCKBACK_TIME
+
+		self.coopKnock = { vx = dx / d * speed, vy = dy / d * speed, t = players.KNOCKBACK_TIME }
+	end
+
+	return origOnKicked(self, kicker, ...)
+end
+
 local origUpdate = playerActor.update
 
 function playerActor.update(self, dt)
@@ -439,6 +470,18 @@ function playerActor.update(self, dt)
 		end)
 	else
 		origUpdate(self, dt)
+	end
+
+	-- The player's own movement sets its velocity every update: the shove goes on top, afterwards.
+	local knock = self.coopKnock
+
+	if knock and self.body and not self.body:isDestroyed() then
+		knock.t = knock.t - dt
+		self.body:setLinearVelocity(knock.vx, knock.vy)
+
+		if knock.t <= 0 then
+			self.coopKnock = nil
+		end
 	end
 
 	if not players.ticking and self == game.playerActor and not context.inSwap() then

@@ -8,10 +8,11 @@ local transport = {
 	PORT = 27961,
 	MAX_PEERS = 8, -- enet slots; the session enforces its own max players
 	CHANNELS = 2, -- enet: 0 reliable ordered (events, snapshots), 1 unreliable (state streams)
-	-- Loading a level blocks the game loop (and the socket) for seconds; a shorter timeout drops the peer.
-	TIMEOUT_MIN_MS = 20000,
+	-- Loading a level blocks the game loop (and the socket) for seconds, once 26 s for a joiner (dropped at a
+	-- 20 s minimum). A dead peer is now noticed after up to a minute; leaving sends its own message anyway.
+	TIMEOUT_MIN_MS = 60000,
 	TIMEOUT_MAX_MS = 60000,
-	STEAM_TIMEOUT = 20, -- s without any packet from a peer
+	STEAM_TIMEOUT = 60, -- s without any packet from a peer
 	STEAM_SYN_EVERY = 1,
 	STEAM_ACCEPT_EVERY = 1,
 	STEAM_PING_EVERY = 2,

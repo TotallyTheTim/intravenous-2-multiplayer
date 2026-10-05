@@ -105,12 +105,80 @@ do
 		guard(G.mouseVisibilityHandler, { "forceShowMouse" })
 		guard(G.objectSelector, { "hideUI", "showUI" })
 
-		-- Entering a vent makes it the screen's one active shaft (darkening + vent overlay).
+		-- Sounds without a position (reload, weapon select, firemode, low ammo) play at full volume as "your
+		-- own": for a teammate they come from where that teammate is, so far away means quiet.
+		local origPlay = G.sound.play
+
+		G.sound.play = function(self, snd, ent, x, y, ...)
+			if x == nil and inSwap() and game.playerActor then
+				x, y = game.playerActor:getPos()
+			end
+
+			return origPlay(self, snd, ent, x, y, ...)
+		end
+
+		-- Vents: entering makes that vent the screen's one active shaft (darkening + vent overlay) and its entry
+		-- the stencil mask; leaving clears both. The vent states call these from event callbacks too, outside any
+		-- swap, so the caller is tagged with its actor and only this screen's player gets through.
+		local ventActor = nil -- actor whose vent code is running
+
+		local function tag(mod, name, actorOf)
+			local ok, tbl = pcall(G.require, mod)
+			local orig = ok and type(tbl) == "table" and tbl[name]
+
+			if orig then
+				tbl[name] = function(self, ...)
+					local prev = ventActor
+
+					ventActor = actorOf(self, ...)
+					local r = { pcall(orig, self, ...) }
+					ventActor = prev
+
+					if not r[1] then
+						error(r[2], 0)
+					end
+
+					return unpack(r, 2)
+				end
+			end
+		end
+
+		local function stateActor(self)
+			return self.actor
+		end
+
+		tag("game/player/states/player_vent", "setVent", stateActor)
+		tag("game/player/states/player_vent", "onLeave", stateActor)
+		tag("game/player/states/player_dead_vent", "setVent", stateActor)
+		tag("game/player/states/player_dead_vent", "onLeave", stateActor)
+		tag("game/player/states/player_vent_exit", "setExitVentObject", stateActor)
+		tag("game/objects/vent_entry_point", "getInside", function(_, by)
+			return by
+		end)
+
+		local function screenGuard(tbl, names)
+			for _, name in ipairs(names) do
+				local orig = tbl and tbl[name]
+
+				if orig then
+					tbl[name] = function(...)
+						if inSwap() or (ventActor and ventActor ~= COOP.context.screenPlayer()) then
+							return
+						end
+
+						return orig(...)
+					end
+				end
+			end
+		end
+
 		local okVent, ventShaft = pcall(G.require, "game/vent_shaft/vent_shaft")
 
 		if okVent and type(ventShaft) == "table" then
-			guard(ventShaft, { "onPlayerEntered", "onPlayerLeft" })
+			screenGuard(ventShaft, { "onPlayerEntered", "onPlayerLeft" })
 		end
+
+		screenGuard(G.ventShaftController, { "setInteractedEntry" })
 
 		local shared = {}
 
@@ -180,11 +248,15 @@ do
 		for name, orig in pairs(fx) do
 			if type(orig) == "function" and not name:find("^get") and not name:find("^is") then
 				fx[name] = function(self, ...)
+					-- Outside those methods, whatever runs for a teammate (its states: the security monitor view's
+					-- shader override) counts as theirs too.
+					local by = owner or (COOP.context.inSwap() and game.playerActor or nil)
+
 					if name == "setPlayerObject" then
 						if foreign((...)) then
 							return
 						end
-					elseif foreign(owner) then
+					elseif foreign(by) then
 						return
 					end
 

@@ -166,6 +166,21 @@ local function applyTargets(dt)
 				sn.applying = true
 				COOP.log.guard("npc unconscious", npc.setUnconscious, npc, s.unc)
 				sn.applying = false
+
+				-- setUnconscious is only flags and physics; the downed pose comes from the knockout itself
+				-- (choke, melee, kick), which runs on the host only. Without it the goon kept standing here.
+				COOP.log.guard("npc knockout pose", function()
+					if s.unc then
+						npc:handleKnockoutAnimation()
+
+						-- On the host every knockout drops the goon's gun (_choke); same here, same network tag.
+						if npc.weapon then
+							npc:dropWeapon()
+						end
+					end
+
+					npc.avatar:setSectionState(playerAvatar.SECTIONS.LEGS, not s.unc)
+				end)
 			end
 
 			-- Alertness feeds the global counters behind combat state and music (npcAlertnessStates).

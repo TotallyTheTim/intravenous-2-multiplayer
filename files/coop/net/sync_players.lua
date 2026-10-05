@@ -32,13 +32,14 @@ local KEYBOARD = inputService.INPUT_TYPES.KEYBOARD
 
 -- Every playerActor method the game's key binds / pad actions call (key_binds.lua, input_joystick.lua),
 -- except movement/aim (streamed), slow-mo (host world only), weapon/ammo selection (the game's menus: the
--- result is sent as "wep") and the climb key (vaults are sent as "climb", door key actions as "dact").
+-- result is sent as "wep"), the climb key (vaults are sent as "climb", door key actions as "dact") and weapon
+-- drops (sent as "wdrop" once the drop happened: a replayed key could drop a different gun or none).
 local ACTIONS = {
 	"handleFireKey", "handleFireKeyRelease", "handleAimKey", "handleAimKeyRelease",
 	"attemptReload", "attemptReloadRelease", "attemptMelee", "attemptMeleeRelease",
 	"attemptSprintStart", "attemptSprintEnd", "attemptProne",
 	"handleWeaponHolster", "handleWeaponHolsterRelease",
-	"handleDropWeapon", "handleDropWeaponRelease", "handleDropArmor", "attemptSwitchFiremode",
+	"handleDropArmor", "attemptSwitchFiremode",
 	"attemptEndSwitchFiremode", "attemptWhistle",
 	"attemptUnloadNearbyWeapons", "attemptNightvision", "handleNVGUseRelease", "attemptUseMic", "attemptUseMicEnd",
 }
@@ -103,8 +104,30 @@ local function sendState()
 		mx = mx,
 		my = my,
 		look = p.targetLookAngRad or p:getViewAngleRad(),
+		ad = math.floor(p:getAimData():getMouseDistance()),
 		st = p.state and p.state.id,
 	}, false)
+end
+
+-- Teammates' crosshairs: the distance from the body comes from the one shared aim data, i.e. this screen's
+-- mouse. Use the distance that teammate aims at instead (ps.ad).
+do
+	local crosshair = COOP.native.G.gui.getClassTable("WeaponCrosshair")
+	local origUpdate = crosshair and crosshair.updateCrosshair
+
+	if origUpdate then
+		crosshair.updateCrosshair = function(self, ...)
+			local owner = self.weaponOwner
+			local s = owner and owner ~= P[1] and owner.coopNet and sp.states[owner.coopNet]
+
+			if not (s and s.ad) then
+				return origUpdate(self, ...)
+			end
+
+			self.mouseDistance = s.ad
+			self:verifyHit()
+		end
+	end
 end
 
 -- Weapon in hand and its ammo type, sent when either changes; the other side plays the normal holster/draw.
@@ -180,7 +203,162 @@ end)
 
 events:addFunctionReceiver(sp, function()
 	lastWep = nil -- new world: resend
+	sp.lastInv = nil
 end, game.EVENTS.FINISHED_LOAD)
+
+-- Dropped weapons. A dropped gun is a new world object whose ID each machine counts on its own, so "pick up
+-- object X" meant a different gun (or none) elsewhere. Every dropped gun gets a network tag (coopWid) that
+-- is the same on all machines: a player's drop is tagged by its owner and sent as "wdrop" (exact spot); the
+-- other machines drop the same weapon from their copy of that player and give it that tag. A goon's drop
+-- happens on every machine (deaths/knockouts come from the host) and is tagged from the goon's ID.
+--   wdrop (reliable, relayed): { wid, typ = weapon type ID, x, y }
+local lastDropped = nil -- dropped_weapon object created by the drop in progress
+local dropSeq = 0
+
+do
+	local objects = COOP.native.G.objects
+	local origCreate = objects.create
+
+	objects.create = function(class, ...)
+		local o = origCreate(class, ...)
+
+		if class == "dropped_weapon" then
+			lastDropped = o
+		end
+
+		return o
+	end
+
+	local droppedClass = objects.getClassData("dropped_weapon")
+
+	-- Tags survive saves, so a joiner loading the host's world knows them too.
+	if droppedClass then
+		local origSave, origLoad = droppedClass.save, droppedClass.load
+
+		droppedClass.save = function(self, ...)
+			local data = origSave(self, ...)
+
+			if data then
+				data.coopWid = self.coopWid
+			end
+
+			return data
+		end
+
+		droppedClass.load = function(self, data, ...)
+			self.coopWid = data and data.coopWid
+			return origLoad(self, data, ...)
+		end
+	end
+end
+
+local goon = actor.registeredByID and actor.registeredByID.goon
+local origGoonDrop = goon and goon.dropWeapon
+
+if origGoonDrop then
+	function goon.dropWeapon(self, ...)
+		local obj = origGoonDrop(self, ...)
+
+		if obj and self.getID and self:getID() then
+			obj.coopWid = "npc:" .. self:getID()
+		end
+
+		return obj
+	end
+end
+
+local origPlayerDrop = playerActor.dropWeapon
+
+function playerActor.dropWeapon(self, w, ...)
+	lastDropped = nil
+	local r = { pcall(origPlayerDrop, self, w, ...) }
+
+	if not r[1] then
+		error(r[2], 0)
+	end
+
+	local obj = lastDropped
+
+	if obj and self == P[1] and not context.inSwap() and not sp.applyingDrop and sp.online() then
+		dropSeq = dropSeq + 1
+		obj.coopWid = session.myId() .. ":" .. dropSeq
+		session.send({ t = "wdrop", wid = obj.coopWid, typ = w and w:getID(), x = obj.x, y = obj.y }, true)
+	elseif obj and self ~= P[1] and P.api.isCoopPlayer(self) and not sp.applyingDrop and sp.online() then
+		-- A teammate's copy dropping on its own (swap on a replayed pickup, death): only the owner's wdrop puts
+		-- a gun on the floor, else the floor got an extra one and the next wdrop took the wrong gun.
+		COOP.log.guard("remove copy's drop", obj.remove, obj)
+	end
+
+	return unpack(r, 2)
+end
+
+session.on("wdrop", function(msg)
+	local r = P.api.actorFor(msg.n)
+
+	if not r or r == P[1] or not msg.typ or sp.findDropped(msg.wid) then
+		return
+	end
+
+	-- The gun is made from its type, not taken from the copy: after a same-type swap (pick up a Deagle, drop
+	-- your Deagle) the copy's Deagle is the new one. The copy's inventory follows the owner's "loadout".
+	-- ponytail: the floor gun starts with default ammo; send the owner's mag count if that shows.
+	lastDropped = nil
+	sp.applyingDrop = true
+	COOP.log.guard("wdrop gun", function()
+		COOP.native.G.weapons:instantiate(msg.typ):makeWorldObject(msg.x, msg.y)
+	end)
+	sp.applyingDrop = false
+
+	if lastDropped then
+		lastDropped.coopWid = msg.wid
+		lastDropped:setPos(msg.x, msg.y)
+	end
+end)
+
+-- The world object with this network tag, if this machine has it.
+function sp.findDropped(wid)
+	for _, o in ipairs(game.worldObject and game.worldObject.objects or {}) do
+		if o.coopWid == wid and o._isValid ~= false then
+			return o
+		end
+	end
+end
+
+-- What each player carries is decided on their own machine: when the weapon list or ammo types change
+-- (pickup, drop, swap with a gun on the floor), the copies elsewhere load the same loadout ("loadout",
+-- coop/net/sync_world.lua). Replayed pickups alone drifted apart over a long mission.
+local function inventoryKey(p)
+	local parts = {}
+
+	for _, w in ipairs(p.weapons or {}) do
+		parts[#parts + 1] = tostring(w:getID()) .. "/" .. tostring(w.getAmmoType and w:getAmmoType())
+	end
+
+	return table.concat(parts, ",")
+end
+
+local function sendInventory()
+	local p = P[1]
+
+	if not p or p.dead or p ~= game.playerActor or p.targetWeapon then
+		return
+	end
+
+	local key = inventoryKey(p)
+
+	if key ~= sp.lastInv then
+		local first = sp.lastInv == nil
+
+		sp.lastInv = key
+
+		if not first then
+			local carry = {}
+
+			COOP.log.guard("inventory save", p.saveInterLevelData, p, carry)
+			session.send({ t = "loadout", data = carry }, true)
+		end
+	end
+end
 
 -- Posture. Replayed actions are fire-and-forget: if the copy can't do it at that moment (mid-action, input
 -- briefly off) it stays different for good (seen: a prone host shown standing). The owner streams its state
@@ -238,14 +416,58 @@ end
 -- copy is put on the same spot facing the same way, and the game's own wall check + climb do the rest.
 local origSetState = playerActor.setState
 
+-- Closets: bashing out is the climb key inside a closet. It is sent as "cbash" (the copies bash out too), and
+-- anyone bashing out of a closet takes everyone hiding in it along: your own player bashes out with them.
+local function closetOf(p)
+	return p.state and p.state.id == "player_closet" and p.state.getCloset and p.state:getCloset() or nil
+end
+
+local function bashOut(p)
+	context.run(p, KEYBOARD, function()
+		p.state:handleClimb()
+	end)
+end
+
 function playerActor.setState(self, state, ...)
-	if state and state.id == "player_climbing_over_wall" and self == P[1] and self == game.playerActor
-		and not context.inSwap() and sp.online() then
+	local own = self == P[1] and self == game.playerActor and not context.inSwap() and sp.online()
+
+	if state and state.id == "player_climbing_over_wall" and own then
 		session.send({ t = "climb", x = self.x, y = self.y, lx = self.lookNormalX, ly = self.lookNormalY }, true)
 	end
 
-	return origSetState(self, state, ...)
+	local bashing = state and state.id == "player_closet_bashing" and P.api.isCoopPlayer(self) and closetOf(self)
+
+	if bashing and own then
+		session.send({ t = "cbash" }, true)
+	end
+
+	local r = { pcall(origSetState, self, state, ...) }
+
+	if not r[1] then
+		error(r[2], 0)
+	end
+
+	local me = P[1]
+
+	if bashing and me and me ~= self and not me.dead and closetOf(me) == bashing then
+		-- Usually from inside a teammate's replay (a swap), where the send above doesn't fire for us.
+		if sp.online() then
+			session.send({ t = "cbash" }, true)
+		end
+
+		COOP.log.guard("bash out together", bashOut, me)
+	end
+
+	return unpack(r, 2)
 end
+
+session.on("cbash", function(msg)
+	local r = P.api.actorFor(msg.n)
+
+	if r and r ~= P[1] and not r.dead and closetOf(r) then
+		COOP.log.guard("closet bash replay", bashOut, r)
+	end
+end)
 
 session.on("climb", function(msg)
 	local r = P.api.actorFor(msg.n)
@@ -543,6 +765,7 @@ function sp.tick(dt)
 	end
 
 	sendWeapon()
+	sendInventory()
 
 	if session.isHost() then
 		sp.hpTimer = sp.hpTimer - dt

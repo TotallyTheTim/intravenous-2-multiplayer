@@ -81,7 +81,13 @@ local function sendStates(full)
 	for _, npc in ipairs(game.worldObject:getNPCs()) do
 		local id = npc.getID and npc:getID()
 
-		if id and not npc.dead then
+		if id and npc.dead then
+			-- The full set also names the dead: a client that missed an "ndie" (loading, packet order) still
+			-- puts that NPC down instead of keeping it standing.
+			if full then
+				list[#list + 1] = { id = id, dead = true }
+			end
+		elseif id then
 			local s = stateOf(npc)
 			local prev = sn.last[id]
 			local changed = full or not prev
@@ -115,7 +121,20 @@ session.on("npcs", function(msg)
 	end
 
 	for _, s in ipairs(msg.l) do
-		sn.targets[s.id] = s
+		if s.dead then
+			sn.targets[s.id] = nil
+
+			local npc = game.getObjectByID(s.id)
+
+			if npc and not npc.dead and npc.die then
+				sn.applying = true
+				npc.coopHostDeath = true
+				COOP.log.guard("npc die (resync)", npc.die, npc, nil)
+				sn.applying = false
+			end
+		else
+			sn.targets[s.id] = s
+		end
 	end
 end)
 
@@ -144,7 +163,9 @@ local function applyTargets(dt)
 			npc.health = s.hp
 
 			if s.unc ~= (npc.unconscious and true or false) then
+				sn.applying = true
 				COOP.log.guard("npc unconscious", npc.setUnconscious, npc, s.unc)
+				sn.applying = false
 			end
 
 			-- Alertness feeds the global counters behind combat state and music (npcAlertnessStates).
@@ -180,6 +201,29 @@ if goon then
 		end
 
 		return origUpdate(self, dt, ...)
+	end
+
+	-- A puppet only changes life state through the host: a lethal local hit used to run the world's death
+	-- check (_die -> makeFallen) and leave the puppet lying there while the host's NPC was fine. Local
+	-- damage and knockouts are ignored too; health and unconsciousness come in the host's state stream.
+	-- goon.die only queues the death; _die runs later from the world's death check. So the host's death
+	-- message marks the NPC (coopHostDeath) and _die lets exactly those through.
+	for _, name in ipairs({ "_die", "takeDamage", "setUnconscious" }) do
+		local orig = goon[name]
+
+		if orig then
+			goon[name] = function(self, ...)
+				if puppets() and not sn.applying and not (name == "_die" and self.coopHostDeath) then
+					if name == "_die" then
+						self.IN_DEATH_QUEUE = nil -- else die() ignores this NPC for good
+					end
+
+					return
+				end
+
+				return orig(self, ...)
+			end
+		end
 	end
 
 	local origDie = goon.die
@@ -246,6 +290,7 @@ session.on("ndie", function(msg)
 	if npc and not npc.dead then
 		sn.targets[msg.id] = nil
 		sn.applying = true
+		npc.coopHostDeath = true
 		COOP.log.guard("npc die", npc.die, npc, deref(msg.att))
 		sn.applying = false
 	end

@@ -403,6 +403,18 @@ function playerActor.finalizeVisibility(self, ...)
 	return r
 end
 
+-- A downed co-op player stays in the world as a body (revive target). Bullets fly through it, as through a
+-- dead NPC: it used to stop them like a wall. (Returning true from onHitBullet keeps the bullet going.)
+local origOnHitBullet = playerActor.onHitBullet
+
+function playerActor.onHitBullet(self, ...)
+	if self.dead and players.isCoopPlayer(self) then
+		return true
+	end
+
+	return origOnHitBullet(self, ...)
+end
+
 -- Only the primary drives the shared interaction selector; otherwise P2's update would steal P1's
 -- highlighted door/item every frame. (P2 interaction is a later milestone.)
 local origSelectorUpdate = objectSelector.update

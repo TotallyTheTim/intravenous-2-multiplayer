@@ -69,3 +69,134 @@ function cam.constrain(p)
 		p:setMoveDirection(mx - nx * away, my - ny * away)
 	end
 end
+
+-- Screen isolation. Anything run for the other player (context swap: its update, replayed actions) acts on
+-- that player only. The game's player code also drives this screen: camera follows/pans (closet, vault,
+-- door bash, kicking, cinematic actions), mouse warps (joystick aim), HUD hide/show, slow motion, blur and
+-- shared UI states (weapon/ammo menus, flashbang and hurt overlays). From a swap those would move this
+-- screen to the other player or hand it their menu, so they do nothing there.
+do
+	local G = COOP.native and COOP.native.G
+	local inSwap = COOP.context.inSwap
+
+	local function guard(tbl, names)
+		for _, name in ipairs(names) do
+			local orig = tbl and tbl[name]
+
+			if orig then
+				tbl[name] = function(...)
+					if inSwap() then
+						return
+					end
+
+					return orig(...)
+				end
+			end
+		end
+	end
+
+	guard(camera, { "setPosition", "setMousePosition", "addCameraApproach", "clearCameraApproachActions",
+		"setZoomLevel", "setScale", "saveFocus", "restoreFocus", "blockInputFor" })
+
+	if G then
+		guard(G.love.mouse, { "setPosition", "setGrabbed", "setVisible" })
+		guard(G.game, { "hideHUD", "showHUD", "setTimescale" })
+		guard(G.frameController, { "startRenderingBlur", "stopRenderingBlur" })
+		guard(G.mouseVisibilityHandler, { "forceShowMouse" })
+		guard(G.objectSelector, { "hideUI", "showUI" })
+
+		local shared = {}
+
+		for _, mod in ipairs({ "game/player/player_weapon_selection_fade_out_state", "game/player/player_ammo_selection_state",
+			"game/player/use_nvg_state", "game/player/player_flashbanged_effect", "game/player/player_hurt_effect_state",
+			"game/player/radio_chatter_state", "game/player/player_slomo" }) do
+			local ok, state = pcall(G.require, mod)
+
+			if ok and type(state) == "table" then
+				shared[state] = true
+			end
+		end
+
+		local gss = G.gameStateService
+		local origAdd = gss.addState
+
+		gss.addState = function(self, state, ...)
+			if inSwap() and shared[state] then
+				return
+			end
+
+			return origAdd(self, state, ...)
+		end
+	end
+end
+
+-- Screen effects: one shared hurt effect (hit flash, low-health and death desaturation, NVG tint) and one
+-- flashbang effect. The player code drives them for whichever player it handles, so the other player's
+-- hits, NVG and death showed on this screen, and a newly spawned co-op player even took the effect over
+-- (playerActor.init sets itself as its player): when that player died, this screen turned gray. They now
+-- only follow this screen's player.
+do
+	local screenPlayer = COOP.context.screenPlayer
+	local owner = nil -- the player whose method is running and may touch the effects
+
+	for _, name in ipairs({ "takeDamage", "enableNVG", "disableNVG", "blind", "load", "loadNVG", "reset", "init", "remove" }) do
+		local orig = playerActor[name]
+
+		if orig then
+			playerActor[name] = function(self, ...)
+				local prev = owner
+
+				owner = self
+				local r = { pcall(orig, self, ...) }
+				owner = prev
+
+				if not r[1] then
+					error(r[2], 0)
+				end
+
+				return unpack(r, 2)
+			end
+		end
+	end
+
+	local function foreign(p)
+		if COOP.players.api and COOP.players.api.restoringSingletons then
+			return false -- the handover/revive hands the effect to the new primary on purpose
+		end
+
+		local mine = screenPlayer()
+
+		return p ~= nil and mine ~= nil and p ~= mine
+	end
+
+	for _, fx in ipairs({ playerActor.hurtEffectState, playerActor.blindEffectState }) do
+		for name, orig in pairs(fx) do
+			if type(orig) == "function" and not name:find("^get") and not name:find("^is") then
+				fx[name] = function(self, ...)
+					if name == "setPlayerObject" then
+						if foreign((...)) then
+							return
+						end
+					elseif foreign(owner) then
+						return
+					end
+
+					return orig(self, ...)
+				end
+			end
+		end
+	end
+
+	-- The other player's night vision cone would light up this screen's view.
+	for _, name in ipairs({ "enableNVGCone", "disableNVGCone" }) do
+		local orig = playerActor[name]
+
+		playerActor[name] = function(self, ...)
+			if foreign(self) then
+				return
+			end
+
+			return orig(self, ...)
+		end
+	end
+end

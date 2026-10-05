@@ -154,6 +154,29 @@ if mainMenu and mainMenu.menuCreators then
 		return origCreate(self, ...)
 	end
 
+	-- Root cause of the menu-over-level reports: the startup splash builds the main menu when it ends
+	-- (splash_extension.lua). A level loaded before that (quick join, test automation) then got the menu
+	-- drawn over it. With a level running, the splash just goes away.
+	local splash = G.splash
+
+	if splash and splash.releaseSplashTextures then
+		local origRelease = splash.releaseSplashTextures
+
+		splash.releaseSplashTextures = function(self, ...)
+			if game.worldObject then
+				for k in pairs(self.images or {}) do
+					self.images[k] = nil
+				end
+
+				self:hide()
+
+				return
+			end
+
+			return origRelease(self, ...)
+		end
+	end
+
 	-- Mods may load after the first main menu was built.
 	if mainMenu.active and not game.worldObject then
 		COOP.log.guard("menu rebuild", mainMenu.create, mainMenu)

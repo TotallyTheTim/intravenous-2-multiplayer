@@ -115,6 +115,21 @@ function render.onFrameFinished(self, ...)
 		log.guard("frame", fn, dt)
 	end
 
+	-- Player-facing screen-space drawing (teammate pointer), before the debug overlay.
+	log.guard("pointer", function()
+		if COOP.pointer then
+			local g = love.graphics
+
+			g.push("all")
+			g.origin()
+			g.setCanvas()
+			g.setShader()
+			COOP.pointer.draw()
+			COOP.pointer.drawBar()
+			g.pop()
+		end
+	end)
+
 	if log.visible then
 		log.guard("overlay", function()
 			local g = love.graphics

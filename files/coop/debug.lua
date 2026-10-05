@@ -85,6 +85,35 @@ function debug.teleportToInteractable()
 	COOP.log.info(string.format("debug: P2 next to %s at %d,%d", tostring(best.class or best), bx, by))
 end
 
+-- Put this side's own player next to the nearest interactable whose class matches `pattern`, facing it.
+-- Writes "class x y" (or "none") to goto_<pid>.txt for the test runner.
+function debug.goTo(pattern)
+	local p = COOP.players[1]
+	local best, bestDist, bx, by
+
+	for _, o in ipairs(game.worldObject.objects) do
+		if tostring(o.class):find(pattern) and o.isValid and o:isValid() then
+			local ox, oy = o:getObjectQueryPos(p)
+			local d = (ox - p.x) ^ 2 + (oy - p.y) ^ 2
+
+			if not bestDist or d < bestDist then
+				best, bestDist, bx, by = o, d, ox, oy
+			end
+		end
+	end
+
+	local out = "none"
+
+	if best then
+		p:setPos(p:adjustSpawnPosition(bx - 20, by))
+		p:setTargetViewAngle(math.atan2(by - p.y, bx - p.x))
+		p:snapLookAngle()
+		out = string.format("%s %d %d", tostring(best.class), bx, by)
+	end
+
+	pcall(COOP.native.G.love.filesystem.write, "goto_" .. COOP.agent.pid .. ".txt", out)
+end
+
 function debug.killPrimary()
 	local p = game.playerActor
 
@@ -108,8 +137,89 @@ local function pstate(p)
 		return "-"
 	end
 
-	return string.format("%s/%s/%s/hp%s/%s", p.dead and "dead" or "alive", tostring(p.state and p.state.id),
-		p.inputEnabled and "in" or "noin", tostring(p.health and math.floor(p.health)), tostring(p.maxHealth and math.floor(p.maxHealth)))
+	return string.format("%s/%s/%s/hp%s/%s/@%d,%d", p.dead and "dead" or "alive", tostring(p.state and p.state.id),
+		p.inputEnabled and "in" or "noin", tostring(p.health and math.floor(p.health)), tostring(p.maxHealth and math.floor(p.maxHealth)),
+		p.x or 0, p.y or 0)
+end
+
+-- Every object's runtime state (the game's own saveRuntime), scalar fields only, one line per object, to
+-- objdump_<pid>.txt: diffing host and client shows which objects drift apart.
+function debug.dumpObjects()
+	local lines = {}
+
+	for _, o in ipairs(game.worldObject.objects) do
+		local id = o.getID and o:getID()
+
+		if id and o.saveRuntime then
+			local ok, data = pcall(o.saveRuntime, o)
+
+			if ok and type(data) == "table" then
+				local keys = {}
+
+				for k, v in pairs(data) do
+					local t = type(v)
+
+					if t == "number" then
+						keys[#keys + 1] = k .. "=" .. string.format("%.1f", v)
+					elseif t == "boolean" or t == "string" then
+						keys[#keys + 1] = k .. "=" .. tostring(v)
+					end
+				end
+
+				table.sort(keys)
+				lines[#lines + 1] = tostring(o.class) .. " " .. id .. " " .. table.concat(keys, " ")
+			end
+		end
+	end
+
+	table.sort(lines)
+	pcall(COOP.native.G.love.filesystem.write, "objdump_" .. COOP.agent.pid .. ".txt", table.concat(lines, "\n"))
+end
+
+-- World loads finished on this instance (the test runner waits for a fresh one after a reload).
+debug.loads = 0
+
+events:addFunctionReceiver(debug, function()
+	debug.loads = debug.loads + 1
+end, game.EVENTS.FINISHED_LOAD)
+
+-- Shared UI game states that are open on this screen (weapon/ammo menus, hold states, overlays).
+function debug.activeUI()
+	local G = COOP.native.G
+	local names = { weaponsel = "game/player/player_weapon_selection_fade_out_state", ammosel = "game/player/player_ammo_selection_state",
+		drop = "game/player/drop_weapon_state", reload = "game/player/reload_weapon_state", nvg = "game/player/use_nvg_state",
+		hurt = "game/player/player_hurt_effect_state", flash = "game/player/player_flashbanged_effect" }
+	local on = {}
+
+	for short, mod in pairs(names) do
+		local ok, st = pcall(G.require, mod)
+
+		if ok and type(st) == "table" and st.isActive and st:isActive() then
+			on[#on + 1] = short
+		end
+	end
+
+	table.sort(on)
+
+	return #on > 0 and table.concat(on, ",") or "none"
+end
+
+-- Weapon in hand per slot: P1id:ammo|P2id:ammo
+function debug.weapons()
+	local out = {}
+
+	for slot = 1, 2 do
+		local p, s = COOP.players[slot], "-"
+
+		if p then
+			s = p.weapon and (tostring(p.weapon:getID()) .. ":" .. tostring(p.weapon.getAmmoType and p.weapon:getAmmoType())) or "none"
+			s = s .. ":n" .. #p.weapons
+		end
+
+		out[slot] = s
+	end
+
+	return table.concat(out, "|")
 end
 
 -- One line of facts for assertions: PROBE key=value ...
@@ -132,6 +242,12 @@ function debug.probe(tag)
 		"saving=" .. tostring(G.game.savingGame),
 		"finished=" .. tostring(game.worldObject and game.worldObject:getLevelFinished() or false),
 		"banner=" .. tostring(COOP.banner and COOP.banner:gsub("%s", "_") or "none"),
+		"cam=" .. string.format("%d,%d", camera.x or 0, camera.y or 0),
+		"ui=" .. debug.activeUI(),
+		"loads=" .. debug.loads,
+		"wep=" .. debug.weapons(),
+		"menu=" ..tostring(G.mainMenu:getIngameMenuCreated() and true or false),
+		"reviving=" .. tostring(next(COOP.revive.active) ~= nil or COOP.revive.clientReviving == true),
 		"errs=" .. COOP.log.errors,
 	}
 

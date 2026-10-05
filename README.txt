@@ -31,8 +31,12 @@ Good to know
 - The host's game is the real one: enemies, damage, deaths, doors, saving and level changes follow the host.
 - If you die, you watch your friend. A cutscene or the level exit brings you back next to them.
 - If both die, the host presses R (or F9 for the last quicksave); the joiner follows automatically.
-- Downed teammate: stand on them and hold E for 3 s to revive them. It costs you half your max health
+- Cutscenes are the host's: when the host triggers one, the joiner is brought to the scene, and the host
+  clicks through the dialogue and makes the choices (the joiner sees the same lines). Each player still
+  picks their own loadout.
+- Downed teammate: stand on them and pick "Revive" (E). It takes 3 s and costs you half your max health
   for the rest of the level, so every revive makes you easier to kill.
+- A cyan line by your player points to your teammate; it turns into a dot on them when they're on screen.
 - Only the host can save. Reset, quickload and the next level are the host's call; the joiner follows.
 - Leaving: Multiplayer > Leave. If the host quits, the joiner returns to the main menu.
 

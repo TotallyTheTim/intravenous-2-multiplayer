@@ -23,16 +23,20 @@ local session = COOP.net.session
 local context = COOP.context
 local P = COOP.players
 local CONTROLLER = inputService.INPUT_TYPES.CONTROLLER
+-- Replayed actions take the game's keyboard paths: on the controller paths reload/drop/NVG/holster open
+-- hold-menus (shared game states that take over this screen's input). Aim comes from the replayed look angle.
+local KEYBOARD = inputService.INPUT_TYPES.KEYBOARD
 
 -- Every playerActor method the game's key binds / pad actions call (key_binds.lua, input_joystick.lua),
--- except movement/aim (streamed), slow-mo (host world only) and selection-cycling UI.
+-- except movement/aim (streamed), slow-mo (host world only), weapon/ammo selection (the game's menus: the
+-- result is sent as "wep") and the climb key (vaults are sent as "climb", door key actions as "dact").
 local ACTIONS = {
 	"handleFireKey", "handleFireKeyRelease", "handleAimKey", "handleAimKeyRelease",
 	"attemptReload", "attemptReloadRelease", "attemptMelee", "attemptMeleeRelease",
-	"attemptSprintStart", "attemptSprintEnd", "attemptSelectWeapon", "attemptProne",
-	"attemptClimb", "attemptClimbEnd", "handleWeaponHolster", "handleWeaponHolsterRelease",
+	"attemptSprintStart", "attemptSprintEnd", "attemptProne",
+	"handleWeaponHolster", "handleWeaponHolsterRelease",
 	"handleDropWeapon", "handleDropWeaponRelease", "handleDropArmor", "attemptSwitchFiremode",
-	"attemptEndSwitchFiremode", "attemptStartSwitchAmmo", "handleFinishSwitchAmmo", "attemptWhistle",
+	"attemptEndSwitchFiremode", "attemptWhistle",
 	"attemptUnloadNearbyWeapons", "attemptNightvision", "handleNVGUseRelease", "attemptUseMic", "attemptUseMicEnd",
 }
 
@@ -77,6 +81,8 @@ local function moveAxes(p)
 	return mx, my
 end
 
+local sendWeapon, reconcile, FREE
+
 local function sendState()
 	local p = P[1]
 
@@ -93,9 +99,154 @@ local function sendState()
 		mx = mx,
 		my = my,
 		look = p.targetLookAngRad or p:getViewAngleRad(),
-		use = COOP.revive and COOP.revive.holdingInteract() or nil, -- holding E: teammate revive
+		st = p.state and p.state.id,
 	}, false)
 end
+
+-- Weapon in hand and its ammo type, sent when either changes; the other side plays the normal holster/draw.
+local lastWep
+
+local function weaponKey(p)
+	local w = p.weapon
+
+	if not w then
+		return "none"
+	end
+
+	return tostring(w:getID()) .. "/" .. tostring(w.getAmmoType and w:getAmmoType())
+end
+
+sendWeapon = function()
+	local p = P[1]
+
+	if not p or p.dead or p ~= game.playerActor or p.targetWeapon then
+		return
+	end
+
+	local key = weaponKey(p)
+
+	if key ~= lastWep then
+		lastWep = key
+
+		local w, index = p.weapon, nil
+
+		for i, other in ipairs(p.weapons) do
+			if other == w then
+				index = i
+			end
+		end
+
+		session.send({ t = "wep", i = index, id = w and w:getID(), ammo = w and w.getAmmoType and w:getAmmoType() }, true)
+	end
+end
+
+session.on("wep", function(msg)
+	local r = P[2]
+
+	if not r or r.dead or not msg.i then
+		return
+	end
+
+	local w = r.weapons[msg.i]
+
+	if not w or w:getID() ~= msg.id then
+		w = nil
+
+		for _, other in ipairs(r.weapons) do
+			if other:getID() == msg.id then
+				w = other
+			end
+		end
+	end
+
+	if not w then
+		return
+	end
+
+	context.run(r, KEYBOARD, function()
+		if r.weapon ~= w and r.targetWeapon ~= w then
+			r:beginWeaponSwitch(w)
+		end
+
+		if msg.ammo and w.getAmmoType and w:getAmmoType() ~= msg.ammo and w.switchAmmoType then
+			w:switchAmmoType(msg.ammo)
+		end
+	end)
+end)
+
+events:addFunctionReceiver(sp, function()
+	lastWep = nil -- new world: resend
+end, game.EVENTS.FINISHED_LOAD)
+
+-- Posture. Replayed actions are fire-and-forget: if the copy can't do it at that moment (mid-action, input
+-- briefly off) it stays different for good (seen: a prone host shown standing). The owner streams its state
+-- and the copy is corrected when it has disagreed for a moment, through the game's own transitions.
+FREE = { player_main_state = true, player_prone = true }
+local mismatch = 0
+
+reconcile = function(r, s, dt)
+	local mine, theirs = r.state and r.state.id, s.st
+
+	if not theirs or mine == theirs then
+		mismatch = 0
+
+		return
+	end
+
+	mismatch = mismatch + dt
+
+	if mismatch < 0.6 then
+		return
+	end
+
+	mismatch = 0
+
+	context.run(r, KEYBOARD, function()
+		if FREE[mine] and FREE[theirs] then
+			r:attemptProne() -- toggles between standing and prone
+		elseif theirs == "player_main_state" and mine == "player_closet" then
+			r.state:handleInteract() -- step out
+		else
+			return
+		end
+
+		if COOP.DEBUG then
+			COOP.log.info("posture: " .. tostring(mine) .. " -> " .. tostring(theirs))
+		end
+	end)
+end
+
+-- Vaults. Sprinting into a low wall or window vaults on its own (no key), so it is sent when it starts: the
+-- copy is put on the same spot facing the same way, and the game's own wall check + climb do the rest.
+local origSetState = playerActor.setState
+
+function playerActor.setState(self, state, ...)
+	if state and state.id == "player_climbing_over_wall" and self == P[1] and self == game.playerActor
+		and not context.inSwap() and sp.online() then
+		session.send({ t = "climb", x = self.x, y = self.y, lx = self.lookNormalX, ly = self.lookNormalY }, true)
+	end
+
+	return origSetState(self, state, ...)
+end
+
+session.on("climb", function(msg)
+	local r = P[2]
+
+	if not r or r.dead then
+		return
+	end
+
+	r:setPos(msg.x, msg.y)
+	r.lookNormalX, r.lookNormalY = msg.lx, msg.ly
+
+	context.run(r, KEYBOARD, function()
+		local ok = r.state and r.state.handleClimb and r:findClimbableWall() and r.state:handleClimb()
+
+		if COOP.DEBUG then
+			COOP.log.info("climb replay: " .. (ok and "vaulting" or "no wall here"))
+		end
+	end)
+end)
 
 session.on("ps", function(msg)
 	if not sp.awaitingLoad then
@@ -196,7 +347,7 @@ session.on("act", function(msg)
 			r:setPos(msg.x, msg.y)
 		end
 
-		context.run(r, CONTROLLER, function()
+		context.run(r, KEYBOARD, function()
 			playerActor[msg.a](r, msg.arg)
 		end)
 	end
@@ -224,7 +375,8 @@ local function applyHP(p, h)
 		-- A dead player stops streaming ps, so the corpse goes where the host says it fell.
 		p:setPos(h.x, h.y)
 		COOP.log.guard("net death", p._die, p, {})
-	elseif not h.dead and p.dead then
+	elseif not h.dead and (p.dead or (p.state and p.state.DEAD)) then
+		-- Also a body left in its dead state while flagged alive (shown dead here, alive elsewhere).
 		COOP.log.guard("net revive", P.api.revive, p, h.x, h.y)
 	elseif not p.dead and p.health ~= h.hp then
 		p.health = h.hp
@@ -289,6 +441,8 @@ end)
 function sp.spawnCarry(slot)
 	if session.isClient() and slot == 2 then
 		return sp.hostCarry
+	elseif session.isHost() and slot == 2 then
+		return sp.joinerCarry -- the joiner's own loadout (last pick or checkpoint), nil before the first
 	end
 end
 
@@ -310,6 +464,8 @@ function sp.tick(dt)
 		sendState()
 	end
 
+	sendWeapon()
+
 	if session.isHost() then
 		sp.hpTimer = sp.hpTimer - dt
 
@@ -319,10 +475,15 @@ function sp.tick(dt)
 		end
 	end
 
-	-- Keep the remote actor on the position its owner reports.
 	local r, s = P[2], sp.remote
 
 	if r and s and not r.dead then
+		reconcile(r, s, dt)
+	end
+
+	-- Keep the remote actor on the position its owner reports (only while it moves freely: climbing and
+	-- closets place the actor themselves).
+	if r and s and not r.dead and FREE[r.state and r.state.id] then
 		local dx, dy = s.x - r.x, s.y - r.y
 		local d = math.sqrt(dx * dx + dy * dy)
 

@@ -73,8 +73,10 @@ end
 -- playerActor.init binds several class-level singletons to the instance being built and claims the
 -- "player" object ID. Give them back to the primary.
 local function restoreSingletons(primary, extra)
+	players.restoringSingletons = true
 	playerActor.aimData:setPlayer(primary)
 	playerActor.hurtEffectState:setPlayerObject(primary)
+	players.restoringSingletons = false
 	playerActor.sloMo.playerObj = primary
 	playerActor.sloMo:removeEventHandler()
 	playerActor.sloMo:initEventHandler()
@@ -121,6 +123,9 @@ function players.spawn(slot)
 	end
 	context.run(p2, CONTROLLER, function()
 		p2:loadInterLevelData(carry)
+		-- A new actor starts with every skill at level 1 (slower, noisier); P1 reads the campaign's skills.
+		-- Without this each side's copy of the other player moved slower than the real one (rubber-banding).
+		p2:updateSkillReferences()
 		p2:setInputState(true)
 	end)
 
@@ -165,6 +170,12 @@ do
 			renderer[name] = function(self, ...)
 				if context.inSwap() then
 					return
+				end
+
+				-- A downed co-op player drops their weapon (owner nil) while the renderer still tracks it;
+				-- verifyVisibility would then index a nil weaponOwner (crash 2026-10-05 10-42-18).
+				if self.weapon and not self.weapon:getOwner() then
+					self.weapon = nil
 				end
 
 				return orig(self, ...)
@@ -334,7 +345,9 @@ local origFinalize = playerActor.finalizeVisibility
 function playerActor.finalizeVisibility(self, ...)
 	local r = origFinalize(self, ...)
 
-	if self == game.playerActor and not context.inSwap() then
+	-- Shared vision is for one shared screen (local co-op). Online each screen sees what its own player sees;
+	-- merging the other's made this screen go dark whenever they were in a vent (vision 0 there).
+	if self == game.playerActor and not context.inSwap() and not COOP.net.session.role then
 		for _, p in ipairs(players.others()) do
 			context.run(p, CONTROLLER, origFinalize, p)
 		end
@@ -398,6 +411,8 @@ function players.revive(p, x, y)
 	-- The save holds the current state, player_dead: loading it would put the "revived" player straight
 	-- back into it (and player_dead.onEntered sets game.gameOver, which blocks dialogue and input).
 	data.state = nil
+	-- Same for the avatar: its save is the death pose (legs layer off, one-shot death animation).
+	data.avatar = nil
 	players.reviving = true
 	context.run(p, CONTROLLER, p.reset, p, data)
 	p.dead = false
@@ -406,6 +421,25 @@ function players.revive(p, x, y)
 	if p.state and p.state.DEAD then
 		p:setState(p:getStateObject(p.startState))
 	end
+
+	-- Stand back up: idle + weapon pose (what returnToNormal does after other actions), all layers on.
+	-- Each section goes off and on: death freed the legs' sprites (resetRender) while reset left the section
+	-- flagged "on", and drawing those anims crashes (actor_anim drawAnimation, nil spriteBatch). Showing a
+	-- section again re-picks its frames and sprites.
+	context.run(p, CONTROLLER, function()
+		p:updateSkillReferences()
+		-- What closing the pause menu does: without it a revived player kept a stale aim/move state and
+		-- walked slowly until the next pause.
+		p:checkSprintState()
+		p:resetMoveState()
+		p:handleAimModeReturn()
+		p:playStandAnimation()
+
+		for _, section in ipairs(playerAvatar.SECTION_LIST) do
+			p.avatar:setSectionState(section, false)
+			p.avatar:setSectionState(section, true)
+		end
+	end)
 
 	game.gameOver = false
 
@@ -416,11 +450,24 @@ function players.revive(p, x, y)
 		p:setCameraEnabled(true)
 		restoreSingletons(p, other)
 		game.setPlayerActor(p)
+		-- The reset ran in a swap, so its HUD frame was created hidden (addHUDElement hides elements made for
+		-- the other player) and HUD show was blocked: build a fresh one now that p is this screen's player.
+		players.killHUD(p)
+		COOP.log.guard("revived HUD", function()
+			p:verifyHUD()
+			p:verifyWeaponUI()
+			p:verifyHUDVisibility()
+		end)
 	elseif p ~= game.playerActor then
 		p:setCameraEnabled(false)
 	end
 
 	players.reviving = false
+
+	if COOP.revive then
+		COOP.revive.setBody(p, false)
+	end
+
 	COOP.ai.onPlayerAdded(p)
 	COOP.log.info("P" .. tostring(p.coopSlot or 1) .. " revived")
 end
@@ -496,6 +543,12 @@ function playerActor._die(self, info)
 	deadState.handleCamera = function() end
 	self:setState(deadState)
 	game.gameOver = false
+
+	-- The body offers "Revive" to the teammate (coop/revive.lua).
+	if COOP.revive then
+		COOP.revive.setBody(self, true)
+	end
+
 	COOP.log.info("P" .. tostring(self.coopSlot or 1) .. " is down")
 
 	if self == game.playerActor then

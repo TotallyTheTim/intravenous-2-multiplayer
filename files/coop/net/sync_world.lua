@@ -49,13 +49,119 @@ function objectSelector.attemptInteract(self, p, optIndex, ...)
 		local obj = list[self.objectIndex] and list[self.objectIndex]:getInteractObject()
 		local id = obj and obj.getID and obj:getID()
 
-		if id then
+		-- Player bodies have different IDs on each side; their only option (revive) has its own message.
+		if id and not P.api.isCoopPlayer(obj) then
 			session.send({ t = "int", id = id, opt = optIndex or self.interactionIndex }, true)
 		end
 	end
 
-	return origAttempt(self, p, optIndex, ...)
+	-- The interaction is already on its way as "int"; door actions it performs aren't sent again as "dact".
+	sw.sendingInt = true
+	local r = { pcall(origAttempt, self, p, optIndex, ...) }
+	sw.sendingInt = false
+
+	if not r[1] then
+		error(r[2], 0)
+	end
+
+	return unpack(r, 2)
 end
+
+-- Door key (tap: open/close, unlock, lockpick; hold: bash). The game runs it through one door controller
+-- that belongs to this screen: it acts on the door under this screen's cursor. Replayed for the other
+-- player (the climb key doubles as the door key) it opened/closed/bashed whatever door the host pointed at,
+-- and the joiner's own door actions never reached the host (only the resulting angle did, which the host's
+-- door stream then reverted). The controller now ignores the other player, and the door actions it
+-- performs for the local player are sent as "dact" and performed by the other side's copy of that player.
+for _, name in ipairs({ "attemptInteractDoor", "attemptInteractDoorStop" }) do
+	local orig = objectSelector[name]
+
+	objectSelector[name] = function(self, p, ...)
+		if context.inSwap() then
+			return
+		end
+
+		return orig(self, p, ...)
+	end
+end
+
+-- Peeking through a door: the other side's copy of a player who peeks may stand a bit off the door's peek
+-- zone, the game then has no side for it and the peek state crashed (atan2 on nil). The copy takes the
+-- side it is closer to; the real player did peek.
+for _, class in pairs(G.objects.registeredByID) do
+	local orig = type(class) == "table" and rawget(class, "getPeekSide")
+
+	if orig then
+		class.getPeekSide = function(door, actorObj, ...)
+			local x, y = orig(door, actorObj, ...)
+
+			if x == nil and actorObj == P[2] and door.body then
+				local a = door.body:getAngle()
+				local dx, dy = actorObj.x - door.x, actorObj.y - door.y
+				local side = (math.cos(a + math.pi / 2) * dx + math.sin(a + math.pi / 2) * dy) < 0 and 1 or -1
+
+				return math.cos(a + side * math.pi / 2), math.sin(a + side * math.pi / 2)
+			end
+
+			return x, y
+		end
+	end
+end
+
+local DOOR_ACTIONS = { "interactDoor", "unlockDoor", "lockpickDoor", "beginDoorBash" }
+
+local function wrapDoorClass(class)
+	for _, name in ipairs(DOOR_ACTIONS) do
+		local orig = rawget(class, name)
+
+		if orig then
+			class[name] = function(door, actorObj, ...)
+				-- sw.inDact: a subclass override calling its base class sends once.
+				if sw.inDact or sw.sendingInt or context.inSwap() or actorObj ~= P[1] or actorObj ~= game.playerActor
+					or not online() or not (door.getID and door:getID()) then
+					return orig(door, actorObj, ...)
+				end
+
+				session.send({ t = "dact", id = door:getID(), m = name }, true)
+				sw.inDact = true
+				local r = { pcall(orig, door, actorObj, ...) }
+				sw.inDact = false
+
+				if not r[1] then
+					error(r[2], 0)
+				end
+
+				return unpack(r, 2)
+			end
+		end
+	end
+end
+
+for _, class in pairs(G.objects.registeredByID) do
+	if type(class) == "table" then
+		wrapDoorClass(class)
+	end
+end
+
+session.on("dact", function(msg)
+	local r = P[2]
+	local door = game.getObjectByID(msg.id)
+
+	if not r or r.dead or not door or not door[msg.m] then
+		return
+	end
+
+	context.run(r, inputService.INPUT_TYPES.KEYBOARD, function()
+		local can = ({ interactDoor = door.getCanOpen, unlockDoor = door.getCanUnlockDoor,
+			lockpickDoor = door.getCanLockpick, beginDoorBash = door.getCanBash })[msg.m]
+
+		if not can or can(door, r) then
+			door[msg.m](door, r)
+		elseif COOP.DEBUG then
+			COOP.log.info("dact " .. msg.id .. " " .. msg.m .. ": not possible here")
+		end
+	end)
+end)
 
 session.on("int", function(msg)
 	local r = P[2]
@@ -78,6 +184,172 @@ session.on("int", function(msg)
 			COOP.log.info(string.format("int %s opt=%s -> %s, state %s", msg.id, tostring(msg.opt), option and (ok and "done" or "check failed") or "no option", tostring(r.state and r.state.id)))
 		end
 	end)
+end)
+
+-- Security cameras ---------------------------------------------------------------------------------------
+-- They sweep on their own timer, so each world's copy drifted out of phase (seen 5 of 6 after 45 s). The
+-- host sends their movement state (the fields the game saves for them) every CAM_RATE seconds.
+--   cams (unreliable, host -> client): { l = { {id, angle, turn dir, turn time, disrupted, broken}, ... } }
+sw.CAM_RATE = 1
+sw.camTimer = 0
+
+local function securityCameras()
+	if sw.camWorld ~= game.worldObject then
+		sw.camWorld, sw.cams = game.worldObject, {}
+
+		for _, o in ipairs(game.worldObject.objects or {}) do
+			if o.class == "security_camera" and o.getID and o:getID() then
+				sw.cams[#sw.cams + 1] = o
+			end
+		end
+	end
+
+	return sw.cams
+end
+
+local function sendCameras(dt)
+	sw.camTimer = sw.camTimer - dt
+
+	if sw.camTimer > 0 then
+		return
+	end
+
+	sw.camTimer = sw.CAM_RATE
+
+	local list = {}
+
+	for _, c in ipairs(securityCameras()) do
+		if c:isValid() then
+			list[#list + 1] = { c:getID(), c.curViewAng, c.turnDir, c.turnTime, c.disrupted and true or false, c.broken and true or false }
+		end
+	end
+
+	if #list > 0 then
+		session.send({ t = "cams", l = list }, false)
+	end
+end
+
+-- A camera the client breaks (its shot, its melee) is reported: the host's replay of that shot may miss.
+local applyingCam = false
+
+for _, class in pairs(G.objects.registeredByID) do
+	local orig = type(class) == "table" and rawget(class, "breakCam")
+
+	if orig then
+		class.breakCam = function(cam, by, silent, ...)
+			if isClient() and not applyingCam and not cam.broken and cam.getID and cam:getID() then
+				session.send({ t = "cambreak", id = cam:getID() }, true)
+			end
+
+			return orig(cam, by, silent, ...)
+		end
+	end
+end
+
+session.on("cambreak", function(msg)
+	local c = session.isHost() and game.getObjectByID(msg.id)
+
+	if c and c.breakCam and not c.broken then
+		COOP.log.guard("camera broken by friend", c.breakCam, c, P[2]) -- noise as if their player broke it
+	end
+end)
+
+session.on("cams", function(msg)
+	if not isClient() then
+		return
+	end
+
+	for _, s in ipairs(msg.l) do
+		local c = game.getObjectByID(s[1])
+
+		if c and c.class == "security_camera" and c:isValid() then
+			COOP.log.guard("camera state", function()
+				c:loadCamMoveData({ curViewAng = s[2], turnDir = s[3], turnTime = s[4] })
+
+				if (c.disrupted and true or false) ~= s[5] then
+					c:setDisrupted(s[5])
+				end
+
+				-- breakCam, not setBroken: it also turns the light off. Setting only the flag made the camera
+				-- ignore this side's own hits afterwards (breakCam returns early when broken), so it never broke.
+				if s[6] and not c.broken then
+					applyingCam = true
+					c:breakCam(nil, true)
+					applyingCam = false
+				end
+			end)
+		end
+	end
+end)
+
+-- Walls (windows) ----------------------------------------------------------------------------------------
+-- Windows are wall tiles: breaking glass (shot, melee, vaulting through) swaps the tile's wall type
+-- (world.changeWall / changeWalls). Each side sends the tiles its own world changed; the other applies any
+-- that differ. Both directions, so a window broken by either player breaks on both screens.
+--   wall (reliable): { l = { {tile index, wall type id}, ... } }
+
+local applyingWall = false
+
+local function sendWalls(list)
+	if not applyingWall and #list > 0 and online() and not G.loadingScreen:isActive() then
+		session.send({ t = "wall", l = list }, true)
+	end
+end
+
+local origChangeWall, origChangeWalls = G.world.changeWall, G.world.changeWalls
+
+G.world.changeWall = function(self, index, id, ...)
+	local r = { origChangeWall(self, index, id, ...) }
+
+	if self == game.worldObject then
+		sendWalls({ { index, id } })
+	end
+
+	return unpack(r)
+end
+
+G.world.changeWalls = function(self, wallObj, id, ...)
+	local r = { origChangeWalls(self, wallObj, id, ...) }
+
+	if self == game.worldObject and wallObj and wallObj.getIndexes then
+		local list = {}
+
+		for _, index in ipairs(wallObj:getIndexes()) do
+			list[#list + 1] = { index, id }
+		end
+
+		sendWalls(list)
+	end
+
+	return unpack(r)
+end
+
+session.on("wall", function(msg)
+	local w = game.worldObject
+
+	if not w then
+		return
+	end
+
+	local grid = w:getFloorTileGrid()
+
+	applyingWall = true
+
+	for _, change in ipairs(msg.l) do
+		local index, id = change[1], change[2]
+
+		if grid:getWallID(index) ~= id then
+			COOP.log.guard("wall change", function()
+				w:changeWall(index, id)
+
+				local x, y = grid:indexToWorld(index)
+
+				w:updatePathfindingGrid(x, y, x, y)
+			end)
+		end
+	end
+
+	applyingWall = false
 end)
 
 -- Doors ---------------------------------------------------------------------------------------------------
@@ -110,13 +382,15 @@ end
 local function doorState(d)
 	local s = { k = doorKind(d), lk = d.locked and true or false }
 
+	-- "opened" for every kind: a door the client only saw swing (NPC or host opened it) kept opened=false,
+	-- so its door key offered "Open" on an open door and the action toggled it the wrong way on the host.
+	s.op = d.opened and true or false
+
 	if s.k == "swing" then
 		s.a = math.floor(d.body:getAngle() * 100 + 0.5)
 	elseif s.k == "slide" then
 		s.x, s.y = d.body:getPosition()
 		s.x, s.y = math.floor(s.x + 0.5), math.floor(s.y + 0.5)
-	else
-		s.op = d.opened and true or false
 	end
 
 	return s
@@ -162,6 +436,10 @@ local function applyDoor(d, s)
 	elseif s.k == "garage" and (d.opened and true or false) ~= s.op and d.interact and P[2] then
 		-- Opened on the other side (by its player or an NPC); play the same open/close here.
 		context.run(P[2], CONTROLLER, d.interact, d, P[2])
+	end
+
+	if s.k ~= "garage" then
+		d.opened = s.op
 	end
 
 	if (d.locked and true or false) ~= s.lk and d.setLocked then
@@ -258,6 +536,18 @@ local origSave = G.game.save
 -- game.save gives them back) but never reaches the disk: saves are the host's.
 G.game.save = function(...)
 	if not isClient() then
+		-- The save only holds the host's player. Remember the joiner's loadout as of this checkpoint: a reset
+		-- respawns the joiner's player with it (it used to get the host's loadout).
+		local r = P[2]
+
+		if session.isHost() and r and not r.dead then
+			local carry = {}
+
+			if pcall(r.saveInterLevelData, r, carry) then
+				COOP.net.players.joinerCarry = carry
+			end
+		end
+
 		return origSave(...)
 	end
 
@@ -315,20 +605,63 @@ do
 			return
 		end
 
+		if session.isHost() and COOP.net.dialogue then
+			COOP.net.dialogue.onCutsceneStarted()
+		end
+
 		if session.isHost() and online() then
 			COOP.players.api.reviveAll()
 			COOP.net.players.sendHP() -- same reliable channel, so the revive arrives before the cutscene
-			session.send({ t = "cs", id = id }, true)
+			local p1 = COOP.players[1]
+
+			session.send({ t = "cs", id = id, x = p1 and p1.x, y = p1 and p1.y }, true)
+
+
 		end
 
 		return origCsStart(self, id, ...)
 	end
 
+	-- A cutscene can arrive while the client is still loading the host's world (no playerActor yet:
+	-- cutscene.start crashed on getWeapon). It waits until the client's player exists.
+	function sw.startPendingCutscene()
+		local id = sw.pendingCs
+
+		if id and not session.isClient() then
+			sw.pendingCs = nil -- left the session before it could play
+
+			return
+		end
+
+		if not id or not game.worldObject or not game.playerActor or G.loadingScreen:isActive() then
+			return
+		end
+
+		-- Cutscene actions move "the player": here that is the client's own player, wherever it is. Started
+		-- far away, it walked across the map to the host's scene (the camera seemed stuck to the host). It
+		-- joins the host at the scene first.
+		local at = sw.pendingCsPos
+
+		sw.pendingCs, sw.pendingCsPos = nil, nil
+
+		if at and not game.playerActor.dead then
+			local p = game.playerActor
+
+			COOP.log.guard("join host at cutscene", function()
+				p:setPos(p:adjustSpawnPosition(at.x + COOP.players.api.SPAWN_OFFSET, at.y))
+			end)
+		end
+
+		sw.applyingCutscene = true
+		COOP.log.guard("cutscene " .. tostring(id), cstate.start, cstate, id)
+		sw.applyingCutscene = false
+	end
+
 	session.on("cs", function(msg)
 		if isClient() then
-			sw.applyingCutscene = true
-			COOP.log.guard("cutscene " .. tostring(msg.id), cstate.start, cstate, msg.id)
-			sw.applyingCutscene = false
+			sw.pendingCs = msg.id
+			sw.pendingCsPos = msg.x and { x = msg.x, y = msg.y } or nil
+			sw.startPendingCutscene()
 		end
 	end)
 end
@@ -338,43 +671,119 @@ end
 -- together and nobody wanders off while the other is still talking. While a cutscene runs on either
 -- side nobody takes damage (the host decides damage), so a cutscene can't be lost or be a death trap.
 local WAIT_TEXT = "Waiting for your friend to finish the cutscene"
+local LOAD_TEXT = "Waiting for your friend to load in"
+local FREEZE = {} -- game DT blocker key: the waiting side's world stands still (NPCs too) until both are ready
+
+sw.MAX_CS_WAIT = 90 -- seconds; never hold a player longer than this for the other's cutscene
 
 session.on("csstate", function(msg)
 	sw.remoteCs = msg.on and true or false
+	sw.remoteCsId = msg.id
 end)
 
-function sw.anyCutscene()
-	return online() and (sw.localCs or sw.remoteCs) and true or false
+-- Waiting is for the cutscene both played. A client stuck in something else (a cutscene it started alone,
+-- one that never got its host data) must not hold the host: that showed the banner with no cutscene.
+local function friendInSameCutscene()
+	if not sw.remoteCs then
+		return false
+	end
+
+	return session.isClient() or sw.remoteCsId == nil or sw.remoteCsId == sw.lastCsId
 end
 
-local function paceCutscenes()
-	local nowCs = cutscene.state:getCutscene() ~= nil
+-- Host: the client hasn't loaded the world it was sent yet.
+local function friendLoading()
+	return session.isHost() and COOP.net.players.awaitingLoad and P[2] ~= nil
+end
 
-	if nowCs ~= sw.localCs then
-		sw.localCs = nowCs
-		session.send({ t = "csstate", on = nowCs }, true)
+function sw.anyCutscene()
+	return online() and (sw.localCs or sw.remoteCs or friendLoading()) and true or false
+end
+
+local function setFrozen(on)
+	if on ~= sw.frozen then
+		sw.frozen = on
+
+		if on then
+			G.love.addGameDTBlocker(FREEZE)
+		else
+			G.love.removeGameDTBlocker(FREEZE)
+		end
+	end
+end
+
+sw.setFrozen = setFrozen
+
+local function paceCutscenes()
+	-- A cutscene the host started that this client hasn't been able to play yet counts as running here.
+	local cs = cutscene.state:getCutscene()
+	local nowCs = cs ~= nil or sw.pendingCs ~= nil
+	local nowId = cs and cs.configID or sw.pendingCs
+
+	if cs then
+		sw.lastCsId = cs.configID
+	end
+
+	if nowCs ~= sw.localCs or nowId ~= sw.localCsId then
+		sw.localCs, sw.localCsId = nowCs, nowId
+		session.send({ t = "csstate", on = nowCs, id = nowId }, true)
 	end
 
 	local p = P[1]
-	local wait = not nowCs and sw.remoteCs and p and not p.dead and p == game.playerActor
+	local text = nil
 
-	if wait and not sw.waiting then
+	if not nowCs and p and not p.dead and p == game.playerActor then
+		if friendLoading() then
+			text = LOAD_TEXT
+		elseif friendInSameCutscene() then
+			text = WAIT_TEXT
+		end
+	end
+
+	-- Cap: whatever goes wrong on the other side, nobody stays frozen for good.
+	sw.waitedFor = text and (sw.waitedFor or 0) + love.timer.getDelta() or 0
+
+	if sw.waitedFor > sw.MAX_CS_WAIT then
+		if sw.waitedFor - love.timer.getDelta() <= sw.MAX_CS_WAIT then
+			COOP.log.info("stopped waiting for the other player after " .. sw.MAX_CS_WAIT .. " s")
+			COOP.notify("Your friend is taking long - continuing without waiting", 4)
+		end
+
+		text = nil
+	end
+
+	if text and not sw.waiting then
 		sw.waiting = true
 		p:resetMoveState()
 		p:setInputState(false)
-		COOP.banner = WAIT_TEXT
-	elseif not wait and sw.waiting then
+	elseif not text and sw.waiting then
 		sw.waiting = false
 
 		if p and not p.dead then
 			p:setInputState(true)
 		end
-
-		if COOP.banner == WAIT_TEXT then
-			COOP.banner = nil
-		end
 	end
+
+	if text then
+		COOP.banner = text
+	elseif COOP.banner == WAIT_TEXT or COOP.banner == LOAD_TEXT then
+		COOP.banner = nil
+	end
+
+	setFrozen(text ~= nil)
 end
+
+-- A new world (level change, reload, join): the cutscene flags described the old one. Both sides re-report.
+-- (Own receiver key: the game ignores a second receiver with the same key for one event.)
+events:addFunctionReceiver({}, function()
+	sw.localCs, sw.remoteCs, sw.localCsId, sw.remoteCsId = nil, false, nil, nil
+	sw.waiting = false
+	setFrozen(false)
+
+	if COOP.banner == WAIT_TEXT or COOP.banner == LOAD_TEXT then
+		COOP.banner = nil
+	end
+end, game.EVENTS.FINISHED_LOAD)
 
 local origTakeDamageCs = playerActor.takeDamage
 
@@ -399,8 +808,25 @@ events:addFunctionReceiver(sw, function()
 	end
 end, G.loadoutSelectionMenu.EVENTS.MENU_CLOSED)
 
+-- The host's pick may have happened while the client was still loading (that message found no player
+-- there): send the current loadout again once the client is in.
+session.on("loaded", function()
+	local p = P[1]
+
+	if session.isHost() and p then
+		local carry = {}
+
+		COOP.log.guard("loadout save", p.saveInterLevelData, p, carry)
+		session.send({ t = "loadout", data = carry }, true)
+	end
+end)
+
 session.on("loadout", function(msg)
 	local r = P[2]
+
+	if session.isHost() and msg.data then
+		COOP.net.players.joinerCarry = msg.data -- the joiner's pick also counts for a reset
+	end
 
 	if r and not r.dead and msg.data then
 		context.run(r, CONTROLLER, function()
@@ -479,6 +905,7 @@ end)
 
 function sw.tick(dt)
 	sw.wasClientInLevel = isClient()
+	sw.startPendingCutscene()
 
 	if session.isHost() and session.ready() then
 		local paused = G.mainMenu:getIngameMenuCreated() and true or false
@@ -493,6 +920,7 @@ function sw.tick(dt)
 
 	if not online() then
 		sw.localCs, sw.remoteCs = false, false
+		setFrozen(false)
 
 		-- The other player left while we waited for them: let go.
 		if sw.waiting then
@@ -502,7 +930,7 @@ function sw.tick(dt)
 				P[1]:setInputState(true)
 			end
 
-			if COOP.banner == WAIT_TEXT then
+			if COOP.banner == WAIT_TEXT or COOP.banner == LOAD_TEXT then
 				COOP.banner = nil
 			end
 		end
@@ -536,4 +964,6 @@ function sw.tick(dt)
 
 		sendDoors(full)
 	end
+
+	sendCameras(dt)
 end

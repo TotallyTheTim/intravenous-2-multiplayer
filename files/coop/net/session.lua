@@ -11,8 +11,12 @@ COOP.net.session = session
 
 local transport = COOP.net.transport
 
+-- Several modules may listen to one message type ("loaded": snapshot and loadout); all of them run.
 function session.on(msgType, fn)
-	session.handlers[msgType] = fn
+	local list = session.handlers[msgType] or {}
+
+	list[#list + 1] = fn
+	session.handlers[msgType] = list
 end
 
 function session.onState(fn)
@@ -153,9 +157,7 @@ local function onDisconnect(reason)
 end
 
 local function onMessage(msg)
-	local fn = session.handlers[msg.t]
-
-	if fn then
+	for _, fn in ipairs(session.handlers[msg.t] or {}) do
 		COOP.log.guard("net " .. tostring(msg.t), fn, msg)
 	end
 end

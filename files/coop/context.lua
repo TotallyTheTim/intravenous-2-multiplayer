@@ -12,6 +12,10 @@ function context.run(p, inputType, fn, ...)
 	local prevPlayer = game.playerActor
 	local prevType, prevKb = inputService.inputType, inputService._isKeyboard
 
+	if context.depth == 0 then
+		context.outer = prevPlayer
+	end
+
 	game.playerActor = p
 	context.depth = context.depth + 1
 
@@ -41,4 +45,13 @@ end
 
 function context.inSwap()
 	return context.depth > 0
+end
+
+-- The player this screen belongs to (camera, HUD, screen effects), also from inside a swap.
+function context.screenPlayer()
+	if context.depth > 0 then
+		return context.outer
+	end
+
+	return game.playerActor
 end

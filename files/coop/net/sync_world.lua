@@ -95,7 +95,7 @@ for _, class in pairs(G.objects.registeredByID) do
 		class.getPeekSide = function(door, actorObj, ...)
 			local x, y = orig(door, actorObj, ...)
 
-			if x == nil and actorObj == P[2] and door.body then
+			if x == nil and actorObj ~= P[1] and P.api.isCoopPlayer(actorObj) and door.body then
 				local a = door.body:getAngle()
 				local dx, dy = actorObj.x - door.x, actorObj.y - door.y
 				local side = (math.cos(a + math.pi / 2) * dx + math.sin(a + math.pi / 2) * dy) < 0 and 1 or -1
@@ -144,7 +144,7 @@ for _, class in pairs(G.objects.registeredByID) do
 end
 
 session.on("dact", function(msg)
-	local r = P[2]
+	local r = P.api.actorFor(msg.n)
 	local door = game.getObjectByID(msg.id)
 
 	if not r or r.dead or not door or not door[msg.m] then
@@ -164,7 +164,7 @@ session.on("dact", function(msg)
 end)
 
 session.on("int", function(msg)
-	local r = P[2]
+	local r = P.api.actorFor(msg.n)
 	local obj = game.getObjectByID(msg.id)
 
 	if not r or r.dead or not obj or not obj.getInteractOptions then
@@ -250,7 +250,7 @@ session.on("cambreak", function(msg)
 	local c = session.isHost() and game.getObjectByID(msg.id)
 
 	if c and c.breakCam and not c.broken then
-		COOP.log.guard("camera broken by friend", c.breakCam, c, P[2]) -- noise as if their player broke it
+		COOP.log.guard("camera broken by friend", c.breakCam, c, P.api.actorFor(msg.n)) -- noise as if their player broke it
 	end
 end)
 
@@ -433,9 +433,11 @@ local function applyDoor(d, s)
 			d.body:setPosition(s.x, s.y)
 			d:setPos(s.x, s.y)
 		end
-	elseif s.k == "garage" and (d.opened and true or false) ~= s.op and d.interact and P[2] then
-		-- Opened on the other side (by its player or an NPC); play the same open/close here.
-		context.run(P[2], CONTROLLER, d.interact, d, P[2])
+	elseif s.k == "garage" and (d.opened and true or false) ~= s.op and d.interact and P.api.remotes()[1] then
+		-- Opened on the other side (by a player or an NPC); play the same open/close here.
+		local by = P.api.remotes()[1]
+
+		context.run(by, CONTROLLER, d.interact, d, by)
 	end
 
 	if s.k ~= "garage" then
@@ -538,13 +540,13 @@ G.game.save = function(...)
 	if not isClient() then
 		-- The save only holds the host's player. Remember the joiner's loadout as of this checkpoint: a reset
 		-- respawns the joiner's player with it (it used to get the host's loadout).
-		local r = P[2]
+		if session.isHost() then
+			for _, r in ipairs(P.api.remotes()) do
+				local carry = {}
 
-		if session.isHost() and r and not r.dead then
-			local carry = {}
-
-			if pcall(r.saveInterLevelData, r, carry) then
-				COOP.net.players.joinerCarry = carry
+				if r.coopNet and not r.dead and pcall(r.saveInterLevelData, r, carry) then
+					COOP.net.players.joinerCarry[r.coopNet] = carry
+				end
 			end
 		end
 
@@ -693,7 +695,7 @@ end
 
 -- Host: the client hasn't loaded the world it was sent yet.
 local function friendLoading()
-	return session.isHost() and COOP.net.players.awaitingLoad and P[2] ~= nil
+	return session.isHost() and COOP.net.players.awaitingLoad and P.api.remotes()[1] ~= nil
 end
 
 function sw.anyCutscene()
@@ -822,10 +824,10 @@ session.on("loaded", function()
 end)
 
 session.on("loadout", function(msg)
-	local r = P[2]
+	local r = P.api.actorFor(msg.n)
 
 	if session.isHost() and msg.data then
-		COOP.net.players.joinerCarry = msg.data -- the joiner's pick also counts for a reset
+		COOP.net.players.joinerCarry[msg.n] = msg.data -- the joiner's pick also counts for a reset
 	end
 
 	if r and not r.dead and msg.data then

@@ -30,28 +30,26 @@ end
 
 sn.puppets = puppets
 
--- Actor <-> wire reference.
+-- Actor <-> wire reference: players by network ID ("p<n>"), everything else by object ID.
 local function ref(a)
 	if not a then
 		return nil
 	end
 
-	local hostSide = session.isHost()
+	local n = P.api.isCoopPlayer(a) and P.api.netId(a)
 
-	if a == P[1] then
-		return hostSide and "h" or "c"
-	elseif a == P[2] then
-		return hostSide and "c" or "h"
+	if n then
+		return "p" .. n
 	end
 
 	return a.getID and a:getID() or nil
 end
 
 local function deref(r)
-	if r == "h" then
-		return session.isHost() and P[1] or P[2]
-	elseif r == "c" then
-		return session.isHost() and P[2] or P[1]
+	local n = type(r) == "string" and r:match("^p(%d+)$")
+
+	if n then
+		return P.api.actorFor(tonumber(n))
 	end
 
 	return r and game.getObjectByID(r) or nil

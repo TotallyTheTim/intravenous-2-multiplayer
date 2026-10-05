@@ -14,7 +14,8 @@ local sp = {
 	HP_RATE = 0.2,
 	timer = 0,
 	hpTimer = 0,
-	remote = nil, -- latest ps from the other side
+	states = {}, -- latest ps per remote player (network ID -> msg)
+	joinerCarry = {}, -- host: each joiner's loadout (network ID -> carry), last pick or checkpoint
 	applying = false, -- true while applying host-authoritative damage/death on the client
 }
 COOP.net.players = sp
@@ -44,13 +45,14 @@ function sp.online()
 	return session.ready() and game.worldObject ~= nil
 end
 
--- Input source for slot 2 while online: move axes and aim from the latest ps.
-function sp.source()
+-- Input source for a remote player's slot while online: move axes and aim from that player's latest ps.
+function sp.source(n)
 	return {
 		name = "net",
 		net = true,
+		netId = n,
 		read = function(self, out)
-			local s = sp.remote
+			local s = sp.states[n]
 
 			if s then
 				out.axes.leftx, out.axes.lefty = s.mx, s.my
@@ -141,7 +143,7 @@ sendWeapon = function()
 end
 
 session.on("wep", function(msg)
-	local r = P[2]
+	local r = P.api.actorFor(msg.n)
 
 	if not r or r.dead or not msg.i then
 		return
@@ -182,24 +184,23 @@ end, game.EVENTS.FINISHED_LOAD)
 -- briefly off) it stays different for good (seen: a prone host shown standing). The owner streams its state
 -- and the copy is corrected when it has disagreed for a moment, through the game's own transitions.
 FREE = { player_main_state = true, player_prone = true }
-local mismatch = 0
 
 reconcile = function(r, s, dt)
 	local mine, theirs = r.state and r.state.id, s.st
 
 	if not theirs or mine == theirs then
-		mismatch = 0
+		r.coopMismatch = 0
 
 		return
 	end
 
-	mismatch = mismatch + dt
+	r.coopMismatch = (r.coopMismatch or 0) + dt
 
-	if mismatch < 0.6 then
+	if r.coopMismatch < 0.6 then
 		return
 	end
 
-	mismatch = 0
+	r.coopMismatch = 0
 
 	context.run(r, KEYBOARD, function()
 		if FREE[mine] and FREE[theirs] then
@@ -230,7 +231,7 @@ function playerActor.setState(self, state, ...)
 end
 
 session.on("climb", function(msg)
-	local r = P[2]
+	local r = P.api.actorFor(msg.n)
 
 	if not r or r.dead then
 		return
@@ -250,7 +251,7 @@ end)
 
 session.on("ps", function(msg)
 	if not sp.awaitingLoad then
-		sp.remote = msg
+		sp.states[msg.n] = msg
 	end
 end)
 
@@ -325,7 +326,7 @@ local STATE_ACTIONS = {
 
 session.on("act", function(msg)
 	local stateAction = STATE_ACTIONS[msg.a]
-	local r = P[2]
+	local r = P.api.actorFor(msg.n)
 
 	if stateAction then
 		if r and not r.dead then
@@ -335,7 +336,7 @@ session.on("act", function(msg)
 		return
 	end
 
-	local r = P[2]
+	local r = P.api.actorFor(msg.n)
 
 	if r and not r.dead and playerActor[msg.a] then
 		if msg.look then
@@ -358,8 +359,17 @@ local function hpOf(p)
 	return p and { hp = p.health, max = p.maxHealth, dead = p.dead and true or false, x = p.x, y = p.y } or nil
 end
 
+-- Every player's health, keyed by network ID (host's own player included).
 local function sendHP()
-	session.send({ t = "hp", host = hpOf(P[1]), client = hpOf(P[2]) }, true)
+	local l = { [session.myId()] = hpOf(P[1]) }
+
+	for _, r in ipairs(P.api.remotes()) do
+		if r.coopNet then
+			l[r.coopNet] = hpOf(r)
+		end
+	end
+
+	session.send({ t = "hp", l = l }, true)
 end
 
 sp.sendHP = sendHP
@@ -392,13 +402,15 @@ local function applyHP(p, h)
 end
 
 session.on("hp", function(msg)
-	if session.isClient() then
-		applyHP(P[1], msg.client)
-		applyHP(P[2], msg.host)
+	if session.isClient() and msg.l then
+		local allDown = true
+
+		for n, h in pairs(msg.l) do
+			applyHP(P.api.actorFor(n), h)
+			allDown = allDown and h.dead
+		end
 
 		-- The client's own death screen offers R, but resets are the host's call.
-		local allDown = msg.client and msg.client.dead and msg.host and msg.host.dead
-
 		if allDown then
 			COOP.banner = "Both down - waiting for the host to press R"
 		elseif COOP.banner == "Both down - waiting for the host to press R" then
@@ -434,27 +446,29 @@ session.onState(function(state)
 	end
 
 	sp.awaitingLoad = false
-	sp.remote = nil
+	sp.states = {}
 end)
 
 -- Host P1's loadout for the avatar the client spawns (sent with the snapshot).
 function sp.spawnCarry(slot)
-	if session.isClient() and slot == 2 then
+	local n = session.peerIds()[slot - 1]
+
+	if session.isClient() and n == 1 then
 		return sp.hostCarry
-	elseif session.isHost() and slot == 2 then
-		return sp.joinerCarry -- the joiner's own loadout (last pick or checkpoint), nil before the first
+	elseif session.isHost() and n then
+		return sp.joinerCarry[n] -- that joiner's own loadout (last pick or checkpoint), nil before the first
 	end
 end
 
 function sp.tick(dt)
 	if not sp.online() then
-		sp.remote = nil
+		sp.states = {}
 
 		return
 	end
 
 	if not COOP.sources[2] then
-		COOP.input.attach(2, sp.source())
+		COOP.input.attach(2, sp.source(session.peerIds()[1]))
 	end
 
 	sp.timer = sp.timer - dt
@@ -475,22 +489,24 @@ function sp.tick(dt)
 		end
 	end
 
-	local r, s = P[2], sp.remote
+	for _, r in ipairs(P.api.remotes()) do
+		local s = sp.states[r.coopNet]
 
-	if r and s and not r.dead then
-		reconcile(r, s, dt)
-	end
+		if s and not r.dead then
+			reconcile(r, s, dt)
+		end
 
-	-- Keep the remote actor on the position its owner reports (only while it moves freely: climbing and
-	-- closets place the actor themselves).
-	if r and s and not r.dead and FREE[r.state and r.state.id] then
-		local dx, dy = s.x - r.x, s.y - r.y
-		local d = math.sqrt(dx * dx + dy * dy)
+		-- Keep the remote actor on the position its owner reports (only while it moves freely: climbing and
+		-- closets place the actor themselves).
+		if s and not r.dead and FREE[r.state and r.state.id] then
+			local dx, dy = s.x - r.x, s.y - r.y
+			local d = math.sqrt(dx * dx + dy * dy)
 
-		if d > sp.SNAP_DIST then
-			r:setPos(s.x, s.y)
-		elseif d > 2 then
-			r:setPos(r.x + dx * sp.NUDGE, r.y + dy * sp.NUDGE)
+			if d > sp.SNAP_DIST then
+				r:setPos(s.x, s.y)
+			elseif d > 2 then
+				r:setPos(r.x + dx * sp.NUDGE, r.y + dy * sp.NUDGE)
+			end
 		end
 	end
 end

@@ -78,7 +78,7 @@ end
 
 local function build()
 	local g = G.game
-	local p2 = COOP.players[2]
+	local p2 = COOP.players[2] -- 4-player rework phase 3: one snapshot per joiner
 	local d = { achievements = G.achievements:save() }
 
 	if g.difficulty then
@@ -136,7 +136,7 @@ function snapshot.send()
 	session.send({ t = "snapshot", data = data, carry = carry, cs = cs ~= nil, csid = cs and cs.configID }, true)
 	-- Until the client reports it loaded this world, its state updates describe the old one.
 	COOP.net.players.awaitingLoad = true
-	COOP.net.players.remote = nil
+	COOP.net.players.states = {}
 	COOP.log.info(string.format("net: snapshot sent (%d KB)", math.floor(#data / 1024)))
 end
 
@@ -160,7 +160,7 @@ function snapshot.tick(dt)
 	local p1 = COOP.players[1]
 	local over = (p1 and p1.dead) or game.worldObject and game.worldObject.isResetting
 
-	if snapshot.dirty and not over and COOP.players[2] and game.worldObject and love.timer.getTime() - snapshot.loadedAt > snapshot.MIN_LEVEL_TIME then
+	if snapshot.dirty and not over and COOP.players.api.remotes()[1] and game.worldObject and love.timer.getTime() - snapshot.loadedAt > snapshot.MIN_LEVEL_TIME then
 		snapshot.dirty = false
 		snapshot.send()
 	end
@@ -184,7 +184,9 @@ end, game.EVENTS.RESET_FINISHED)
 -- A level (re)load on the host: the client needs the new world.
 events:addFunctionReceiver(snapshot, function(_, p)
 	-- P2 as new primary = death handover; P1 back as primary after a revive. Same world either way.
-	if session.isHost() and p ~= COOP.players[2] and not COOP.players.api.reviving then
+	local remote = p and p ~= COOP.players[1] and COOP.players.api.isCoopPlayer(p)
+
+	if session.isHost() and not remote and not COOP.players.api.reviving then
 		snapshot.dirty = true
 	end
 end, game.EVENTS.PLAYER_SET)

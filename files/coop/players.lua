@@ -18,6 +18,43 @@ end
 
 local P = COOP.players
 local context = COOP.context
+
+-- Registry: network player ID <-> actor. On every machine its own player is P[1] (the game's player);
+-- remote players fill P[2..] and carry their network ID (coopNet).
+function players.netId(p)
+	if p == nil then
+		return nil
+	elseif p == P[1] then
+		return COOP.net.session.myId()
+	end
+
+	return p.coopNet
+end
+
+function players.actorFor(n)
+	if n == nil or n == COOP.net.session.myId() then
+		return P[1]
+	end
+
+	for slot = 2, 4 do
+		if P[slot] and P[slot].coopNet == n then
+			return P[slot]
+		end
+	end
+end
+
+-- Remote players' actors (slots 2..).
+function players.remotes()
+	local list = {}
+
+	for slot = 2, 4 do
+		if P[slot] then
+			list[#list + 1] = P[slot]
+		end
+	end
+
+	return list
+end
 local CONTROLLER = inputService.INPUT_TYPES.CONTROLLER
 
 local function alive(p)
@@ -31,7 +68,7 @@ end
 function players.others()
 	local list = {}
 
-	for slot = 1, 2 do
+	for slot = 1, 4 do
 		local p = P[slot]
 
 		if p and p ~= game.playerActor then
@@ -45,7 +82,7 @@ end
 function players.all()
 	local list = {}
 
-	for slot = 1, 2 do
+	for slot = 1, 4 do
 		if P[slot] then
 			list[#list + 1] = P[slot]
 		end
@@ -67,7 +104,7 @@ function players.alive()
 end
 
 function players.isCoopPlayer(p)
-	return p ~= nil and (p == P[1] or p == P[2])
+	return p ~= nil and (p == P[1] or p == P[2] or p == P[3] or p == P[4])
 end
 
 -- playerActor.init binds several class-level singletons to the instance being built and claims the
@@ -112,6 +149,7 @@ function players.spawn(slot)
 	p2:setPos(p2:adjustSpawnPosition(x + players.SPAWN_OFFSET, y))
 	p2:setCameraEnabled(false)
 	p2.coopSlot = slot
+	p2.coopNet = COOP.net.session.peerIds()[slot - 1] -- phase 1: the one other player
 	P[slot] = p2
 
 	-- Same loadout: the game's own between-level carry-over data (weapons, ammo, gear).
@@ -585,7 +623,7 @@ end, game.EVENTS.RESET_FINISHED)
 
 -- Level lifecycle. PLAYER_SET also fires for our own death handover, so track the primary here.
 events:addFunctionReceiver(players, function(_, p)
-	local handover = players.isCoopPlayer(p) and P[1] and P[2]
+	local handover = players.isCoopPlayer(p) and P[1] and players.remotes()[1]
 
 	players.primaryActor = p
 
@@ -605,7 +643,7 @@ end, game.EVENTS.PLAYER_SET)
 events:addFunctionReceiver(players, function()
 	local removed = players.primaryActor
 
-	for slot = 2, 1, -1 do
+	for slot = 4, 1, -1 do
 		local p = P[slot]
 
 		if p and p ~= removed then

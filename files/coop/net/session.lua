@@ -65,7 +65,27 @@ function session.ready()
 	return session.state == "ready"
 end
 
+-- Network player IDs: host 1, joiners 2.. . Every message carries its sender's ID (n) so receivers can
+-- tell whose player it is about (and the host can relay it on to other joiners, keeping n).
+-- (4-player rework phase 1: a joiner is always 2; phase 2 assigns IDs from the roster.)
+function session.myId()
+	return session.role == "client" and 2 or 1
+end
+
+-- The network IDs of the other players in the session.
+function session.peerIds()
+	if session.role == "host" then
+		return { 2 }
+	elseif session.role == "client" then
+		return { 1 }
+	end
+
+	return {}
+end
+
 function session.send(msg, reliable)
+	msg.n = msg.n or session.myId()
+
 	return transport.send(msg, reliable)
 end
 

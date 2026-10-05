@@ -8,7 +8,7 @@ local rv = {
 	COST = 0.5, -- fraction of max health kept per revive
 	RANGE = 64, -- reviver must stay this close to the body
 	OPTION_ID = 1, -- interaction option bit on the body (bodies carry no other options)
-	active = {}, -- host: reviver slot -> { target, t }
+	active = {}, -- host: reviver actor -> { target, t }
 	sendTimer = 0,
 }
 COOP.revive = rv
@@ -71,10 +71,6 @@ function rv.penalize(p)
 	COOP.log.info(string.format("P%d max health now %d (revive cost)", p.coopSlot or 1, p.coopMaxCap))
 end
 
-local function slotOf(p)
-	return p == P[1] and 1 or p == P[2] and 2 or nil
-end
-
 local function freeze(p, on)
 	if p and not p.dead then
 		if on then
@@ -87,51 +83,52 @@ end
 
 local function canRevive(body, reviver)
 	return body.dead and reviver and reviver ~= body and not reviver.dead and P.api.isCoopPlayer(body)
-		and P.api.isCoopPlayer(reviver) and not rv.active[slotOf(reviver) or 0]
+		and P.api.isCoopPlayer(reviver) and not rv.active[reviver]
 end
 
--- Host: start a revive by the player in `slot` on their teammate.
-local function start(slot)
-	local reviver, target = P[slot], P[3 - slot]
+local function done(ok)
+	COOP.notify(ok and "Teammate revived - your max health is halved for this level" or "Revive interrupted", 3)
+end
 
-	if not reviver or reviver.dead or not target or not target.dead or rv.active[slot] then
-		if slot == 2 then
-			session.send({ t = "revend", ok = false }, true) -- the client froze itself waiting for this
+-- Host: `reviver` starts reviving `target` (rv.active is keyed by the reviver's actor).
+local function start(reviver, target)
+	if not reviver or reviver.dead or not target or not target.dead or rv.active[reviver] then
+		if reviver and reviver ~= P[1] then
+			-- that player froze itself waiting for this
+			session.send({ t = "revend", ok = false, to = P.api.netId(reviver) }, true)
 		end
 
 		return
 	end
 
-	rv.active[slot] = { target = target, t = 0 }
+	rv.active[reviver] = { target = target, t = 0 }
 
-	if slot == 1 then
+	if reviver == P[1] then
 		freeze(reviver, true)
 	end
 
-	COOP.log.info("P" .. slot .. " started reviving")
+	COOP.log.info("P" .. tostring(P.api.netId(reviver)) .. " started reviving P" .. tostring(P.api.netId(target)))
 end
 
-local function finish(slot, ok)
-	local job = rv.active[slot]
+local function finish(reviver, ok)
+	local job = rv.active[reviver]
 
-	rv.active[slot] = nil
+	rv.active[reviver] = nil
 
 	if not job then
 		return
 	end
-
-	local reviver = P[slot]
 
 	if ok then
 		COOP.log.guard("teammate revive", P.api.revive, job.target, job.target.x, job.target.y)
 		rv.penalize(reviver)
 	end
 
-	if slot == 1 then
+	if reviver == P[1] then
 		freeze(reviver, false)
-		COOP.notify(ok and "Teammate revived - your max health is halved for this level" or "Revive interrupted", 3)
+		done(ok)
 	else
-		session.send({ t = "revend", ok = ok }, true)
+		session.send({ t = "revend", ok = ok, to = P.api.netId(reviver) }, true)
 	end
 end
 
@@ -142,11 +139,11 @@ local function interact(body, reviver)
 	end
 
 	if session.isClient() then
-		session.send({ t = "revstart" }, true)
+		session.send({ t = "revstart", target = P.api.netId(body) }, true)
 		rv.clientReviving = true
 		freeze(reviver, true)
 	else
-		start(slotOf(reviver))
+		start(reviver, body)
 	end
 end
 
@@ -177,33 +174,26 @@ function rv.setBody(p, down)
 	end
 end
 
-session.on("revstart", function()
+session.on("revstart", function(msg)
 	if session.isHost() then
-		start(2)
+		start(P.api.actorFor(msg.n), P.api.actorFor(msg.target))
 	end
 end)
 
 session.on("revend", function(msg)
-	if session.isClient() then
+	if session.isClient() and (msg.to == nil or msg.to == session.myId()) then
 		rv.clientReviving = false
 		freeze(P[1], false)
-		COOP.notify(msg.ok and "Teammate revived - your max health is halved for this level" or "Revive interrupted", 3)
+		done(msg.ok)
 	end
 end)
 
+-- Progress of a revive running on the host, drawn on that body here too.
 session.on("rev", function(msg)
 	if session.isClient() then
-		ui.clientFrac, ui.clientUntil = msg.f, love.timer.getTime() + 0.4
+		ui.clientFrac, ui.clientUntil, ui.clientTarget = msg.f, love.timer.getTime() + 0.4, msg.tn
 	end
 end)
-
-local function deadTeammate()
-	for _, p in ipairs(P.api.all()) do
-		if p.dead then
-			return p
-		end
-	end
-end
 
 function rv.tick(dt)
 	if not game.worldObject then
@@ -213,9 +203,9 @@ function rv.tick(dt)
 	end
 
 	if session.isClient() then
-		local body = deadTeammate()
+		local body = ui.clientTarget and P.api.actorFor(ui.clientTarget)
 
-		if body and ui.clientUntil and love.timer.getTime() < ui.clientUntil then
+		if body and body.dead and ui.clientUntil and love.timer.getTime() < ui.clientUntil then
 			showCircle(body, ui.clientFrac)
 		else
 			hideCircle()
@@ -232,32 +222,28 @@ function rv.tick(dt)
 
 	rv.sendTimer = rv.sendTimer - dt
 
-	for slot = 1, 2 do
-		local job = rv.active[slot]
+	for reviver, job in pairs(rv.active) do
+		local target = job.target
+		local ok = not reviver.dead and target.dead and P.api.isCoopPlayer(reviver) and P.api.isCoopPlayer(target)
+			and (reviver.x - target.x) ^ 2 + (reviver.y - target.y) ^ 2 < rv.RANGE ^ 2
 
-		if job then
-			local reviver, target = P[slot], job.target
-			local ok = reviver and not reviver.dead and target.dead and target == P[3 - slot]
-				and (reviver.x - target.x) ^ 2 + (reviver.y - target.y) ^ 2 < rv.RANGE ^ 2
+		if not ok then
+			finish(reviver, false)
+		else
+			job.t = job.t + dt
 
-			if not ok then
-				finish(slot, false)
-			else
-				job.t = job.t + dt
+			local frac = math.min(1, job.t / rv.TIME)
 
-				local frac = math.min(1, job.t / rv.TIME)
+			anyActive = true
+			showCircle(target, frac)
 
-				anyActive = true
-				showCircle(target, frac)
+			if rv.sendTimer <= 0 and session.ready() then
+				rv.sendTimer = 0.1
+				session.send({ t = "rev", f = frac, tn = P.api.netId(target) }, false)
+			end
 
-				if rv.sendTimer <= 0 and session.ready() then
-					rv.sendTimer = 0.1
-					session.send({ t = "rev", f = frac }, false)
-				end
-
-				if job.t >= rv.TIME then
-					finish(slot, true)
-				end
+			if job.t >= rv.TIME then
+				finish(reviver, true)
 			end
 		end
 	end

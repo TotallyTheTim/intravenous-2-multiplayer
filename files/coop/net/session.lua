@@ -144,6 +144,21 @@ local function rosterForWire()
 	return list
 end
 
+-- Name or colour changed in the Multiplayer panel. The host's roster is what everyone shows, so the host
+-- updates it and sends it round; a joiner asks the host ("ident").
+--   ident (reliable, joiner -> host): { name, color = "#rrggbb" or nil for the slot's default }
+function session.updateIdentity()
+	local me = session.myIdentity()
+
+	if session.isHost() and session.roster[1] then
+		session.roster[1].name = me.name:sub(1, 32)
+		session.roster[1].color = me.color or session.DEFAULT_COLORS[1]
+		session.send({ t = "roster", roster = rosterForWire() }, true)
+	elseif session.isClient() and session.myAssignedId then
+		session.send({ t = "ident", name = me.name, color = me.color }, true)
+	end
+end
+
 -- to: a network ID, or nil for everyone (host: every joined player; joiner: the host).
 function session.send(msg, reliable, to)
 	msg.n = msg.n or session.myId()
@@ -311,6 +326,16 @@ session.on("welcome", function(msg)
 		session.maxPlayers = tonumber(msg.max) or session.maxPlayers -- shown in the lobby
 		applyRoster(msg.roster)
 		setState("ready", "joined host as player " .. tostring(msg.id))
+	end
+end)
+
+session.on("ident", function(msg)
+	local e = session.isHost() and msg.n ~= 1 and session.roster[msg.n]
+
+	if e then
+		e.name = type(msg.name) == "string" and msg.name ~= "" and msg.name:sub(1, 32) or e.name
+		e.color = type(msg.color) == "string" and msg.color:match("^#%x%x%x%x%x%x$") or session.DEFAULT_COLORS[msg.n]
+		session.send({ t = "roster", roster = rosterForWire() }, true)
 	end
 end)
 

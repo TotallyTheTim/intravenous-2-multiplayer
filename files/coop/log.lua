@@ -192,7 +192,8 @@ function render.onFrameFinished(self, ...)
 		end)
 	end
 
-	if COOP.banner then
+	-- With the Multiplayer panel open the panel shows it instead (the banner covered the panel).
+	if COOP.banner and not (COOP.menu and COOP.menu.isOpen()) then
 		log.guard("banner", function()
 			local g = love.graphics
 

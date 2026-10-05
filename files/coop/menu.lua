@@ -24,6 +24,11 @@ gui.register("CoopActionButton", {
 	end,
 }, "Button")
 
+function menu.isOpen()
+	-- isValid only: on a shown element isVisible is a boolean field, not the method (crashed the banner draw).
+	return menu.frame ~= nil and menu.frame:isValid()
+end
+
 function menu.close()
 	if menu.frame and menu.frame.kill then
 		menu.frame:kill()
@@ -154,16 +159,24 @@ gui.register("CoopTextBox", {
 	end,
 }, "TextBox")
 
--- The panel rebuilds itself when the session changes (someone joins or leaves, hosting starts).
+-- The panel rebuilds itself when its layout changes (someone joins or leaves, hosting starts, the status
+-- line). Names and colours are updated in place: a rebuild would take the text box you're typing in away.
 local function sessionKey()
-	local parts = { tostring(session.role), tostring(session.state), tostring(session.maxPlayers) }
+	local parts = { tostring(session.role), tostring(session.state), tostring(session.maxPlayers), tostring(COOP.banner) }
 
 	for n = 1, 4 do
-		local e = session.roster[n]
-		parts[#parts + 1] = e and (e.name .. e.color) or "-"
+		parts[#parts + 1] = session.roster[n] and "+" or "-"
 	end
 
 	return table.concat(parts, "|")
+end
+
+local function rowText(n, e)
+	return e.name .. (n == 1 and "  (host)" or "") .. (n == session.myId() and "  (you)" or "")
+end
+
+local function rowColor(e)
+	return rgb(type(e.color) == "string" and e.color:match("^#%x%x%x%x%x%x$") or "#ffffff")
 end
 
 gui.register("CoopMenuFrame", {
@@ -173,6 +186,19 @@ gui.register("CoopMenuFrame", {
 
 		if menu.frame == self and self.coopKey and self.coopKey ~= sessionKey() then
 			COOP.log.guard("menu refresh", menu.open)
+		elseif menu.frame == self then
+			for n, r in pairs(self.coopRows or {}) do
+				local e = session.roster[n]
+
+				if e and r.text ~= rowText(n, e) then
+					r.text = rowText(n, e)
+					r.label:setText(r.text)
+				end
+
+				if e then
+					r.swatch.drawColor = rowColor(e)
+				end
+			end
 		end
 
 		return r
@@ -256,6 +282,7 @@ function menu.open()
 	name.coopChanged = function(text)
 		s.name = text
 		menu.saveSettings()
+		session.updateIdentity()
 	end
 	row()
 
@@ -284,10 +311,12 @@ function menu.open()
 			s.color = "#" .. hex:lower()
 			preview.drawColor = rgb(s.color)
 			menu.saveSettings()
+			session.updateIdentity()
 		elseif text:match("^%s*$") then
 			s.color = nil
 			preview.drawColor = AUTO
 			menu.saveSettings()
+			session.updateIdentity()
 		end
 	end
 	row(45)
@@ -300,15 +329,26 @@ function menu.open()
 			count = count + 1
 		end
 
+		-- What the banner would say (it's hidden while the panel is open: it covered it).
+		if COOP.banner then
+			label((COOP.banner:gsub("^Connected %- w", "W")), 10, nil, rgb("#ffd34d"))
+			row()
+		end
+
 		label(string.format("%s - %d/%d players", session.role == "host" and "Hosting" or "Joined", count, session.maxPlayers), 10)
 		row()
+
+		frame.coopRows = {}
 
 		for n = 1, 4 do
 			local e = session.roster[n]
 
 			if e then
-				swatch(frame, 10, y + 4, 30, 22, e.color:match("^#%x%x%x%x%x%x$") or "#ffffff")
-				label(e.name .. (n == 1 and "  (host)" or "") .. (n == session.myId() and "  (you)" or ""), 50)
+				local r = { swatch = swatch(frame, 10, y + 4, 30, 22, "#ffffff"), text = rowText(n, e) }
+
+				r.swatch.drawColor = rowColor(e)
+				r.label = label(r.text, 50)
+				frame.coopRows[n] = r
 				row()
 			end
 		end

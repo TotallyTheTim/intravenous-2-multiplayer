@@ -961,12 +961,9 @@ events:addFunctionReceiver(sw, function()
 	end
 end, game.EVENTS.FINISHED_LOAD)
 
--- A client is connected before the host has a level to send; say what it's waiting for.
-session.onState(function(state)
-	if session.isClient() and state == "ready" and not game.worldObject then
-		COOP.banner = "Connected - waiting for the host to load a level"
-	end
-end)
+-- A client is connected before the host has a level to send; say what it's waiting for. Checked every frame
+-- (sw.tick): set once on "ready", it was missed when a world still existed at that moment.
+local NO_LEVEL_TEXT = "Connected - waiting for the host to load a level"
 
 -- Host pause (its in-game menu stops its world): tell the client, which shows a banner. A client's own
 -- menu only pauses its own copy; the host's world keeps going.
@@ -977,6 +974,12 @@ end)
 function sw.tick(dt)
 	sw.wasClientInLevel = isClient()
 	sw.startPendingCutscene()
+
+	if session.isClient() and session.ready() and not game.worldObject then
+		COOP.banner = COOP.banner or NO_LEVEL_TEXT
+	elseif COOP.banner == NO_LEVEL_TEXT then
+		COOP.banner = nil
+	end
 
 	if session.isHost() and session.ready() then
 		local paused = G.mainMenu:getIngameMenuCreated() and true or false

@@ -123,7 +123,9 @@ local function restoreSingletons(primary, extra)
 	playerActor.sloMo:initEventHandler()
 	mouseVisibilityHandler:removeBlocker(extra)
 	playerActor.aimLineRenderer:onWeaponChanged(primary.weapon)
-	extra:setID("coop_player2")
+	-- One ID per slot: goons key their enemy lists by object ID, and with P2 and P3 both "coop_player2" (left
+	-- over from the 2-player version) a goon kept only one of them - the other players went unseen.
+	extra:setID("coop_player" .. tostring(extra.coopSlot or 2))
 	primary:setID("player")
 end
 
@@ -202,13 +204,13 @@ function players.spawn(slot)
 		return
 	end
 
+	p2.coopSlot = slot -- before restoreSingletons: the object ID comes from it
 	restoreSingletons(p1, p2)
 
 	local x, y = p1:getPos()
 
 	p2:setPos(p2:adjustSpawnPosition(x + players.SPAWN_OFFSET, y))
 	p2:setCameraEnabled(false)
-	p2.coopSlot = slot
 	p2.coopNet = COOP.sources[slot] and COOP.sources[slot].netId -- remote player: its network ID
 	P[slot] = p2
 
@@ -493,18 +495,18 @@ end
 
 local origFinalize = playerActor.finalizeVisibility
 
+-- This also computes how visible each player is to enemies (finalVisibility, the value goons read): skipped
+-- for teammates online, they stayed at 0 and goons never noticed them (v0.3.2 - v0.4.0-pre5). Teammates run
+-- first and this screen's player last, so the screen's own vision (it went dark while a teammate sat in a
+-- vent) ends up as its own player's.
 function playerActor.finalizeVisibility(self, ...)
-	local r = origFinalize(self, ...)
-
-	-- Shared vision is for one shared screen (local co-op). Online each screen sees what its own player sees;
-	-- merging the other's made this screen go dark whenever they were in a vent (vision 0 there).
-	if self == game.playerActor and not context.inSwap() and not COOP.net.session.role then
+	if self == game.playerActor and not context.inSwap() then
 		for _, p in ipairs(players.others()) do
 			context.run(p, CONTROLLER, origFinalize, p)
 		end
 	end
 
-	return r
+	return origFinalize(self, ...)
 end
 
 -- A downed co-op player stays in the world as a body (revive target). Bullets fly through it, as through a

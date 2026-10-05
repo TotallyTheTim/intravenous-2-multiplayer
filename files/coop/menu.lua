@@ -83,42 +83,296 @@ function menu.openJoinFriend()
 	menu.dialog("Join friend", actions)
 end
 
-function menu.open()
-	local actions = {}
+-- Settings: name, colour, max players. Saved as key=value lines in the save folder (%APPDATA%\intravenous2),
+-- parsed with patterns, never run as code: the file is shared with whatever else writes there.
+menu.SETTINGS_FILE = "coop_settings.txt"
 
-	if session.role then
-		actions[1] = { "Leave " .. session.role .. " session", function()
-			session.leave("left")
-			menu.close()
-		end }
-	else
-		if steam.available then
-			actions[#actions + 1] = { "Host game", function()
-				session.host("steam")
-				COOP.notify("Hosting - load a level; friends join from Multiplayer > Join friend", 6)
-				menu.close()
-			end }
-			actions[#actions + 1] = { "Join friend", menu.openJoinFriend }
-			actions[#actions + 1] = { "Invite friends (Steam overlay)", function()
-				steam.openFriendsOverlay()
-			end }
-		else
-			actions[#actions + 1] = { "Steam networking unavailable" }
-		end
+local function loadSettings()
+	local s = {}
+	local ok, text = pcall(G.love.filesystem.read, menu.SETTINGS_FILE)
 
-		if COOP.DEBUG then
-			actions[#actions + 1] = { "Host (local test)", function()
-				session.host("enet")
-				menu.close()
-			end }
-			actions[#actions + 1] = { "Join localhost", function()
-				session.join("enet", "127.0.0.1:" .. COOP.net.transport.PORT)
-				menu.close()
-			end }
+	if ok and type(text) == "string" then
+		for k, v in text:gmatch("([%w_]+)=([^\r\n]*)") do
+			s[k] = v
 		end
 	end
 
-	menu.dialog("Multiplayer", actions)
+	s.name = s.name and s.name:sub(1, 24) or ""
+	s.color = s.color and s.color:match("^#%x%x%x%x%x%x$") or nil
+	s.maxPlayers = math.max(2, math.min(4, tonumber(s.maxPlayers) or 4))
+	COOP.settings = s
+end
+
+function menu.saveSettings()
+	local s = COOP.settings
+	local text = string.format("name=%s\ncolor=%s\nmaxPlayers=%d\n", (s.name or ""):gsub("[\r\n=]", ""), s.color or "", s.maxPlayers)
+
+	COOP.log.guard("save settings", G.love.filesystem.write, menu.SETTINGS_FILE, text)
+end
+
+COOP.settings = { name = "", maxPlayers = 4 }
+
+-- The save folder isn't readable yet while mods load (read returns nothing): load on the first frame.
+local function loadOnce()
+	for i, fn in ipairs(COOP.frameFns) do
+		if fn == loadOnce then
+			table.remove(COOP.frameFns, i)
+			break
+		end
+	end
+
+	COOP.log.guard("load settings", loadSettings)
+end
+
+table.insert(COOP.frameFns, loadOnce)
+
+local function rgb(hex)
+	local r, g, b = hex:match("^#(%x%x)(%x%x)(%x%x)$")
+
+	return { r = tonumber(r, 16), g = tonumber(g, 16), b = tonumber(b, 16), a = 255 }
+end
+
+-- A text box that reports every edit (typing, deleting, pasting).
+gui.register("CoopTextBox", {
+	onWrite = function(self, ...)
+		local r = self.baseClass.onWrite(self, ...)
+
+		if self.coopChanged then
+			COOP.log.guard("text changed", self.coopChanged, self:getText())
+		end
+
+		return r
+	end,
+	onDelete = function(self, ...)
+		local r = self.baseClass.onDelete(self, ...)
+
+		if self.coopChanged then
+			COOP.log.guard("text changed", self.coopChanged, self:getText())
+		end
+
+		return r
+	end,
+}, "TextBox")
+
+-- The panel rebuilds itself when the session changes (someone joins or leaves, hosting starts).
+local function sessionKey()
+	local parts = { tostring(session.role), tostring(session.state), tostring(session.maxPlayers) }
+
+	for n = 1, 4 do
+		local e = session.roster[n]
+		parts[#parts + 1] = e and (e.name .. e.color) or "-"
+	end
+
+	return table.concat(parts, "|")
+end
+
+gui.register("CoopMenuFrame", {
+	think = function(self, ...)
+		local base = self.baseClass.think
+		local r = base and base(self, ...)
+
+		if menu.frame == self and self.coopKey and self.coopKey ~= sessionKey() then
+			COOP.log.guard("menu refresh", menu.open)
+		end
+
+		return r
+	end,
+}, "Frame")
+
+local W = 440 -- panel width (unscaled)
+
+function menu.open()
+	menu.close()
+
+	local s = COOP.settings
+	local frame = gui.create("CoopMenuFrame")
+
+	frame:setAnimated(false)
+	frame:setAlphaTarget(1)
+	frame:setFont("pixellari24")
+	frame:setTitle("Multiplayer")
+	frame:addDepth(1000)
+
+	local y = 35
+
+	local function label(text, x, w, color)
+		local l = gui.create("Label", frame)
+
+		l:setFont("pixellari22")
+		l:setText(text)
+		l:setPos(_S(x), _S(y + 4))
+
+		if color then
+			l:setTextColor(color)
+		end
+
+		return l
+	end
+
+	-- A plain colour box (Panel draws drawColor as is); inside a button it leaves the clicks to the button.
+	local function swatch(parent, x, py, w, h, hex)
+		local p = gui.create("Panel", parent)
+
+		p:setPos(_S(x), _S(py))
+		p:setSize(w, h)
+		p.drawColor = rgb(hex)
+		p:setCanClick(false)
+		p:setCanHover(false)
+
+		return p
+	end
+
+	local function button(text, x, w, fn, hex)
+		local b = gui.create("CoopActionButton", frame)
+
+		b:setPos(_S(x), _S(y))
+		b:setSize(w, 30)
+		b:setFont("pixellari22")
+		b:setText(text)
+		b.coopAction = fn
+
+		if hex then
+			swatch(b, 4, 4, w - 8, 22, hex)
+		end
+
+		return b
+	end
+
+	local function row(h)
+		y = y + (h or 35)
+	end
+
+	-- You: name and colour --------------------------------------------------------------------------------
+	local steamName = steam.available and steam.myName() or "Player"
+
+	label("Name", 10)
+	local name = gui.create("CoopTextBox", frame)
+	name:setPos(_S(110), _S(y))
+	name:setSize(W - 120, 30)
+	name:setFont("pixellari22")
+	name:setMaxText(24)
+	name:setGhostText(steamName)
+	name:setText(s.name or "")
+	name.coopChanged = function(text)
+		s.name = text
+		menu.saveSettings()
+	end
+	row()
+
+	label("Colour", 10)
+
+	-- Empty = automatic: the colour of whatever player slot you get (cyan, orange, green, pink).
+	local AUTO = { r = 0, g = 0, b = 0, a = 0 }
+	local preview = swatch(frame, W - 45, y, 35, 30, s.color or "#000000")
+
+	if not s.color then
+		preview.drawColor = AUTO
+	end
+
+	local hexBox = gui.create("CoopTextBox", frame)
+	hexBox:setPos(_S(110), _S(y))
+	hexBox:setSize(W - 165, 30)
+	hexBox:setFont("pixellari22")
+	hexBox:setMaxText(7)
+	hexBox:setGhostText("auto (#rrggbb)")
+	hexBox:setText(s.color or "")
+	hexBox.coopChanged = function(text)
+		-- Saved once it's a full #rrggbb or empty; half-typed, the last good colour stays.
+		local hex = text:match("^%s*#?(%x%x%x%x%x%x)%s*$")
+
+		if hex then
+			s.color = "#" .. hex:lower()
+			preview.drawColor = rgb(s.color)
+			menu.saveSettings()
+		elseif text:match("^%s*$") then
+			s.color = nil
+			preview.drawColor = AUTO
+			menu.saveSettings()
+		end
+	end
+	row(45)
+
+	if session.role then
+		-- Lobby: who's here ----------------------------------------------------------------------------------
+		local count = 0
+
+		for _ in pairs(session.roster) do
+			count = count + 1
+		end
+
+		label(string.format("%s - %d/%d players", session.role == "host" and "Hosting" or "Joined", count, session.maxPlayers), 10)
+		row()
+
+		for n = 1, 4 do
+			local e = session.roster[n]
+
+			if e then
+				swatch(frame, 10, y + 4, 30, 22, e.color:match("^#%x%x%x%x%x%x$") or "#ffffff")
+				label(e.name .. (n == 1 and "  (host)" or "") .. (n == session.myId() and "  (you)" or ""), 50)
+				row()
+			end
+		end
+
+		row(10)
+
+		if steam.available and session.role == "host" then
+			button("Invite friends (Steam overlay)", 10, W - 20, steam.openFriendsOverlay)
+			row()
+		end
+
+		button("Leave session", 10, W - 20, function()
+			session.leave("left")
+			menu.open()
+		end)
+		row()
+	else
+		-- Host / join -------------------------------------------------------------------------------------------
+		label("Max players", 10)
+
+		for n = 2, 4 do
+			button(n == s.maxPlayers and ("> " .. n .. " <") or tostring(n), 170 + (n - 2) * 85, 80, function()
+				s.maxPlayers = n
+				menu.saveSettings()
+				menu.open()
+			end)
+		end
+
+		row(45)
+
+		if steam.available then
+			button("Host game", 10, W - 20, function()
+				session.host("steam", { maxPlayers = s.maxPlayers })
+				COOP.notify("Hosting - load a level; friends join from Multiplayer > Join friend", 6)
+				menu.open()
+			end)
+			row()
+			button("Join friend", 10, W - 20, menu.openJoinFriend)
+			row()
+			button("Invite friends (Steam overlay)", 10, W - 20, steam.openFriendsOverlay)
+			row()
+		else
+			label("Steam networking unavailable", 10)
+			row()
+		end
+
+		if COOP.DEBUG then
+			button("Host (local test)", 10, (W - 25) / 2, function()
+				session.host("enet", { maxPlayers = s.maxPlayers })
+				menu.open()
+			end)
+			button("Join localhost", 15 + (W - 25) / 2, (W - 25) / 2, function()
+				session.join("enet", "127.0.0.1:" .. COOP.net.transport.PORT)
+				menu.open()
+			end)
+			row()
+		end
+	end
+
+	frame:setSize(W, y + 5)
+	frame:center()
+	frameController:push(frame)
+	frame.coopKey = sessionKey()
+	menu.frame = frame
 end
 
 local function createButton(self, cfg, parent)

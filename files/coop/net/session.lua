@@ -267,7 +267,7 @@ local function onHello(msg, key)
 	local entry = { n = n, name = name, color = color, key = key }
 
 	session.roster[n], session.keyToId[key] = entry, n
-	transport.send({ t = "welcome", v = COOP.VERSION, id = n, roster = rosterForWire(), n = 1 }, true, key)
+	transport.send({ t = "welcome", v = COOP.VERSION, id = n, roster = rosterForWire(), max = session.maxPlayers, n = 1 }, true, key)
 	session.send({ t = "roster", roster = rosterForWire() }, true)
 	COOP.notify(name .. " joined", 5)
 
@@ -308,6 +308,7 @@ end
 session.on("welcome", function(msg)
 	if session.isClient() then
 		session.myAssignedId = msg.id
+		session.maxPlayers = tonumber(msg.max) or session.maxPlayers -- shown in the lobby
 		applyRoster(msg.roster)
 		setState("ready", "joined host as player " .. tostring(msg.id))
 	end

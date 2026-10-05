@@ -68,7 +68,11 @@ local function stateOf(npc)
 		vx = math.floor(vx),
 		vy = math.floor(vy),
 		va = math.floor(npc.viewAngle or 0),
-		an = npc.avatar and npc.avatar.animationName,
+		-- Per-section animation IDs (1 legs, 2 body) and whether the legs are drawn: sitting is body "sit idle"
+		-- with the legs off. (avatar.animationName, sent before, is always nil.)
+		a1 = npc.avatar and npc.avatar.curSectionAnim and npc.avatar.curSectionAnim[1],
+		a2 = npc.avatar and npc.avatar.curSectionAnim and npc.avatar.curSectionAnim[2],
+		lg = npc.avatar and npc.avatar.sectionStates and npc.avatar.sectionStates[1] or false,
 		hp = npc.health,
 		unc = npc.unconscious and true or false,
 		al = npc.alertnessID,
@@ -156,8 +160,19 @@ local function applyTargets(dt)
 			npc.body:setLinearVelocity(s.vx, s.vy)
 			npc:setTargetViewAngle(s.va)
 
-			if s.an and npc.avatar and npc.avatar.animationName ~= s.an then
-				COOP.log.guard("npc anim", npc.setAnimation, npc, s.an)
+			-- Every frame: the puppet's own idle/walk code would otherwise put its animation back.
+			local av = npc.avatar
+
+			if av and av.curSectionAnim and not s.unc then
+				for i, a in ipairs({ s.a1, s.a2 }) do
+					if a and av.curSectionAnim[i] ~= a then
+						COOP.log.guard("npc anim", av.setAnimation, av, a, i)
+					end
+				end
+
+				if s.lg ~= nil and av.sectionStates and (av.sectionStates[1] and true or false) ~= s.lg then
+					COOP.log.guard("npc legs", av.setSectionState, av, 1, s.lg)
+				end
 			end
 
 			npc.health = s.hp
@@ -348,5 +363,39 @@ function sn.tick(dt)
 		end
 
 		sendStates(full)
+	end
+end
+
+-- F8 overlay: each goon on screen labelled sit/stand with its animations; on a joiner also what the host
+-- says, red where they differ.
+local function sitText(npc, a2, lg)
+	return (a2 and a2 == npc.sitIdleAnimation or lg == false) and "sit" or "stand"
+end
+
+function sn.drawDebug(g)
+	if not game.worldObject then
+		return
+	end
+
+	for _, npc in ipairs(game.worldObject:getNPCs()) do
+		local av = npc.avatar
+		local x, y = (npc.x - camera.x) * camera.scaleX, (npc.y - camera.y) * camera.scaleY - 40
+
+		if not npc.dead and av and av.curSectionAnim and x > 0 and y > 0 and x < love.graphics.getWidth() and y < love.graphics.getHeight() then
+			local a1, a2, lg = av.curSectionAnim[1], av.curSectionAnim[2], av.sectionStates and av.sectionStates[1] or false
+			local text = string.format("%s %s/%s", sitText(npc, a2, lg), tostring(a1), tostring(a2))
+			local host = puppets() and sn.targets[npc:getID()]
+			local differs = false
+
+			if host then
+				text = text .. string.format(" | host %s %s/%s", sitText(npc, host.a2, host.lg), tostring(host.a1), tostring(host.a2))
+				differs = host.a1 ~= a1 or host.a2 ~= a2 or host.lg ~= lg
+			end
+
+			g.setColorRaw(0, 0, 0, 0.6)
+			g.rectangle("fill", x - 4, y - 2, g.getFont():getWidth(text) + 8, 18)
+			g.setColorRaw(differs and 1 or 0.7, differs and 0.4 or 1, differs and 0.4 or 0.7, 1)
+			g.print(text, x, y)
+		end
 	end
 end

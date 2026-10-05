@@ -166,6 +166,10 @@ function render.onFrameFinished(self, ...)
 				g.print(line, 10, y)
 			end
 
+			if COOP.net.npcs and COOP.net.npcs.drawDebug then
+				COOP.net.npcs.drawDebug(g)
+			end
+
 			g.pop()
 		end)
 	end

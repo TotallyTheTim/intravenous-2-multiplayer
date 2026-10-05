@@ -254,6 +254,65 @@ for _, class in pairs(G.objects.registeredByID) do
 	end
 end
 
+-- The loadout menu belongs to this screen. Opened from inside a teammate's replay it came up in controller
+-- layout (replays run with the controller input type); it is built with this screen's player and input.
+do
+	local lsm = G.loadoutSelectionMenu
+	local origCreate = lsm and lsm.createLoadoutMenu
+
+	if origCreate then
+		lsm.createLoadoutMenu = function(...)
+			if context.inSwap() then
+				COOP.log.info("loadout menu opened during a teammate replay: built for this screen")
+
+				return context.run(context.screenPlayer(), context.outerType, origCreate, ...)
+			end
+
+			return origCreate(...)
+		end
+	end
+end
+
+-- Lamps: one broken on any machine (shot, melee) breaks on all; a replayed shot can miss elsewhere. The
+-- sender's resulting on/off goes along so every copy ends up the same.
+--   lamp (reliable, relayed): { id, on = enabled after the break }
+local applyingLamp = false
+
+for _, class in pairs(G.objects.registeredByID) do
+	local orig = type(class) == "table" and rawget(class, "breakLamp")
+
+	if orig then
+		class.breakLamp = function(lamp, ...)
+			local was = lamp:getBroken()
+			local r = { pcall(orig, lamp, ...) }
+
+			if not r[1] then
+				error(r[2], 0)
+			end
+
+			if not applyingLamp and not was and lamp:getBroken() and online() and lamp.getID and lamp:getID() then
+				session.send({ t = "lamp", id = lamp:getID(), on = lamp:getEnabled() }, true)
+			end
+
+			return unpack(r, 2)
+		end
+	end
+end
+
+session.on("lamp", function(msg)
+	local lamp = game.getObjectByID(msg.id)
+
+	if lamp and lamp.breakLamp and not lamp:getBroken() then
+		applyingLamp = true
+		COOP.log.guard("lamp broken by teammate", lamp.breakLamp, lamp)
+		applyingLamp = false
+
+		if msg.on ~= nil and lamp:getEnabled() ~= msg.on then
+			COOP.log.guard("lamp light", lamp.setEnabled, lamp, msg.on)
+		end
+	end
+end)
+
 session.on("cambreak", function(msg)
 	local c = session.isHost() and game.getObjectByID(msg.id)
 
@@ -693,6 +752,52 @@ do
 			sw.startPendingCutscene()
 		end
 	end)
+
+	-- The host skipping (holding Escape) skips the cutscene for everyone. A joiner that is at a part that
+	-- can't be skipped yet (loadout menu) skips as soon as it can (sw.tick).
+	--   csskip (reliable, host -> joiners): { id = cutscene config ID }
+	local origSkip = G.cutscene.skip
+
+	G.cutscene.skip = function(cs, ...)
+		if session.isHost() and online() and not cs:getSkipped() then
+			session.send({ t = "csskip", id = cs.configID }, true)
+		end
+
+		return origSkip(cs, ...)
+	end
+
+	session.on("csskip", function(msg)
+		if isClient() then
+			sw.pendingSkip, sw.pendingSkipAt = msg.id, love.timer.getTime()
+		end
+	end)
+
+	function sw.applyPendingSkip()
+		local cs = cstate:getCutscene()
+
+		if not sw.pendingSkip then
+			return
+		end
+
+		-- It may arrive before this copy of the cutscene started; a skip nothing picked up expires.
+		if love.timer.getTime() - sw.pendingSkipAt > 10 then
+			sw.pendingSkip = nil
+
+			return
+		end
+
+		if not cs or cs.configID ~= sw.pendingSkip or cs.finished then
+			return
+		end
+
+		if cs:getSkipped() or cs:getSkipping() then
+			sw.pendingSkip = nil
+		elseif cs:getCanSkip() and (not cs.currentPart or cs.currentPart:getCanSkip()) then
+			sw.pendingSkip = nil
+			COOP.log.info("host skipped the cutscene: skipping here too")
+			COOP.log.guard("host skipped cutscene", cs.skip, cs)
+		end
+	end
 end
 
 -- Cutscene pacing. Everyone plays the host's cutscene, each at their own pace (dialogue, loadout menu).
@@ -974,6 +1079,7 @@ end)
 function sw.tick(dt)
 	sw.wasClientInLevel = isClient()
 	sw.startPendingCutscene()
+	sw.applyPendingSkip()
 
 	if session.isClient() and session.ready() and not game.worldObject then
 		COOP.banner = COOP.banner or NO_LEVEL_TEXT

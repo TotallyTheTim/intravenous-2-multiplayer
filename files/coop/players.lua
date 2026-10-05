@@ -439,6 +439,35 @@ end
 players.KNOCKBACK_DIST = 128 -- world units (a player is ~38 wide): "about 2 meters"
 players.KNOCKBACK_TIME = 0.25
 
+-- Would a shove step to (nx, ny) go into something solid? Ray from the player's centre, one body radius past
+-- the step, ignoring sensors and players.
+function players.shoveBlocked(p, nx, ny)
+	local world = game.worldObject and game.worldObject:getPhysics()
+
+	if not world then
+		return true
+	end
+
+	local dx, dy = nx - p.x, ny - p.y
+	local d = math.max(0.001, math.sqrt(dx * dx + dy * dy))
+	local reach = d + (p.hitboxW or 38) / 2
+	local hit = false
+
+	world:rayCast(p.x, p.y, p.x + dx / d * reach, p.y + dy / d * reach, function(fixture)
+		local owner = fixture:getUserData()
+
+		if fixture:isSensor() or owner == p or (type(owner) == "table" and players.isCoopPlayer(owner)) then
+			return -1
+		end
+
+		hit = true
+
+		return 0
+	end)
+
+	return hit
+end
+
 local origOnKicked = playerActor.onKicked
 
 function playerActor.onKicked(self, kicker, ...)
@@ -474,12 +503,21 @@ function playerActor.update(self, dt)
 		origUpdate(self, dt)
 	end
 
-	-- The player's own movement sets its velocity every update: the shove goes on top, afterwards.
+	-- The shove moves the player by position, like the game's own moveBack: a velocity was overwritten by the
+	-- movement code and eaten by the body's damping (12 units instead of 128, less at low frame rates).
 	local knock = self.coopKnock
 
 	if knock and self.body and not self.body:isDestroyed() then
+		local step = math.min(dt, knock.t)
+		local nx, ny = self.x + knock.vx * step, self.y + knock.vy * step
+
 		knock.t = knock.t - dt
-		self.body:setLinearVelocity(knock.vx, knock.vy)
+
+		if players.shoveBlocked(self, nx, ny) then
+			knock.t = 0
+		else
+			self:setPos(nx, ny)
+		end
 
 		if knock.t <= 0 then
 			self.coopKnock = nil

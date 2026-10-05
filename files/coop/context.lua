@@ -14,6 +14,7 @@ function context.run(p, inputType, fn, ...)
 
 	if context.depth == 0 then
 		context.outer = prevPlayer
+		context.outerType = prevType
 	end
 
 	game.playerActor = p

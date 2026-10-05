@@ -27,6 +27,16 @@ else
 	COOP.log.error("goon class not found; enemies will ignore P2")
 end
 
+-- A goon in combat that hears an actor which isn't its enemy takes it for a fellow goon and compares hunches
+-- (goon_combat.canProcessNoise: source:getBestHunch()). A downed co-op player is such an actor - its fall
+-- sound, glass it shot - and players have no hunches: crash (2026-10-05, v0.4.0-pre6). "No hunch" is the
+-- oldest possible one, so the goon learns nothing from it.
+if not playerActor.getBestHunch then
+	function playerActor.getBestHunch()
+		return math.huge
+	end
+end
+
 local function eachNPC(fn)
 	local world = game.worldObject
 

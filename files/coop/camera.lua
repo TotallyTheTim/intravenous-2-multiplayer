@@ -72,7 +72,7 @@ end
 
 -- Screen isolation. Anything run for the other player (context swap: its update, replayed actions) acts on
 -- that player only. The game's player code also drives this screen: camera follows/pans (closet, vault,
--- door bash, kicking, cinematic actions), mouse warps (joystick aim), HUD hide/show, slow motion, blur and
+-- door bash, kicking, cinematic actions), weapon recoil kick, mouse warps (joystick aim), HUD hide/show, slow motion, blur and
 -- shared UI states (weapon/ammo menus, flashbang and hurt overlays). From a swap those would move this
 -- screen to the other player or hand it their menu, so they do nothing there.
 do
@@ -96,7 +96,7 @@ do
 	end
 
 	guard(camera, { "setPosition", "setMousePosition", "addCameraApproach", "clearCameraApproachActions",
-		"setZoomLevel", "setScale", "saveFocus", "restoreFocus", "blockInputFor" })
+		"setZoomLevel", "setScale", "saveFocus", "restoreFocus", "blockInputFor", "addRecoil" })
 
 	if G then
 		guard(G.love.mouse, { "setPosition", "setGrabbed", "setVisible" })
@@ -104,6 +104,13 @@ do
 		guard(G.frameController, { "startRenderingBlur", "stopRenderingBlur" })
 		guard(G.mouseVisibilityHandler, { "forceShowMouse" })
 		guard(G.objectSelector, { "hideUI", "showUI" })
+
+		-- Entering a vent makes it the screen's one active shaft (darkening + vent overlay).
+		local okVent, ventShaft = pcall(G.require, "game/vent_shaft/vent_shaft")
+
+		if okVent and type(ventShaft) == "table" then
+			guard(ventShaft, { "onPlayerEntered", "onPlayerLeft" })
+		end
 
 		local shared = {}
 

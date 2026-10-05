@@ -16,7 +16,7 @@ local session = {
 	roster = {}, -- n -> { n, name, color, key (host only) }
 	keyToId = {}, -- host: transport peer key -> n
 	myAssignedId = nil, -- joiner: ID the host gave us
-	DEFAULT_COLORS = { "#40e6ff", "#ff9a3c", "#ff4fd8", "#9cff3c" }, -- by network ID
+	DEFAULT_COLORS = { "#40e6ff", "#ff9a3c", "#5cff4a", "#ff4fd8" }, -- by network ID
 }
 COOP.net.session = session
 

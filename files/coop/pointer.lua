@@ -1,8 +1,8 @@
--- Teammate HUD, drawn in screen space every frame (no game sprites):
+-- Teammate HUD, drawn in screen space every frame (no game sprites), one per teammate in their colour:
 --   pointer: a short line around your own player pointing at the teammate; once the teammate is on screen
 --            it becomes a dot on them instead.
---   bar:     the teammate's name and health, just above your own HUD panel (bottom left), in the game's
---            health bar colours. Names come from each side's Steam name ("name" message on connect).
+--   bar:     the teammate's name and health, stacked above your own HUD panel (bottom left), in the game's
+--            health bar colours. Names and colours come from the session roster.
 
 local pointer = {
 	-- Sizes in world units (a player is 38 wide), scaled by the camera: the dot stays head-sized at any
@@ -12,12 +12,11 @@ local pointer = {
 	DISTANCE = 70, -- from your player's centre to the start of the line
 	DOT_RADIUS = 6,
 	MARGIN = 12, -- screen pixels: teammate this close to the screen edge counts as off screen
-	COLOR = { 0.25, 0.9, 1, 0.95 },
+	COLOR = { 0.25, 0.9, 1, 0.95 }, -- offline (local co-op): no roster colour
 	BAR_W = 78, -- the game's own health bar size (hud_frame.lua), in HUD scale units
 	BAR_H = 6,
 	BAR_GAP = 4, -- above the HUD panel
 	FONT = "pixellari_world_13",
-	mateName = nil,
 }
 COOP.pointer = pointer
 
@@ -28,7 +27,7 @@ end
 local function shouldDraw()
 	local G = COOP.native and COOP.native.G
 
-	if not game.worldObject or not COOP.players[1] or not COOP.players[2] then
+	if not game.worldObject or not COOP.players[1] or #COOP.players.api.all() < 2 then
 		return false
 	end
 
@@ -39,26 +38,40 @@ local function shouldDraw()
 	return true
 end
 
-function pointer.draw()
-	if not shouldDraw() then
-		return
+-- Everyone but "me": whoever the camera follows (after your death, the teammate you spectate).
+local function mates()
+	local list = {}
+
+	for _, p in ipairs(COOP.players.api.all()) do
+		if p ~= game.playerActor then
+			list[#list + 1] = p
+		end
 	end
 
-	-- "Me" is whoever the camera follows (after your death that is the teammate: nothing to point at).
-	local me = game.playerActor
-	local mate = me == COOP.players[1] and COOP.players[2] or COOP.players[1]
+	return list
+end
 
-	if not me or not mate or me == mate then
-		return
+-- The teammate's roster colour ("#rrggbb"), 0-1 floats.
+local function colorOf(p, a)
+	local n = COOP.players.api.netId(p)
+	local hex = n and COOP.net.session.role and COOP.net.session.playerColor(n)
+	local r, g, b = tostring(hex):match("^#(%x%x)(%x%x)(%x%x)$")
+
+	if not r then
+		return pointer.COLOR[1], pointer.COLOR[2], pointer.COLOR[3], a or pointer.COLOR[4]
 	end
 
+	return tonumber(r, 16) / 255, tonumber(g, 16) / 255, tonumber(b, 16) / 255, a or pointer.COLOR[4]
+end
+
+local function drawPointer(me, mate)
 	local g = love.graphics
 	local w, h = g.getDimensions()
 	local mx, my = toScreen(mate.x, mate.y)
 
 	local k = camera.scaleX or 1
 
-	g.setColorRaw(unpack(pointer.COLOR))
+	g.setColorRaw(colorOf(mate))
 
 	if mx > pointer.MARGIN and mx < w - pointer.MARGIN and my > pointer.MARGIN and my < h - pointer.MARGIN then
 		g.circle("fill", mx, my, pointer.DOT_RADIUS * k)
@@ -73,6 +86,18 @@ function pointer.draw()
 
 	g.setLineWidth(pointer.WIDTH * k)
 	g.line(x1, y1, x1 + c * pointer.LENGTH * k, y1 + s * pointer.LENGTH * k)
+end
+
+function pointer.draw()
+	local me = game.playerActor
+
+	if not shouldDraw() or not me then
+		return
+	end
+
+	for _, mate in ipairs(mates()) do
+		drawPointer(me, mate)
+	end
 end
 
 -- Names come from the session roster (each player's display name, Steam name as fallback).
@@ -132,7 +157,7 @@ local function textObject(font, str)
 
 	if not t then
 		t = love.graphics.newText(font, str)
-		textCache = { [key] = t } -- one name at a time; drop the rest
+		textCache[key] = t -- a handful of names per session
 	end
 
 	return t
@@ -152,20 +177,8 @@ local function switcherOpen(me)
 	return me.weaponSelection ~= nil
 end
 
-function pointer.drawBar()
-	if not shouldDraw() or not COOP.net.session.role then
-		return
-	end
-
-	local me = game.playerActor
-	local mate = me == COOP.players[1] and COOP.players[2] or COOP.players[1]
-	local frame = me and me.hudFrame
-
-	-- Only with this screen's own HUD up, and out of the way of the weapon/ammo switcher.
-	if not me or not mate or me == mate or not frame or not frame:isValid() or not frame.isVisible or switcherOpen(me) then
-		return
-	end
-
+-- One teammate's box; `below` is the y its bottom edge sits at. Returns the box's top.
+local function drawOneBar(mate, frame, below)
 	local G = COOP.native.G
 	local g = love.graphics
 	local sh = G._SH or function(v) return v end
@@ -176,7 +189,7 @@ function pointer.drawBar()
 	local text = textObject(font, name)
 	local textH = font:getHeight()
 	local boxW, boxH = barW + pad * 2 + edge, pad + textH + sh(2) + barH + pad
-	local bx, by = frame.x, frame.y - sh(pointer.BAR_GAP) - boxH
+	local bx, by = frame.x, below - sh(pointer.BAR_GAP) - boxH
 	local x, y = bx + edge + pad, by + pad
 	local frac = mate.dead and 0 or math.max(0, math.min(1, (mate.health or 0) / math.max(1, mate.maxHealth or 1)))
 
@@ -186,7 +199,7 @@ function pointer.drawBar()
 	g.setColorRaw(rgb(52, 52, 64))
 	g.setLineWidth(1)
 	g.rectangle("line", bx + 0.5, by + 0.5, boxW - 1, boxH - 1)
-	g.setColorRaw(unpack(pointer.COLOR))
+	g.setColorRaw(colorOf(mate, 1))
 	g.rectangle("fill", bx, by, edge, boxH)
 
 	-- name (shadow + text)
@@ -210,4 +223,26 @@ function pointer.drawBar()
 	g.rectangle("fill", x, barY, barW * frac, barH)
 	g.setColorRaw(rgb(209, 198, 173))
 	g.rectangle("line", x - 0.5, barY - 0.5, barW + 1, barH + 1)
+
+	return by
+end
+
+function pointer.drawBar()
+	if not shouldDraw() or not COOP.net.session.role then
+		return
+	end
+
+	local me = game.playerActor
+	local frame = me and me.hudFrame
+
+	-- Only with this screen's own HUD up, and out of the way of the weapon/ammo switcher.
+	if not me or not frame or not frame:isValid() or not frame.isVisible or switcherOpen(me) then
+		return
+	end
+
+	local below = frame.y
+
+	for _, mate in ipairs(mates()) do
+		below = drawOneBar(mate, frame, below)
+	end
 end

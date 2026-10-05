@@ -202,6 +202,21 @@ reconcile = function(r, s, dt)
 		return
 	end
 
+	-- The owner moves freely but the copy is stuck in some action or pose (seen: shown sitting while standing):
+	-- put it back on its feet; the prone toggle above settles the rest.
+	if FREE[theirs] and not FREE[mine] and r.coopMismatch >= 2 then
+		r.coopMismatch = 0
+		COOP.log.info("P" .. tostring(r.coopNet) .. " copy stuck in " .. tostring(mine) .. " -> standing up")
+		COOP.log.guard("unstick", function()
+			r:setState(r:getStateObject(r.startState))
+			P.api.standUp(r)
+		end)
+
+		return
+	elseif not (FREE[mine] and FREE[theirs]) and not (theirs == "player_main_state" and mine == "player_closet") then
+		return -- give a running action time to finish
+	end
+
 	r.coopMismatch = 0
 
 	context.run(r, KEYBOARD, function()

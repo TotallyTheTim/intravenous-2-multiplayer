@@ -422,6 +422,12 @@ local function applyDoor(d, s)
 		local a = s.a / 100
 
 		if math.abs(d.body:getAngle() - a) > 0.01 then
+			-- Cut short mid-bash, the door stayed in bash mode: its damage sensor (80 to anyone in front) stayed
+			-- on for good and doors "insta-killed" people walking into them.
+			if d.bashing and d.setBashing then
+				d:setBashing(false)
+			end
+
 			d.moving = false
 			d.angle = a
 			d:setPivot(a)

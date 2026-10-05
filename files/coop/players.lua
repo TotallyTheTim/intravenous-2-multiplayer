@@ -513,6 +513,27 @@ function objectSelector.attemptInteract(self, p, ...)
 	return origAttemptInteract(self, p, ...)
 end
 
+-- Stand back up: idle + weapon pose (what returnToNormal does after other actions), all layers on.
+-- Each section goes off and on: death freed the legs' sprites (resetRender) while reset left the section
+-- flagged "on", and drawing those anims crashes (actor_anim drawAnimation, nil spriteBatch). Showing a
+-- section again re-picks its frames and sprites.
+function players.standUp(p)
+	context.run(p, CONTROLLER, function()
+		p:updateSkillReferences()
+		-- What closing the pause menu does: without it a revived player kept a stale aim/move state and
+		-- walked slowly until the next pause.
+		p:checkSprintState()
+		p:resetMoveState()
+		p:handleAimModeReturn()
+		p:playStandAnimation()
+
+		for _, section in ipairs(playerAvatar.SECTION_LIST) do
+			p.avatar:setSectionState(section, false)
+			p.avatar:setSectionState(section, true)
+		end
+	end)
+end
+
 -- Revive a dead co-op player from its own save data (alive, next to the survivor). playerActor.reset is
 -- what "reset to last save" uses; health comes back full. P1 takes the primary back after a handover.
 function players.revive(p, x, y)
@@ -542,25 +563,7 @@ function players.revive(p, x, y)
 		p:setState(p:getStateObject(p.startState))
 	end
 
-	-- Stand back up: idle + weapon pose (what returnToNormal does after other actions), all layers on.
-	-- Each section goes off and on: death freed the legs' sprites (resetRender) while reset left the section
-	-- flagged "on", and drawing those anims crashes (actor_anim drawAnimation, nil spriteBatch). Showing a
-	-- section again re-picks its frames and sprites.
-	context.run(p, CONTROLLER, function()
-		p:updateSkillReferences()
-		-- What closing the pause menu does: without it a revived player kept a stale aim/move state and
-		-- walked slowly until the next pause.
-		p:checkSprintState()
-		p:resetMoveState()
-		p:handleAimModeReturn()
-		p:playStandAnimation()
-
-		for _, section in ipairs(playerAvatar.SECTION_LIST) do
-			p.avatar:setSectionState(section, false)
-			p.avatar:setSectionState(section, true)
-		end
-	end)
-
+	players.standUp(p)
 	game.gameOver = false
 
 	if p == P[1] and game.playerActor ~= p then

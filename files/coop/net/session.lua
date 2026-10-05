@@ -1,15 +1,31 @@
--- Online session: role (host/client), handshake, message routing, status. Gameplay sync modules register
--- message handlers with session.on(type, fn) and lifecycle hooks via session.onState(fn).
+-- Online session: role (host/client), roster, handshake, message routing, status. Gameplay sync modules
+-- register message handlers with session.on(type, fn), lifecycle hooks via session.onState(fn) and
+-- per-player join/leave hooks via session.onPlayer(fn).
+--
+-- Players have network IDs: host 1, joiners 2..maxPlayers (lowest free, assigned by the host). Every message
+-- carries its sender's ID (n). Joiners only talk to the host; the host forwards player messages (RELAY) to
+-- the other joiners, with n set from the connection it came in on.
 
 local session = {
 	role = nil, -- nil | "host" | "client"
 	state = "offline", -- offline | listening | connecting | handshake | ready
 	handlers = {},
 	stateHooks = {},
+	playerHooks = {},
+	maxPlayers = 4, -- host setting (2-4)
+	roster = {}, -- n -> { n, name, color, key (host only) }
+	keyToId = {}, -- host: transport peer key -> n
+	myAssignedId = nil, -- joiner: ID the host gave us
+	DEFAULT_COLORS = { "#40e6ff", "#ff9a3c", "#ff4fd8", "#9cff3c" }, -- by network ID
 }
 COOP.net.session = session
 
 local transport = COOP.net.transport
+
+-- Messages about one player that other joiners need too: the host forwards them.
+local RELAY = {
+	ps = true, act = true, wep = true, climb = true, dact = true, int = true, loadout = true, wall = true,
+}
 
 -- Several modules may listen to one message type ("loaded": snapshot and loadout); all of them run.
 function session.on(msgType, fn)
@@ -23,18 +39,17 @@ function session.onState(fn)
 	session.stateHooks[#session.stateHooks + 1] = fn
 end
 
+-- fn(event, n, entry): event "joined" | "left"
+function session.onPlayer(fn)
+	session.playerHooks[#session.playerHooks + 1] = fn
+end
+
 local NOTICES = {
 	connecting = function(reason)
 		return "Connecting to " .. tostring(reason) .. "..."
 	end,
-	ready = function(reason)
-		return session.isHost() and "Your friend joined" or nil
-	end,
 	offline = function(reason)
 		return reason and reason ~= "left" and ("Disconnected: " .. reason) or nil
-	end,
-	listening = function(reason)
-		return reason == "client left" and "Your friend left the game" or nil
 	end,
 }
 
@@ -53,6 +68,12 @@ local function setState(state, reason)
 	end
 end
 
+local function firePlayer(event, n, entry)
+	for _, fn in ipairs(session.playerHooks) do
+		COOP.log.guard("net player hook", fn, event, n, entry)
+	end
+end
+
 function session.isHost()
 	return session.role == "host"
 end
@@ -65,32 +86,92 @@ function session.ready()
 	return session.state == "ready"
 end
 
--- Network player IDs: host 1, joiners 2.. . Every message carries its sender's ID (n) so receivers can
--- tell whose player it is about (and the host can relay it on to other joiners, keeping n).
--- (4-player rework phase 1: a joiner is always 2; phase 2 assigns IDs from the roster.)
 function session.myId()
-	return session.role == "client" and 2 or 1
-end
-
--- The network IDs of the other players in the session.
-function session.peerIds()
-	if session.role == "host" then
-		return { 2 }
-	elseif session.role == "client" then
-		return { 1 }
+	if session.role == "client" then
+		return session.myAssignedId or 0
 	end
 
-	return {}
+	return 1
 end
 
-function session.send(msg, reliable)
+-- The network IDs of the other players in the session, ascending.
+function session.peerIds()
+	local ids = {}
+
+	for n in pairs(session.roster) do
+		if n ~= session.myId() then
+			ids[#ids + 1] = n
+		end
+	end
+
+	table.sort(ids)
+
+	return ids
+end
+
+function session.playerName(n)
+	local e = session.roster[n]
+
+	return e and e.name or ("Player " .. tostring(n))
+end
+
+function session.playerColor(n)
+	local e = session.roster[n]
+
+	return e and e.color or session.DEFAULT_COLORS[n] or "#ffffff"
+end
+
+-- This player's identity, from the Multiplayer settings (coop/menu.lua), Steam name as fallback.
+function session.myIdentity()
+	local s = COOP.settings or {}
+	local steam = COOP.net.steam
+	local steamName = steam and steam.available and steam.myName() or "Player"
+	local name = s.name and s.name:match("^%s*(.-)%s*$") or ""
+
+	return {
+		name = name ~= "" and name or steamName,
+		color = s.color, -- nil: the default colour for whatever ID we get
+	}
+end
+
+local function rosterForWire()
+	local list = {}
+
+	for n, e in pairs(session.roster) do
+		list[#list + 1] = { n = n, name = e.name, color = e.color }
+	end
+
+	return list
+end
+
+-- to: a network ID, or nil for everyone (host: every joined player; joiner: the host).
+function session.send(msg, reliable, to)
 	msg.n = msg.n or session.myId()
+
+	if session.role == "host" then
+		if to then
+			local e = session.roster[to]
+
+			return e and e.key and transport.send(msg, reliable, e.key) or false
+		end
+
+		local sent = false
+
+		for n, e in pairs(session.roster) do
+			if e.key then
+				sent = transport.send(msg, reliable, e.key) or sent
+			end
+		end
+
+		return sent
+	end
 
 	return transport.send(msg, reliable)
 end
 
 -- kind: "steam" (friends over Steam P2P) or "enet" (address; localhost testing / LAN).
-function session.host(kind)
+-- opts: { maxPlayers = 2..4 }
+function session.host(kind, opts)
 	kind = kind or "enet"
 
 	if not transport.available(kind) then
@@ -107,8 +188,13 @@ function session.host(kind)
 		return
 	end
 
+	local me = session.myIdentity()
+
 	session.role, session.kind = "host", kind
-	setState("listening", kind == "steam" and "Steam friends can join" or ("port " .. transport.PORT))
+	session.maxPlayers = math.max(2, math.min(4, tonumber(opts and opts.maxPlayers or (COOP.settings or {}).maxPlayers) or 4))
+	session.roster = { [1] = { n = 1, name = me.name, color = me.color or session.DEFAULT_COLORS[1] } }
+	session.keyToId = {}
+	setState("listening", (kind == "steam" and "Steam friends can join" or ("port " .. transport.PORT)) .. ", up to " .. session.maxPlayers .. " players")
 end
 
 -- target: friend's SteamID key for "steam", "ip:port" for "enet". label: what to show while connecting.
@@ -120,6 +206,7 @@ function session.join(kind, target, label)
 	end
 
 	session.role, session.kind = "client", kind
+	session.roster, session.keyToId, session.myAssignedId = {}, {}, nil
 	transport.connect(kind, target)
 	setState("connecting", label or target)
 end
@@ -129,57 +216,186 @@ function session.leave(reason)
 
 	local wasRole = session.role
 
-	session.role = nil
+	session.role, session.roster, session.keyToId, session.myAssignedId = nil, {}, {}, nil
 	setState("offline", reason)
 
 	return wasRole
 end
 
-session.on("hello", function(msg)
-	if not session.isHost() then
-		return
+local function joinedCount()
+	local c = 0
+
+	for _ in pairs(session.roster) do
+		c = c + 1
 	end
 
+	return c
+end
+
+local function refuse(key, reason)
+	transport.send({ t = "reject", reason = reason, n = 1 }, true, key)
+	transport.drop(key)
+	COOP.log.info("net: refused a joiner: " .. reason)
+end
+
+-- Host: a connected peer introduces itself.
+local function onHello(msg, key)
 	if msg.v ~= COOP.VERSION then
-		session.send({ t = "reject", reason = "version mismatch: host " .. COOP.VERSION .. ", you " .. tostring(msg.v) }, true)
+		refuse(key, "version mismatch: host " .. COOP.VERSION .. ", you " .. tostring(msg.v))
 
 		return
 	end
 
-	session.send({ t = "welcome", v = COOP.VERSION }, true)
-	setState("ready", "client joined")
-end)
+	if session.keyToId[key] then
+		return -- repeated hello
+	end
+
+	if joinedCount() >= session.maxPlayers then
+		refuse(key, "session full (" .. session.maxPlayers .. " players)")
+
+		return
+	end
+
+	local n = 2
+
+	while session.roster[n] do
+		n = n + 1
+	end
+
+	local name = type(msg.name) == "string" and msg.name:sub(1, 32) or ("Player " .. n)
+	local color = type(msg.color) == "string" and msg.color:match("^#%x%x%x%x%x%x$") or session.DEFAULT_COLORS[n]
+	local entry = { n = n, name = name, color = color, key = key }
+
+	session.roster[n], session.keyToId[key] = entry, n
+	transport.send({ t = "welcome", v = COOP.VERSION, id = n, roster = rosterForWire(), n = 1 }, true, key)
+	session.send({ t = "roster", roster = rosterForWire() }, true)
+	COOP.notify(name .. " joined", 5)
+
+	if session.state ~= "ready" then
+		setState("ready", name .. " joined")
+	end
+
+	firePlayer("joined", n, entry)
+end
+
+local function applyRoster(list)
+	local old = session.roster
+
+	session.roster = {}
+
+	for _, e in ipairs(list or {}) do
+		session.roster[e.n] = { n = e.n, name = e.name, color = e.color }
+	end
+
+	for n, e in pairs(session.roster) do
+		if not old[n] and n ~= session.myId() then
+			if session.state == "ready" then
+				COOP.notify(e.name .. " joined", 5)
+			end
+
+			firePlayer("joined", n, e)
+		end
+	end
+
+	for n, e in pairs(old) do
+		if not session.roster[n] and n ~= session.myId() then
+			COOP.notify(e.name .. " left the game", 5)
+			firePlayer("left", n, e)
+		end
+	end
+end
 
 session.on("welcome", function(msg)
-	setState("ready", "joined host")
+	if session.isClient() then
+		session.myAssignedId = msg.id
+		applyRoster(msg.roster)
+		setState("ready", "joined host as player " .. tostring(msg.id))
+	end
+end)
+
+session.on("roster", function(msg)
+	if session.isClient() and session.myAssignedId then
+		applyRoster(msg.roster)
+	end
 end)
 
 session.on("reject", function(msg)
 	COOP.log.error("net: rejected: " .. tostring(msg.reason))
+	COOP.notify("Can't join: " .. tostring(msg.reason), 6)
 	session.leave("rejected")
 end)
 
-local function onConnect()
+local function onConnect(key)
 	if session.isClient() then
+		local me = session.myIdentity()
+
 		setState("handshake")
-		session.send({ t = "hello", v = COOP.VERSION }, true)
-	else
-		setState("handshake", "client connecting")
+		transport.send({ t = "hello", v = COOP.VERSION, name = me.name, color = me.color }, true)
+	elseif session.state ~= "ready" then
+		setState("handshake", "player connecting")
 	end
 end
 
-local function onDisconnect(reason)
+local function onDisconnect(key, reason)
 	if session.isClient() then
 		session.leave(reason or "host gone")
-	else
-		setState("listening", "client left")
+
+		return
+	end
+
+	local n = session.keyToId[key]
+
+	session.keyToId[key] = nil
+
+	if n then
+		local entry = session.roster[n]
+
+		session.roster[n] = nil
+		COOP.notify(entry.name .. " left the game", 5)
+		session.send({ t = "roster", roster = rosterForWire() }, true)
+		firePlayer("left", n, entry)
+	end
+
+	if joinedCount() <= 1 then
+		setState("listening", "everyone left")
 	end
 end
 
-local function onMessage(msg)
+local function dispatch(msg)
 	for _, fn in ipairs(session.handlers[msg.t] or {}) do
 		COOP.log.guard("net " .. tostring(msg.t), fn, msg)
 	end
+end
+
+local function onMessage(msg, key)
+	if session.isHost() then
+		if msg.t == "hello" then
+			onHello(msg, key)
+
+			return
+		end
+
+		local n = session.keyToId[key]
+
+		if not n then
+			return -- not in the roster (yet): only hello counts
+		end
+
+		msg.n = n -- whatever it claims, it is the player on that connection
+		dispatch(msg)
+
+		if RELAY[msg.t] then
+			for other, e in pairs(session.roster) do
+				if other ~= n and e.key then
+					transport.send(msg, msg.t ~= "ps", e.key)
+				end
+			end
+		end
+
+		return
+	end
+
+	dispatch(msg)
 end
 
 function session.tick(dt)
@@ -195,5 +411,6 @@ function session.status()
 
 	local rtt = transport.rtt()
 
-	return string.format("%s %s%s", session.role, session.state, rtt and (" rtt=" .. rtt .. "ms") or "")
+	return string.format("%s#%d %s %d/%d%s", session.role, session.myId(), session.state, joinedCount(), session.maxPlayers,
+		rtt and (" rtt=" .. rtt .. "ms") or "")
 end

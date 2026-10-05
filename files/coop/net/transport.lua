@@ -1,15 +1,17 @@
--- Point-to-point message transport between host and client (two players, so one peer). Messages are Lua
--- tables serialized with the game's bitser. Two backends behind one API:
+-- Message transport between host and joiners (star: joiners only talk to the host). Messages are Lua tables
+-- serialized with the game's bitser. Every peer has a key: "host" on a joiner; on the host the joiner's enet
+-- peer or Steam ID. Two backends behind one API:
 --   steam: legacy ISteamNetworking P2P through coop/net/steam.lua (friends, relayed, no ports)
 --   enet:  UDP to an address (localhost testing, LAN)
 
 local transport = {
 	PORT = 27961,
+	MAX_PEERS = 8, -- enet slots; the session enforces its own max players
 	CHANNELS = 2, -- enet: 0 reliable ordered (events, snapshots), 1 unreliable (state streams)
 	-- Loading a level blocks the game loop (and the socket) for seconds; a shorter timeout drops the peer.
 	TIMEOUT_MIN_MS = 20000,
 	TIMEOUT_MAX_MS = 60000,
-	STEAM_TIMEOUT = 20, -- s without any packet from the peer
+	STEAM_TIMEOUT = 20, -- s without any packet from a peer
 	STEAM_SYN_EVERY = 1,
 	STEAM_ACCEPT_EVERY = 1,
 	STEAM_PING_EVERY = 2,
@@ -25,30 +27,34 @@ local backend -- the active backend table
 
 -- enet ------------------------------------------------------------------------------------------------------
 
-local E = {}
+local E = { peers = {} } -- key -> enet peer
+
+local function eKey(peer)
+	return "enet:" .. tostring(peer:index())
+end
 
 function E.listen()
-	local ok, host = pcall(enet.host_create, "*:" .. transport.PORT, 1, transport.CHANNELS)
+	local ok, host = pcall(enet.host_create, "*:" .. transport.PORT, transport.MAX_PEERS, transport.CHANNELS)
 
 	if not ok or not host then
 		return false, tostring(host or "port in use")
 	end
 
-	E.host = host
+	E.host, E.role, E.peers = host, "host", {}
 
 	return true
 end
 
 function E.connect(address)
-	E.host = enet.host_create(nil, 1, transport.CHANNELS)
+	E.host, E.role, E.peers = enet.host_create(nil, 1, transport.CHANNELS), "client", {}
 	E.host:connect(address or ("127.0.0.1:" .. transport.PORT), transport.CHANNELS)
 
 	return true
 end
 
 function E.close()
-	if E.peer then
-		pcall(E.peer.disconnect_now, E.peer)
+	for _, peer in pairs(E.peers) do
+		pcall(peer.disconnect_now, peer)
 	end
 
 	if E.host then
@@ -56,15 +62,30 @@ function E.close()
 		pcall(E.host.destroy, E.host)
 	end
 
-	E.host, E.peer = nil, nil
+	E.host, E.peers, E.role = nil, {}, nil
 end
 
-function E.send(data, reliable)
-	E.peer:send(data, reliable and 0 or 1, reliable and "reliable" or "unsequenced")
+function E.drop(key)
+	local peer = E.peers[key]
+
+	if peer then
+		E.peers[key] = nil
+		pcall(peer.disconnect_later, peer)
+	end
 end
 
-function E.rtt()
-	return E.peer and E.peer:round_trip_time() or nil
+function E.send(data, reliable, key)
+	local peer = E.peers[key]
+
+	if peer then
+		peer:send(data, reliable and 0 or 1, reliable and "reliable" or "unsequenced")
+	end
+end
+
+function E.rtt(key)
+	local peer = E.peers[key]
+
+	return peer and peer:round_trip_time() or nil
 end
 
 -- service() raises on socket errors, e.g. Windows' ICMP "connection reset" from a peer that restarted.
@@ -80,21 +101,19 @@ function E.poll(onData, onConnect, onDisconnect)
 	local event = host and service(host)
 
 	while event do
+		local key = E.role == "client" and "host" or eKey(event.peer)
+
 		if event.type == "connect" then
-			if E.peer and E.peer ~= event.peer then
-				event.peer:disconnect_now() -- two players only
-			else
-				E.peer = event.peer
-				E.peer:timeout(32, transport.TIMEOUT_MIN_MS, transport.TIMEOUT_MAX_MS)
-				onConnect()
-			end
+			E.peers[key] = event.peer
+			event.peer:timeout(32, transport.TIMEOUT_MIN_MS, transport.TIMEOUT_MAX_MS)
+			onConnect(key)
 		elseif event.type == "disconnect" then
-			if event.peer == E.peer then
-				E.peer = nil
-				onDisconnect()
+			if E.peers[key] then
+				E.peers[key] = nil
+				onDisconnect(key)
 			end
 		elseif event.type == "receive" then
-			onData(event.data)
+			onData(event.data, key)
 		end
 
 		-- A callback may have closed the connection (leave on disconnect).
@@ -107,27 +126,30 @@ function E.poll(onData, onConnect, onDisconnect)
 end
 
 -- Steam -----------------------------------------------------------------------------------------------------
--- No connect/disconnect events and no session-request callback from Lua, so: the client repeats _syn until
+-- No connect/disconnect events and no session-request callback from Lua, so: a joiner repeats _syn until
 -- the host's _ack; the host accepts sessions from friends currently in IV2; _bye on leave; silence = gone.
+-- Host: St.peers[steam key] = { id, lastHeard, connectedAt }. Joiner: St.peers.host = the host.
 
-local St = {}
+local St = { peers = {} }
 
-local function stSend(t, reliable)
-	steam.send(St.peer, bitser.dumps({ t = t, ts = love.timer.getTime() }), reliable)
+local function stSend(peer, t, reliable)
+	steam.send(peer.id, bitser.dumps({ t = t, ts = love.timer.getTime() }), reliable)
 end
 
 function St.listen()
-	St.role, St.peer, St.connected = "host", nil, false
+	St.role, St.peers = "host", {}
 	St.acceptTimer = 0
 
 	return true
 end
 
 function St.connect(key)
-	St.role, St.peer, St.connected = "client", steam.id(key), false
+	local id = steam.id(key)
+
+	St.role, St.peers = "client", {}
+	St.target = { id = id, name = steam.friendName(id) }
 	St.synTimer, St.synCount, St.joinStart = 0, 0, love.timer.getTime()
-	St.peerName = steam.friendName(St.peer)
-	COOP.log.info("steam: joining " .. St.peerName .. " (" .. key .. "), me " .. steam.key(steam.me()))
+	COOP.log.info("steam: joining " .. St.target.name .. " (" .. key .. "), me " .. steam.key(steam.me()))
 
 	return true
 end
@@ -135,77 +157,111 @@ end
 function St.close()
 	-- No CloseP2PSessionWithUser here: it discards the queued _bye, and the host then keeps the old
 	-- connection and mistakes a rejoin for a duplicate. Steam ends idle sessions by itself.
-	if St.peer then
-		pcall(stSend, "_bye", true)
+	for _, peer in pairs(St.peers) do
+		pcall(stSend, peer, "_bye", true)
 	end
 
-	St.peer, St.connected, St.role, St.rttMs = nil, false, nil, nil
+	St.peers, St.target, St.role = {}, nil, nil
 end
 
-function St.send(data, reliable)
-	steam.send(St.peer, data, reliable)
+function St.drop(key)
+	local peer = St.peers[key]
+
+	if peer then
+		pcall(stSend, peer, "_bye", true)
+		St.peers[key] = nil
+	end
 end
 
-function St.rtt()
-	return St.rttMs
+function St.send(data, reliable, key)
+	local peer = St.peers[key]
+
+	if peer then
+		steam.send(peer.id, data, reliable)
+	end
+end
+
+function St.rtt(key)
+	local peer = St.peers[key]
+
+	return peer and peer.rttMs
+end
+
+local function hostAccept(dt)
+	St.acceptTimer = St.acceptTimer - dt
+
+	if St.acceptTimer > 0 then
+		return
+	end
+
+	St.acceptTimer = transport.STEAM_ACCEPT_EVERY
+
+	-- Steam reports a friend's join request as a pending session before anyone accepts it. Accept those,
+	-- plus friends shown in IV2. Steam's in-game flag alone isn't enough: a joiner's game details can
+	-- be hidden. Accepting every friend blindly would open sessions with all of them.
+	local inGame, pending = {}, {}
+
+	for _, f in ipairs(steam.friendsInGame()) do
+		inGame[f.key] = true
+	end
+
+	for _, id in ipairs(steam.allFriends()) do
+		if inGame[steam.key(id)] or steam.sessionPending(id) then
+			steam.accept(id)
+			pending[#pending + 1] = steam.friendName(id)
+		end
+	end
+
+	local summary = #pending > 0 and table.concat(pending, ", ") or "nobody yet"
+
+	if summary ~= St.acceptList then
+		St.acceptList = summary
+		COOP.log.info("steam: accepting joins from: " .. summary)
+	end
+end
+
+-- Joiner: repeat _syn until the host answers. False when giving up.
+local function clientSyn(dt, now, onDisconnect)
+	local target = St.target
+
+	St.synTimer = St.synTimer - dt
+
+	if St.synTimer > 0 then
+		return true
+	end
+
+	St.synTimer = transport.STEAM_SYN_EVERY
+	St.synCount = St.synCount + 1
+
+	-- Reliable: Steam drops unreliable packets until a session exists, and this one opens it.
+	local sent = steam.send(target.id, bitser.dumps({ t = "_syn", ts = now }), true)
+	local state = steam.sessionState(target.id)
+
+	COOP.log.info(string.format("steam: join request #%d to %s sent=%s | %s", St.synCount, target.name, tostring(sent), state))
+
+	if St.synCount % 3 == 1 then
+		COOP.notify(string.format("Connecting to %s... attempt %d (%s)", target.name, St.synCount, state:match("error=([^ ]+)") or "?"), 3.5)
+	end
+
+	if now - St.joinStart > transport.STEAM_JOIN_GIVE_UP then
+		COOP.log.error("steam: no answer from " .. target.name .. " after " .. transport.STEAM_JOIN_GIVE_UP .. " s | " .. state)
+		St.role = nil
+		onDisconnect("host", "no answer from " .. target.name .. " - is the host in Multiplayer > Host game with the same mod version?")
+
+		return false
+	end
+
+	return true
 end
 
 function St.poll(onData, onConnect, onDisconnect)
 	local now, dt = love.timer.getTime(), love.timer.getDelta()
 
 	if St.role == "host" then
-		St.acceptTimer = St.acceptTimer - dt
-
-		if St.acceptTimer <= 0 then
-			St.acceptTimer = transport.STEAM_ACCEPT_EVERY
-
-			-- Steam reports a friend's join request as a pending session before anyone accepts it. Accept those,
-			-- plus friends shown in IV2. Steam's in-game flag alone isn't enough: a joiner's game details can
-			-- be hidden. Accepting every friend blindly would open sessions with all of them.
-			local inGame, pending = {}, {}
-
-			for _, f in ipairs(steam.friendsInGame()) do
-				inGame[f.key] = true
-			end
-
-			for _, id in ipairs(steam.allFriends()) do
-				if inGame[steam.key(id)] or steam.sessionPending(id) then
-					steam.accept(id)
-					pending[#pending + 1] = steam.friendName(id)
-				end
-			end
-
-			local summary = #pending > 0 and table.concat(pending, ", ") or "nobody yet"
-
-			if summary ~= St.acceptList then
-				St.acceptList = summary
-				COOP.log.info("steam: accepting joins from: " .. summary)
-			end
-		end
-	elseif not St.connected and St.peer then
-		St.synTimer = St.synTimer - dt
-
-		if St.synTimer <= 0 then
-			St.synTimer = transport.STEAM_SYN_EVERY
-			St.synCount = St.synCount + 1
-
-			-- Reliable: Steam drops unreliable packets until a session exists, and this one opens it.
-			local sent = steam.send(St.peer, bitser.dumps({ t = "_syn", ts = now }), true)
-			local state = steam.sessionState(St.peer)
-
-			COOP.log.info(string.format("steam: join request #%d to %s sent=%s | %s", St.synCount, St.peerName, tostring(sent), state))
-
-			if St.synCount % 3 == 1 then
-				COOP.notify(string.format("Connecting to %s... attempt %d (%s)", St.peerName, St.synCount, state:match("error=([^ ]+)") or "?"), 3.5)
-			end
-
-			if now - St.joinStart > transport.STEAM_JOIN_GIVE_UP then
-				COOP.log.error("steam: no answer from " .. St.peerName .. " after " .. transport.STEAM_JOIN_GIVE_UP .. " s | " .. state)
-				St.role = nil
-				onDisconnect("no answer from " .. St.peerName .. " - is the host in Multiplayer > Host game with the same mod version?")
-
-				return
-			end
+		hostAccept(dt)
+	elseif St.role == "client" and not St.peers.host then
+		if not clientSyn(dt, now, onDisconnect) then
+			return
 		end
 	end
 
@@ -218,69 +274,75 @@ function St.poll(onData, onConnect, onDisconnect)
 
 		local ok, msg = pcall(bitser.loads, data)
 		local t = ok and type(msg) == "table" and msg.t
+		local key = St.role == "client" and "host" or steam.key(sender)
 
-		if not St.peer or sender ~= St.peer or not St.connected then
+		if St.role == "client" and sender ~= St.target.id then
+			key = nil -- only the host talks to a joiner
+		end
+
+		local peer = key and St.peers[key]
+
+		if not peer then
 			COOP.log.info(string.format("steam: packet %s from %s (%s)", tostring(t), steam.friendName(sender), steam.key(sender)))
 		end
 
-		if St.role == "host" and not St.peer and t == "_syn" then
-			St.peer, St.connected, St.lastHeard, St.connectedAt = sender, true, now, now
-			stSend("_ack", true)
-			onConnect()
-		elseif St.peer and sender == St.peer then
-			St.lastHeard = now
-
-			if t == "_syn" and St.role == "host" and now - (St.connectedAt or now) > 3 then
-				-- The joiner started over (left and rejoined, or never got our _ack): fresh connection.
+		if St.role == "host" and t == "_syn" then
+			if peer and now - (peer.connectedAt or now) > 3 then
+				-- That joiner started over (left and rejoined, or never got our _ack): fresh connection.
 				COOP.log.info("steam: " .. steam.friendName(sender) .. " rejoined")
-				onDisconnect()
-				St.peer, St.connected, St.lastHeard, St.connectedAt = sender, true, now, now
-				stSend("_ack", true)
-				onConnect()
-			elseif t == "_syn" then
-				stSend("_ack", true) -- our earlier _ack may have been lost
-			elseif t == "_ack" then
-				if not St.connected then
-					St.connected = true
-					onConnect()
-				end
-			elseif t == "_ping" then
-				steam.send(St.peer, bitser.dumps({ t = "_pong", ts = msg.ts }), false)
-			elseif t == "_pong" then
-				St.rttMs = math.floor((now - msg.ts) * 1000)
-			elseif t == "_bye" then
-				St.peer, St.connected = St.role == "host" and nil or St.peer, false
-				onDisconnect()
+				St.peers[key] = nil
+				onDisconnect(key)
+				peer = nil
+			end
 
-				return
-			elseif St.connected then
-				onData(data)
-			elseif St.role == "client" and t and t:sub(1, 1) ~= "_" then
-				-- Game data from the host means it took us in, even if its _ack got lost.
-				COOP.log.info("steam: host is sending game data, treating as joined")
-				St.connected = true
-				onConnect()
-				onData(data)
+			if not peer then
+				peer = { id = sender, lastHeard = now, connectedAt = now }
+				St.peers[key] = peer
+				stSend(peer, "_ack", true)
+				onConnect(key)
+			else
+				stSend(peer, "_ack", true) -- our earlier _ack may have been lost
+			end
+		elseif St.role == "client" and key == "host" and not peer and t and (t == "_ack" or t:sub(1, 1) ~= "_") then
+			-- _ack, or game data from the host (it took us in even if its _ack got lost).
+			peer = { id = sender, lastHeard = now, connectedAt = now }
+			St.peers.host = peer
+			onConnect("host")
+
+			if t ~= "_ack" then
+				onData(data, "host")
+			end
+		elseif peer then
+			peer.lastHeard = now
+
+			if t == "_ping" then
+				steam.send(peer.id, bitser.dumps({ t = "_pong", ts = msg.ts }), false)
+			elseif t == "_pong" then
+				peer.rttMs = math.floor((now - msg.ts) * 1000)
+			elseif t == "_bye" then
+				St.peers[key] = nil
+				onDisconnect(key)
+
+				if not St.role then
+					return
+				end
+			elseif t and t:sub(1, 1) ~= "_" then
+				onData(data, key)
 			end
 		end
 	end
 
-	if St.connected then
-		St.pingTimer = (St.pingTimer or 0) - dt
+	for key, peer in pairs(St.peers) do
+		peer.pingTimer = (peer.pingTimer or 0) - dt
 
-		if St.pingTimer <= 0 then
-			St.pingTimer = transport.STEAM_PING_EVERY
-			stSend("_ping", false)
+		if peer.pingTimer <= 0 then
+			peer.pingTimer = transport.STEAM_PING_EVERY
+			stSend(peer, "_ping", false)
 		end
 
-		if now - (St.lastHeard or now) > transport.STEAM_TIMEOUT then
-			St.connected = false
-
-			if St.role == "host" then
-				St.peer = nil
-			end
-
-			onDisconnect()
+		if now - (peer.lastHeard or now) > transport.STEAM_TIMEOUT then
+			St.peers[key] = nil
+			onDisconnect(key)
 		end
 	end
 end
@@ -319,21 +381,37 @@ function transport.close()
 	backend = nil
 end
 
-function transport.send(msg, reliable)
-	if not backend or not (backend.peer and (backend ~= St or St.connected)) then
+-- Disconnect one peer (host: session full).
+function transport.drop(key)
+	if backend then
+		backend.drop(key)
+	end
+end
+
+-- to: a peer key, or nil for every peer.
+function transport.send(msg, reliable, to)
+	if not backend or next(backend.peers) == nil then
 		return false
 	end
 
-	backend.send(bitser.dumps(msg), reliable)
+	local data = bitser.dumps(msg)
+
+	if to then
+		backend.send(data, reliable, to)
+	else
+		for key in pairs(backend.peers) do
+			backend.send(data, reliable, key)
+		end
+	end
 
 	return true
 end
 
-function transport.rtt()
-	return backend and backend.rtt()
+function transport.rtt(key)
+	return backend and backend.rtt(key or next(backend.peers))
 end
 
--- Pump the connection; callbacks get (msg) / () / ().
+-- Pump the connection; callbacks get (msg, key) / (key) / (key, reason).
 function transport.poll(onMessage, onConnect, onDisconnect)
 	if not backend then
 		return
@@ -341,7 +419,7 @@ function transport.poll(onMessage, onConnect, onDisconnect)
 
 	local current = backend
 
-	backend.poll(function(data)
+	backend.poll(function(data, key)
 		if backend ~= current then
 			return -- a callback closed the connection
 		end
@@ -349,7 +427,7 @@ function transport.poll(onMessage, onConnect, onDisconnect)
 		local ok, msg = pcall(bitser.loads, data)
 
 		if ok and type(msg) == "table" then
-			onMessage(msg)
+			onMessage(msg, key)
 		else
 			COOP.log.error("net: bad packet")
 		end

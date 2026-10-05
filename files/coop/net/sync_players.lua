@@ -439,10 +439,58 @@ function playerActor._die(self, ...)
 	return origDie(self, ...)
 end
 
--- The networked slot only exists while connected; offline play has no remote player.
+-- Local slots of remote players: network ID -> slot (2..4), stable while that player stays.
+sp.slots = {}
+
+local function releaseSlot(n)
+	local slot = sp.slots[n]
+
+	sp.slots[n] = nil
+	sp.states[n] = nil
+
+	if slot and COOP.sources[slot] and COOP.sources[slot].net then
+		COOP.input.detach(slot) -- despawns that player (players.onSourceDetached)
+	end
+end
+
+-- Every player in the roster gets a slot with a net input source; the player spawns there.
+local function syncSlots()
+	local present = {}
+
+	for _, n in ipairs(session.peerIds()) do
+		present[n] = true
+
+		if not sp.slots[n] then
+			for slot = 2, 4 do
+				if not COOP.sources[slot] and not P[slot] then
+					sp.slots[n] = slot
+					COOP.input.attach(slot, sp.source(n))
+
+					break
+				end
+			end
+		end
+	end
+
+	for n in pairs(sp.slots) do
+		if not present[n] then
+			releaseSlot(n)
+		end
+	end
+end
+
+session.onPlayer(function(event, n)
+	if event == "left" then
+		releaseSlot(n)
+	end
+end)
+
+-- The networked slots only exist while connected; offline play has no remote players.
 session.onState(function(state)
-	if state ~= "ready" and COOP.sources[2] and COOP.sources[2].net then
-		COOP.input.detach(2)
+	if state ~= "ready" then
+		for n in pairs(sp.slots) do
+			releaseSlot(n)
+		end
 	end
 
 	sp.awaitingLoad = false
@@ -451,7 +499,7 @@ end)
 
 -- Host P1's loadout for the avatar the client spawns (sent with the snapshot).
 function sp.spawnCarry(slot)
-	local n = session.peerIds()[slot - 1]
+	local n = COOP.sources[slot] and COOP.sources[slot].netId
 
 	if session.isClient() and n == 1 then
 		return sp.hostCarry
@@ -467,9 +515,7 @@ function sp.tick(dt)
 		return
 	end
 
-	if not COOP.sources[2] then
-		COOP.input.attach(2, sp.source(session.peerIds()[1]))
-	end
+	syncSlots()
 
 	sp.timer = sp.timer - dt
 

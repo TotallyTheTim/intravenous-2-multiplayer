@@ -75,27 +75,12 @@ function pointer.draw()
 	g.line(x1, y1, x1 + c * pointer.LENGTH * k, y1 + s * pointer.LENGTH * k)
 end
 
--- Names -------------------------------------------------------------------------------------------------------
+-- Names come from the session roster (each player's display name, Steam name as fallback).
+local function nameOf(p)
+	local n = COOP.players.api.netId(p)
 
-local session = COOP.net.session
-
-local function myName()
-	local steam = COOP.net.steam
-
-	return steam and steam.available and steam.myName() or "Friend"
+	return n and COOP.net.session.playerName(n) or "Friend"
 end
-
-session.onState(function(state)
-	if state == "ready" then
-		session.send({ t = "name", name = myName() }, true)
-	else
-		pointer.mateName = nil
-	end
-end)
-
-session.on("name", function(msg)
-	pointer.mateName = tostring(msg.name or "Friend")
-end)
 
 -- Health bar ---------------------------------------------------------------------------------------------------
 
@@ -184,10 +169,10 @@ function pointer.drawBar()
 	local G = COOP.native.G
 	local g = love.graphics
 	local sh = G._SH or function(v) return v end
-	local font = pointer.barFont(pointer.mateName or "Friend")
+	local font = pointer.barFont(nameOf(mate))
 	local pad, edge = sh(4), math.max(2, math.floor(sh(2)))
 	local barW, barH = sh(pointer.BAR_W), sh(pointer.BAR_H)
-	local name = fit(font, pointer.mateName or "Friend", barW)
+	local name = fit(font, nameOf(mate), barW)
 	local text = textObject(font, name)
 	local textH = font:getHeight()
 	local boxW, boxH = barW + pad * 2 + edge, pad + textH + sh(2) + barH + pad

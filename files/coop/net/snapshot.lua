@@ -169,8 +169,13 @@ end
 session.onState(function(state)
 	if session.isHost() and state == "ready" then
 		snapshot.dirty = true
-	elseif session.isHost() and state == "listening" and COOP.sources[2] and COOP.sources[2].net then
-		COOP.input.detach(2)
+	end
+end)
+
+-- A joiner arriving while others play: it needs the world too (phase 3: only that joiner reloads).
+session.onPlayer(function(event)
+	if event == "joined" and session.isHost() then
+		snapshot.dirty = true
 	end
 end)
 

@@ -43,6 +43,10 @@ function players.actorFor(n)
 	end
 end
 
+function players.anyRemoteSource()
+	return (COOP.sources[2] or COOP.sources[3] or COOP.sources[4]) ~= nil
+end
+
 -- Remote players' actors (slots 2..).
 function players.remotes()
 	local list = {}
@@ -149,7 +153,7 @@ function players.spawn(slot)
 	p2:setPos(p2:adjustSpawnPosition(x + players.SPAWN_OFFSET, y))
 	p2:setCameraEnabled(false)
 	p2.coopSlot = slot
-	p2.coopNet = COOP.net.session.peerIds()[slot - 1] -- phase 1: the one other player
+	p2.coopNet = COOP.sources[slot] and COOP.sources[slot].netId -- remote player: its network ID
 	P[slot] = p2
 
 	-- Same loadout: the game's own between-level carry-over data (weapons, ammo, gear).
@@ -288,9 +292,14 @@ local function tickOthers(dt)
 
 	COOP.input.poll(dt)
 
-	if players.pendingSpawn and COOP.sources[2] and not P[2] and (game.levelTime or 0) > players.SPAWN_DELAY then
+	if players.pendingSpawn and (game.levelTime or 0) > players.SPAWN_DELAY then
 		players.pendingSpawn = false
-		players.spawn(2)
+
+		for slot = 2, 4 do
+			if COOP.sources[slot] and not P[slot] then
+				players.spawn(slot)
+			end
+		end
 	end
 
 	for _, p in ipairs(players.others()) do
@@ -617,7 +626,7 @@ end, game.EVENTS.RESET_STARTED)
 events:addFunctionReceiver(players, function()
 	if P[2] then
 		players.despawn(2)
-		players.pendingSpawn = COOP.sources[2] ~= nil
+		players.pendingSpawn = players.anyRemoteSource()
 	end
 end, game.EVENTS.RESET_FINISHED)
 
@@ -634,7 +643,7 @@ events:addFunctionReceiver(players, function(_, p)
 	P[1] = p
 	p.coopSlot = 1
 
-	if COOP.sources[2] then
+	if players.anyRemoteSource() then
 		players.pendingSpawn = true
 	end
 end, game.EVENTS.PLAYER_SET)
@@ -660,5 +669,5 @@ events:addFunctionReceiver(players, function()
 	end
 
 	players.primaryActor = nil
-	players.pendingSpawn = COOP.sources[2] ~= nil
+	players.pendingSpawn = players.anyRemoteSource()
 end, game.EVENTS.PLAYER_REMOVED)

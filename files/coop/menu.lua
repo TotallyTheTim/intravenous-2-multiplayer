@@ -76,7 +76,7 @@ function menu.openJoinFriend()
 	for _, f in ipairs(steam.friendsInGame()) do
 		actions[#actions + 1] = { "Join " .. f.name, function()
 			session.join("steam", f.key, f.name)
-			menu.close()
+			menu.open() -- back to the panel: "Connecting to ..." and the lobby once in
 		end }
 	end
 
@@ -137,6 +137,86 @@ local function rgb(hex)
 	return { r = tonumber(r, 16), g = tonumber(g, 16), b = tonumber(b, 16), a = 255 }
 end
 
+-- OKLCH <-> sRGB (Björn Ottosson's OKLab). Lightness 0-1, chroma 0-~0.37, hue in degrees. Colours a screen
+-- can't show get their chroma lowered until they fit, so every slider position is a real colour.
+local color = {}
+menu.color = color
+
+local function toLinear(c)
+	return c <= 0.04045 and c / 12.92 or ((c + 0.055) / 1.055) ^ 2.4
+end
+
+local function toGamma(c)
+	return c <= 0.0031308 and 12.92 * c or 1.055 * c ^ (1 / 2.4) - 0.055
+end
+
+local function cbrt(x)
+	return x < 0 and -((-x) ^ (1 / 3)) or x ^ (1 / 3)
+end
+
+local function oklchToLinear(L, C, H)
+	local a, b = C * math.cos(math.rad(H)), C * math.sin(math.rad(H))
+	local l = (L + 0.3963377774 * a + 0.2158037573 * b) ^ 3
+	local m = (L - 0.1055613458 * a - 0.0638541728 * b) ^ 3
+	local s = (L - 0.0894841775 * a - 1.2914855480 * b) ^ 3
+
+	return 4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+		-1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+		-0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s
+end
+
+local function inGamut(r, g, b)
+	local e = 1e-4
+
+	return r >= -e and r <= 1 + e and g >= -e and g <= 1 + e and b >= -e and b <= 1 + e
+end
+
+function color.fromOklch(L, C, H)
+	local r, g, b = oklchToLinear(L, C, H)
+
+	if not inGamut(r, g, b) then
+		local lo, hi = 0, C
+
+		for _ = 1, 20 do
+			local mid = (lo + hi) / 2
+
+			if inGamut(oklchToLinear(L, mid, H)) then
+				lo = mid
+			else
+				hi = mid
+			end
+		end
+
+		r, g, b = oklchToLinear(L, lo, H)
+	end
+
+	local function byte(c)
+		return math.floor(math.max(0, math.min(1, toGamma(math.max(0, c)))) * 255 + 0.5)
+	end
+
+	return string.format("#%02x%02x%02x", byte(r), byte(g), byte(b))
+end
+
+function color.toOklch(hex)
+	local c = rgb(hex)
+	local r, g, b = toLinear(c.r / 255), toLinear(c.g / 255), toLinear(c.b / 255)
+	local l = cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b)
+	local m = cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b)
+	local s = cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b)
+	local L = 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s
+	local A = 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s
+	local B = 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s
+
+	return L, math.sqrt(A * A + B * B), (math.deg(math.atan2(B, A)) + 360) % 360
+end
+
+-- Random: a new hue at a fixed lightness and chroma, so every pick is equally bright and vivid.
+color.RANDOM_L, color.RANDOM_C = 0.78, 0.15
+
+function color.random()
+	return color.fromOklch(color.RANDOM_L, color.RANDOM_C, math.random() * 360)
+end
+
 -- A text box that reports every edit (typing, deleting, pasting).
 gui.register("CoopTextBox", {
 	onWrite = function(self, ...)
@@ -159,10 +239,45 @@ gui.register("CoopTextBox", {
 	end,
 }, "TextBox")
 
--- The panel rebuilds itself when its layout changes (someone joins or leaves, hosting starts, the status
--- line). Names and colours are updated in place: a rebuild would take the text box you're typing in away.
+-- A slider that reports value changes made by the player (not the ones the panel sets itself).
+gui.register("CoopSlider", {
+	onSetValue = function(self, ...)
+		local base = self.baseClass.onSetValue
+		local r = base and base(self, ...)
+
+		if self.coopChanged and not self.coopSilent then
+			COOP.log.guard("slider changed", self.coopChanged, self:getValue())
+		end
+
+		return r
+	end,
+}, "Slider")
+
+-- Name/colour edits reach the others at most every IDENTITY_RATE seconds (a dragged slider changes every
+-- frame); saving to disk waits the same way.
+menu.IDENTITY_RATE = 0.25
+
+function menu.identityChanged()
+	menu.identityDirty = true
+end
+
+local function flushIdentity()
+	local now = love.timer.getTime()
+
+	if menu.identityDirty and now - (menu.identitySentAt or 0) >= menu.IDENTITY_RATE then
+		menu.identityDirty, menu.identitySentAt = false, now
+		menu.saveSettings()
+		session.updateIdentity()
+	end
+end
+
+table.insert(COOP.frameFns, flushIdentity)
+
+-- The panel rebuilds itself when its layout changes (state, who's in, level loaded). Names and colours are
+-- updated in place: a rebuild would take away the text box or slider you're using.
 local function sessionKey()
-	local parts = { tostring(session.role), tostring(session.state), tostring(session.maxPlayers), tostring(COOP.banner) }
+	local parts = { tostring(session.role), tostring(session.state), tostring(session.maxPlayers),
+		tostring(game.worldObject ~= nil), tostring(COOP.banner) }
 
 	for n = 1, 4 do
 		parts[#parts + 1] = session.roster[n] and "+" or "-"
@@ -187,16 +302,16 @@ gui.register("CoopMenuFrame", {
 		if menu.frame == self and self.coopKey and self.coopKey ~= sessionKey() then
 			COOP.log.guard("menu refresh", menu.open)
 		elseif menu.frame == self then
-			for n, r in pairs(self.coopRows or {}) do
+			for n, row in pairs(self.coopRows or {}) do
 				local e = session.roster[n]
 
-				if e and r.text ~= rowText(n, e) then
-					r.text = rowText(n, e)
-					r.label:setText(r.text)
+				if e and row.text ~= rowText(n, e) then
+					row.text = rowText(n, e)
+					row.label:setText(row.text)
 				end
 
 				if e then
-					r.swatch.drawColor = rowColor(e)
+					row.swatch.drawColor = rowColor(e)
 				end
 			end
 		end
@@ -205,7 +320,46 @@ gui.register("CoopMenuFrame", {
 	end,
 }, "Frame")
 
-local W = 440 -- panel width (unscaled)
+local W = 460 -- panel width (unscaled)
+local GOLD, GREEN, RED, GREY = "#ffd34d", "#7dff8a", "#ff6b6b", "#9aa3a8"
+
+local function count()
+	local c = 0
+
+	for _ in pairs(session.roster) do
+		c = c + 1
+	end
+
+	return c
+end
+
+-- What the panel says at the top: where you are and what to do next.
+local function status()
+	local inLevel = game.worldObject ~= nil
+	local host = session.roster[1] and session.roster[1].name or session.joinLabel or "the host"
+
+	if session.role == "host" then
+		if count() <= 1 then
+			return GOLD, "Hosting - waiting for friends. Invite them below, or they pick you under Join friend."
+		elseif inLevel then
+			return GREEN, "In game - friends who join now come straight to you."
+		end
+
+		return GREEN, "Your friends are in! Close this window and load a save or start a level - everyone joins you there."
+	elseif session.role == "client" then
+		if session.state ~= "ready" then
+			return GOLD, "Connecting to " .. tostring(session.joinLabel or "the host") .. "..."
+		elseif inLevel then
+			return GREEN, "In game with " .. host .. "."
+		end
+
+		return GREEN, "Connected! Waiting for " .. host .. " to load a level. You can change your name and colour meanwhile."
+	elseif session.state == "offline" and session.stateReason and session.stateReason ~= "left" then
+		return RED, "Couldn't connect: " .. tostring(session.stateReason)
+	end
+
+	return GREY, "Play the campaign together with up to 3 friends. Pick a name and colour, then host a game or join a friend."
+end
 
 function menu.open()
 	menu.close()
@@ -221,18 +375,51 @@ function menu.open()
 
 	local y = 35
 
-	local function label(text, x, w, color)
+	local function label(text, x, hex, font)
 		local l = gui.create("Label", frame)
 
-		l:setFont("pixellari22")
+		l:setFont(font or "pixellari22")
 		l:setText(text)
 		l:setPos(_S(x), _S(y + 4))
 
-		if color then
-			l:setTextColor(color)
+		if hex then
+			l:setTextColor(rgb(hex))
 		end
 
 		return l
+	end
+
+	-- Wrapped text, one Label per line (Labels don't wrap to a width we choose).
+	local function paragraph(text, hex)
+		local probe = gui.create("Label", frame)
+		local line = ""
+
+		probe:setFont("pixellari18")
+
+		local function flush()
+			if line ~= "" then
+				label(line, 10, hex, "pixellari18")
+				y = y + 20
+				line = ""
+			end
+		end
+
+		for word in text:gmatch("%S+") do
+			local try = line == "" and word or (line .. " " .. word)
+
+			probe:setText(try)
+
+			if (probe:getTextDimensions()) > _S(W - 20) and line ~= "" then
+				flush()
+				line = word
+			else
+				line = try
+			end
+		end
+
+		flush()
+		probe:kill()
+		y = y + 8
 	end
 
 	-- A plain colour box (Panel draws drawColor as is); inside a button it leaves the clicks to the button.
@@ -248,7 +435,7 @@ function menu.open()
 		return p
 	end
 
-	local function button(text, x, w, fn, hex)
+	local function button(text, x, w, fn)
 		local b = gui.create("CoopActionButton", frame)
 
 		b:setPos(_S(x), _S(y))
@@ -257,10 +444,6 @@ function menu.open()
 		b:setText(text)
 		b.coopAction = fn
 
-		if hex then
-			swatch(b, 4, 4, w - 8, 22, hex)
-		end
-
 		return b
 	end
 
@@ -268,109 +451,159 @@ function menu.open()
 		y = y + (h or 35)
 	end
 
+	local statusHex, statusText = status()
+
+	paragraph(statusText, statusHex)
+
 	-- You: name and colour --------------------------------------------------------------------------------
 	local steamName = steam.available and steam.myName() or "Player"
 
 	label("Name", 10)
 	local name = gui.create("CoopTextBox", frame)
-	name:setPos(_S(110), _S(y))
-	name:setSize(W - 120, 30)
+	name:setPos(_S(120), _S(y))
+	name:setSize(W - 130, 30)
 	name:setFont("pixellari22")
 	name:setMaxText(24)
 	name:setGhostText(steamName)
 	name:setText(s.name or "")
-	name.coopChanged = function(text)
-		s.name = text
-		menu.saveSettings()
-		session.updateIdentity()
+	name.coopChanged = function(t)
+		s.name = t
+		menu.identityChanged()
 	end
 	row()
 
-	label("Colour", 10)
+	-- Colour: hex box, preview, Random and Auto, then OKLCH sliders. Auto (nothing saved) = the colour of your
+	-- player slot; the sliders then show that colour.
+	local myN = session.role and session.myId()
+	local autoHex = session.DEFAULT_COLORS[myN or 1]
+	local shown = s.color or autoHex
+	local L, C, H = color.toOklch(shown)
+	local sliders, preview, hexBox = {}, nil, nil
 
-	-- Empty = automatic: the colour of whatever player slot you get (cyan, orange, green, pink).
-	local AUTO = { r = 0, g = 0, b = 0, a = 0 }
-	local preview = swatch(frame, W - 45, y, 35, 30, s.color or "#000000")
+	local function apply(newHex, from)
+		s.color = newHex
+		shown = newHex or autoHex
+		preview.drawColor = rgb(shown)
 
-	if not s.color then
-		preview.drawColor = AUTO
+		if from ~= "hex" then
+			hexBox:setText(newHex or "")
+		end
+
+		if from ~= "slider" then
+			L, C, H = color.toOklch(shown)
+
+			for _, sl in ipairs(sliders) do
+				sl.coopSilent = true
+				sl:setValue(sl.coopGet())
+				sl.coopSilent = false
+			end
+		end
+
+		menu.identityChanged()
 	end
 
-	local hexBox = gui.create("CoopTextBox", frame)
-	hexBox:setPos(_S(110), _S(y))
-	hexBox:setSize(W - 165, 30)
+	label("Colour", 10)
+	hexBox = gui.create("CoopTextBox", frame)
+	hexBox:setPos(_S(120), _S(y))
+	hexBox:setSize(110, 30)
 	hexBox:setFont("pixellari22")
 	hexBox:setMaxText(7)
-	hexBox:setGhostText("auto (#rrggbb)")
+	hexBox:setGhostText("auto")
 	hexBox:setText(s.color or "")
-	hexBox.coopChanged = function(text)
-		-- Saved once it's a full #rrggbb or empty; half-typed, the last good colour stays.
-		local hex = text:match("^%s*#?(%x%x%x%x%x%x)%s*$")
+	hexBox.coopChanged = function(t)
+		-- Taken once it's a full #rrggbb, or empty (auto); half-typed, the last good colour stays.
+		local h6 = t:match("^%s*#?(%x%x%x%x%x%x)%s*$")
 
-		if hex then
-			s.color = "#" .. hex:lower()
-			preview.drawColor = rgb(s.color)
-			menu.saveSettings()
-			session.updateIdentity()
-		elseif text:match("^%s*$") then
-			s.color = nil
-			preview.drawColor = AUTO
-			menu.saveSettings()
-			session.updateIdentity()
+		if h6 then
+			apply("#" .. h6:lower(), "hex")
+		elseif t:match("^%s*$") then
+			apply(nil, "hex")
 		end
 	end
-	row(45)
+	preview = swatch(frame, 238, y, 40, 30, shown)
+	button("Random", 286, 92, function()
+		apply(color.random())
+	end)
+	button("Auto", 384, 66, function()
+		apply(nil)
+	end)
+	row()
+
+	local function slider(title, min, max, get, set)
+		label(title, 10, nil, "pixellari18")
+
+		local sl = gui.create("CoopSlider", frame)
+
+		sl:setPos(_S(120), _S(y + 2))
+		sl:setSize(W - 130, 24)
+		sl:setFont("pixellari18")
+		sl:setBaseText("")
+		sl:setMinMax(min, max)
+		sl.coopGet = get
+		sl.coopSilent = true
+		sl:setValue(get())
+		sl.coopSilent = false
+		sl.coopChanged = function(v)
+			set(v)
+			apply(color.fromOklch(L, C, H), "slider")
+		end
+		sliders[#sliders + 1] = sl
+		y = y + 30
+	end
+
+	slider("Lightness", 0, 100, function() return L * 100 end, function(v) L = v / 100 end)
+	slider("Chroma", 0, 37, function() return C * 100 end, function(v) C = v / 100 end)
+	slider("Hue", 0, 360, function() return H end, function(v) H = v end)
+	paragraph("Auto picks your player slot's colour: cyan, orange, green or pink.", GREY)
 
 	if session.role then
-		-- Lobby: who's here ----------------------------------------------------------------------------------
-		local count = 0
-
-		for _ in pairs(session.roster) do
-			count = count + 1
-		end
-
-		-- What the banner would say (it's hidden while the panel is open: it covered it).
-		if COOP.banner then
-			label((COOP.banner:gsub("^Connected %- w", "W")), 10, nil, rgb("#ffd34d"))
-			row()
-		end
-
-		label(string.format("%s - %d/%d players", session.role == "host" and "Hosting" or "Joined", count, session.maxPlayers), 10)
-		row()
+		-- Lobby: who's here -----------------------------------------------------------------------------------
+		label(string.format("Players %d/%d", count(), session.maxPlayers), 10)
+		row(30)
 
 		frame.coopRows = {}
 
-		for n = 1, 4 do
+		for n = 1, session.maxPlayers do
 			local e = session.roster[n]
 
+			label(tostring(n), 14, GREY)
+
 			if e then
-				local r = { swatch = swatch(frame, 10, y + 4, 30, 22, "#ffffff"), text = rowText(n, e) }
+				local r = { swatch = swatch(frame, 34, y + 4, 26, 22, "#ffffff"), text = rowText(n, e) }
 
 				r.swatch.drawColor = rowColor(e)
-				r.label = label(r.text, 50)
+				r.label = label(r.text, 70)
 				frame.coopRows[n] = r
-				row()
+			else
+				label("open slot", 70, GREY)
 			end
+
+			row(30)
 		end
 
 		row(10)
 
-		if steam.available and session.role == "host" then
+		if session.role == "host" and steam.available then
 			button("Invite friends (Steam overlay)", 10, W - 20, steam.openFriendsOverlay)
 			row()
 		end
 
-		button("Leave session", 10, W - 20, function()
+		if session.role == "host" and count() > 1 and not game.worldObject then
+			button("Done - pick a save or level", 10, W - 20, menu.close)
+			row()
+		end
+
+		button(session.role == "client" and session.state ~= "ready" and "Cancel" or "Leave session", 10, W - 20, function()
 			session.leave("left")
 			menu.open()
 		end)
 		row()
 	else
-		-- Host / join -------------------------------------------------------------------------------------------
+		-- Host / join ---------------------------------------------------------------------------------------------
 		label("Max players", 10)
 
 		for n = 2, 4 do
-			button(n == s.maxPlayers and ("> " .. n .. " <") or tostring(n), 170 + (n - 2) * 85, 80, function()
+			button(n == s.maxPlayers and ("> " .. n .. " <") or tostring(n), 170 + (n - 2) * 95, 90, function()
 				s.maxPlayers = n
 				menu.saveSettings()
 				menu.open()
@@ -382,7 +615,6 @@ function menu.open()
 		if steam.available then
 			button("Host game", 10, W - 20, function()
 				session.host("steam", { maxPlayers = s.maxPlayers })
-				COOP.notify("Hosting - load a level; friends join from Multiplayer > Join friend", 6)
 				menu.open()
 			end)
 			row()
@@ -391,8 +623,7 @@ function menu.open()
 			button("Invite friends (Steam overlay)", 10, W - 20, steam.openFriendsOverlay)
 			row()
 		else
-			label("Steam networking unavailable", 10)
-			row()
+			paragraph("Steam isn't running, so online play is unavailable. Start Steam and restart the game.", RED)
 		end
 
 		if COOP.DEBUG then
@@ -401,7 +632,7 @@ function menu.open()
 				menu.open()
 			end)
 			button("Join localhost", 15 + (W - 25) / 2, (W - 25) / 2, function()
-				session.join("enet", "127.0.0.1:" .. COOP.net.transport.PORT)
+				session.join("enet", "127.0.0.1:" .. COOP.net.transport.PORT, "localhost")
 				menu.open()
 			end)
 			row()

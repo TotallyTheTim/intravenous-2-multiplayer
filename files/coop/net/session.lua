@@ -56,6 +56,7 @@ local NOTICES = {
 
 local function setState(state, reason)
 	session.state = state
+	session.stateReason = reason -- shown in the Multiplayer panel (why a join failed, who we're joining)
 	COOP.log.info("net: " .. state .. (reason and (" (" .. reason .. ")") or ""))
 
 	local notice = NOTICES[state] and NOTICES[state](reason)
@@ -222,6 +223,7 @@ function session.join(kind, target, label)
 	end
 
 	session.role, session.kind = "client", kind
+	session.joinLabel = label or target
 	session.roster, session.keyToId, session.myAssignedId = {}, {}, nil
 	transport.connect(kind, target)
 	setState("connecting", label or target)

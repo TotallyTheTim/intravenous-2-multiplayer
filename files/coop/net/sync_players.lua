@@ -414,8 +414,8 @@ session.on("hp", function(msg)
 
 		-- The client's own death screen offers R, but resets are the host's call.
 		if allDown then
-			COOP.banner = "Both down - waiting for the host to press R"
-		elseif COOP.banner == "Both down - waiting for the host to press R" then
+			COOP.banner = "Everyone is down - waiting for the host to press R"
+		elseif COOP.banner == "Everyone is down - waiting for the host to press R" then
 			COOP.banner = nil
 		end
 	end

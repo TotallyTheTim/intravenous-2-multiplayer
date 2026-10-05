@@ -237,6 +237,8 @@ function debug.probe(tag)
 		"primary=" .. tostring(p and (p.coopSlot or "?")),
 		"P1=" .. pstate(COOP.players[1]),
 		"P2=" .. pstate(COOP.players[2]),
+		"P3=" .. pstate(COOP.players[3]),
+		"P4=" .. pstate(COOP.players[4]),
 		"over=" .. tostring(G.game.gameOver),
 		"resetting=" .. tostring(game.worldObject and game.worldObject.isResetting or false),
 		"saving=" .. tostring(G.game.savingGame),
@@ -262,8 +264,12 @@ end
 function debug.advanceCutscene()
 	local G = COOP.native.G
 	local lsm = G.loadoutSelectionMenu
+	local cs = G.cutscene.state.cutscene
 
-	if lsm and lsm.loadoutFrame and lsm.loadoutFrame.kill then
+	-- What holding Escape does; it stops at parts that can't be skipped (loadout menu), handled below.
+	if cs and not cs.finished and not cs.skipping and cs.currentPart and cs.currentPart:getCanSkip() and not cs:getSkipped() then
+		cs:skip()
+	elseif lsm and lsm.loadoutFrame and lsm.loadoutFrame.kill then
 		lsm.loadoutFrame:kill()
 	elseif G.dialogueHandler and G.dialogueHandler:isActive() then
 		-- 1 picks the answer, space continues the text (what a player mashes through dialogue).

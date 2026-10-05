@@ -129,6 +129,62 @@ end
 
 players.restoreSingletons = restoreSingletons
 
+-- Make `target` this screen's player (camera, HUD, screen effects): death handover, spectating, hand back.
+local function setPrimary(target)
+	local old = game.playerActor
+
+	if not target or target == old then
+		return
+	end
+
+	if old then
+		old:setCameraEnabled(false)
+
+		-- A teammate's HUD only exists while it is the one being followed.
+		if old ~= P[1] then
+			players.killHUD(old)
+		end
+	end
+
+	target:setCameraEnabled(true)
+	restoreSingletons(target, old)
+	game.setPlayerActor(target)
+end
+
+players.setPrimary = setPrimary
+
+local function nearestAlive(from)
+	local best, bestD
+
+	for _, p in ipairs(players.alive()) do
+		local d = (p.x - from.x) ^ 2 + (p.y - from.y) ^ 2
+
+		if p ~= from and (not bestD or d < bestD) then
+			best, bestD = p, d
+		end
+	end
+
+	return best
+end
+
+-- While this screen's own player is down: follow the next living teammate (slot order, wrapping).
+function players.spectateNext()
+	local list, cur = players.alive(), 1
+
+	for i, p in ipairs(list) do
+		if p == game.playerActor then
+			cur = i
+		end
+	end
+
+	local target = list[cur % #list + 1]
+
+	if target and target ~= game.playerActor then
+		setPrimary(target)
+		COOP.log.info("spectating P" .. tostring(target.coopSlot))
+	end
+end
+
 function players.spawn(slot)
 	local p1 = game.playerActor
 
@@ -352,6 +408,11 @@ for _, name in ipairs({ "handleMouseClick", "handleMouseRelease" }) do
 
 	playerActor[name] = function(self, ...)
 		if self == game.playerActor and blockForSurvivor() and not context.inSwap() then
+			-- ponytail: mouse only; a pad player on their own screen can't cycle yet
+			if name == "handleMouseClick" and P[1] and P[1].dead then
+				players.spectateNext()
+			end
+
 			return nil
 		end
 
@@ -574,13 +635,7 @@ function playerActor._die(self, info)
 		return origDie(self, info)
 	end
 
-	local survivor
-
-	for _, p in ipairs(players.alive()) do
-		if p ~= self then
-			survivor = p
-		end
-	end
+	local survivor = nearestAlive(self)
 
 	if not survivor then
 		return origDie(self, info)
@@ -611,35 +666,31 @@ function playerActor._die(self, info)
 	COOP.log.info("P" .. tostring(self.coopSlot or 1) .. " is down")
 
 	if self == game.playerActor then
-		self:purgeWeaponUI()
-		self:setCameraEnabled(false)
-		survivor:setCameraEnabled(true)
+		if self == P[1] then
+			self:purgeWeaponUI()
+		end
+
 		-- hurt-effect desaturation, aim and slow-mo would otherwise keep tracking the corpse
-		restoreSingletons(survivor, self)
-		game.setPlayerActor(survivor)
+		setPrimary(survivor)
 		COOP.log.info("camera/HUD now follow P" .. tostring(survivor.coopSlot or 1))
 	end
 end
 
 -- Reset to last save resets game.playerActor in place from the checkpoint, which holds P1's state. After a
--- death handover the primary is P2, so hand it back to P1 first; afterwards P2 respawns next to P1 (it
--- has no checkpoint of its own).
+-- death handover the primary is a teammate, so hand it back to P1 first; afterwards the teammates respawn
+-- next to P1 (they have no checkpoint of their own).
 events:addFunctionReceiver(players, function()
-	local p1, p2 = P[1], P[2]
-
-	if p1 and p2 and game.playerActor == p2 then
-		p2:setCameraEnabled(false)
-		p1:setCameraEnabled(true)
-		restoreSingletons(p1, p2)
-		game.setPlayerActor(p1)
+	if P[1] and game.playerActor ~= P[1] then
+		setPrimary(P[1])
 	end
 end, game.EVENTS.RESET_STARTED)
 
 events:addFunctionReceiver(players, function()
-	if P[2] then
-		players.despawn(2)
-		players.pendingSpawn = players.anyRemoteSource()
+	for slot = 2, 4 do
+		players.despawn(slot)
 	end
+
+	players.pendingSpawn = players.anyRemoteSource()
 end, game.EVENTS.RESET_FINISHED)
 
 -- Level lifecycle. PLAYER_SET also fires for our own death handover, so track the primary here.

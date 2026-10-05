@@ -668,33 +668,63 @@ do
 	end)
 end
 
--- Cutscene pacing. Both sides play the host's cutscene, each at its own pace (dialogue, loadout menu).
--- Whoever is done first waits - input off, banner - until the other is done too, so both continue
--- together and nobody wanders off while the other is still talking. While a cutscene runs on either
--- side nobody takes damage (the host decides damage), so a cutscene can't be lost or be a death trap.
-local WAIT_TEXT = "Waiting for your friend to finish the cutscene"
-local LOAD_TEXT = "Waiting for your friend to load in"
-local FREEZE = {} -- game DT blocker key: the waiting side's world stands still (NPCs too) until both are ready
+-- Cutscene pacing. Everyone plays the host's cutscene, each at their own pace (dialogue, loadout menu).
+-- Whoever is done first waits - input off, banner - until all are done, so everyone continues together
+-- and nobody wanders off while another is still talking. While a cutscene runs anywhere nobody takes
+-- damage (the host decides damage), so a cutscene can't be lost or be a death trap.
+-- Joiners report their own cutscene to the host (csstate); the host sends everyone one combined state:
+-- "someone (host or a joiner) is still in the cutscene" / "someone is still loading", so joiners wait for
+-- each other too.
+local WAIT_TEXT = "Waiting for teammates to finish the cutscene"
+local LOAD_TEXT = "Waiting for a teammate to load in"
+local FREEZE = {} -- game DT blocker key: the waiting side's world stands still (NPCs too) until all are ready
+
+sw.joinerCs = {} -- host: network ID -> { on, id } as that joiner last reported
 
 sw.MAX_CS_WAIT = 90 -- seconds; never hold a player longer than this for the other's cutscene
 
 session.on("csstate", function(msg)
-	sw.remoteCs = msg.on and true or false
-	sw.remoteCsId = msg.id
+	if session.isHost() then
+		sw.joinerCs[msg.n] = { on = msg.on and true or false, id = msg.id }
+	else
+		sw.remoteCs = msg.on and true or false
+		sw.remoteLoad = msg.ld and true or false
+	end
 end)
 
--- Waiting is for the cutscene both played. A client stuck in something else (a cutscene it started alone,
--- one that never got its host data) must not hold the host: that showed the banner with no cutscene.
+session.onPlayer(function(event, n)
+	if event == "left" then
+		sw.joinerCs[n] = nil
+	end
+end)
+
+-- A joiner that just loaded in missed the combined state sent before: send it again.
+session.on("loaded", function()
+	sw.sentCs = nil
+end)
+
+-- Waiting is for the cutscene everyone played. A joiner stuck in something else (a cutscene it started
+-- alone, one that never got its host data) must not hold the others: that showed the banner with no cutscene.
 local function friendInSameCutscene()
-	if not sw.remoteCs then
-		return false
+	if session.isClient() then
+		return sw.remoteCs and true or false
 	end
 
-	return session.isClient() or sw.remoteCsId == nil or sw.remoteCsId == sw.lastCsId
+	for _, c in pairs(sw.joinerCs) do
+		if c.on and (c.id == nil or c.id == sw.lastCsId) then
+			return true
+		end
+	end
+
+	return false
 end
 
--- Host: the client hasn't loaded the world it was sent yet.
+-- Someone hasn't loaded the world they were sent yet (host: from its own list; joiner: as the host says).
 local function friendLoading()
+	if session.isClient() then
+		return sw.remoteLoad and true or false
+	end
+
 	return session.isHost() and next(COOP.net.players.awaiting) ~= nil
 end
 
@@ -726,10 +756,21 @@ local function paceCutscenes()
 		sw.lastCsId = cs.configID
 	end
 
-	if nowCs ~= sw.localCs or nowId ~= sw.localCsId then
-		sw.localCs, sw.localCsId = nowCs, nowId
-		session.send({ t = "csstate", on = nowCs, id = nowId }, true)
+	if session.isClient() then
+		if nowCs ~= sw.localCs or nowId ~= sw.localCsId then
+			session.send({ t = "csstate", on = nowCs, id = nowId }, true)
+		end
+	else
+		local on, ld = nowCs or friendInSameCutscene(), friendLoading()
+		local key = tostring(on) .. tostring(ld)
+
+		if key ~= sw.sentCs then
+			sw.sentCs = key
+			session.send({ t = "csstate", on = on, ld = ld }, true)
+		end
 	end
+
+	sw.localCs, sw.localCsId = nowCs, nowId
 
 	local p = P[1]
 	local text = nil
@@ -748,7 +789,7 @@ local function paceCutscenes()
 	if sw.waitedFor > sw.MAX_CS_WAIT then
 		if sw.waitedFor - love.timer.getDelta() <= sw.MAX_CS_WAIT then
 			COOP.log.info("stopped waiting for the other player after " .. sw.MAX_CS_WAIT .. " s")
-			COOP.notify("Your friend is taking long - continuing without waiting", 4)
+			COOP.notify("A teammate is taking long - continuing without waiting", 4)
 		end
 
 		text = nil
@@ -778,7 +819,8 @@ end
 -- A new world (level change, reload, join): the cutscene flags described the old one. Both sides re-report.
 -- (Own receiver key: the game ignores a second receiver with the same key for one event.)
 events:addFunctionReceiver({}, function()
-	sw.localCs, sw.remoteCs, sw.localCsId, sw.remoteCsId = nil, false, nil, nil
+	sw.localCs, sw.remoteCs, sw.remoteLoad, sw.localCsId = nil, false, false, nil
+	sw.joinerCs, sw.sentCs = {}, nil
 	sw.waiting = false
 	setFrozen(false)
 
@@ -921,7 +963,8 @@ function sw.tick(dt)
 	end
 
 	if not online() then
-		sw.localCs, sw.remoteCs = false, false
+		sw.localCs, sw.remoteCs, sw.remoteLoad = false, false, false
+		sw.joinerCs, sw.sentCs = {}, nil
 		setFrozen(false)
 
 		-- The other player left while we waited for them: let go.

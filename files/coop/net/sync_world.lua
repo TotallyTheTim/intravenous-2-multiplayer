@@ -658,7 +658,7 @@ if worldClass and worldClass.beginReset then
 	local origReset = worldClass.beginReset
 
 	worldClass.beginReset = function(self, ...)
-		if isClient() then
+		if isClient() and not sw.hostReset then
 			COOP.log.info("waiting for the host to reset")
 
 			return
@@ -953,6 +953,13 @@ end
 events:addFunctionReceiver({}, function()
 	sw.localCs, sw.remoteCs, sw.remoteLoad, sw.localCsId = nil, false, false, nil
 	sw.joinerCs, sw.sentCs = {}, nil
+
+	-- The wait can start inside the load (the new player exists, the host still lists us as loading): without
+	-- this release that player never got its input back.
+	if sw.waiting and P[1] and not P[1].dead then
+		P[1]:setInputState(true)
+	end
+
 	sw.waiting = false
 	setFrozen(false)
 
@@ -1039,7 +1046,7 @@ end)
 local origLoadMap = G.game.loadMap
 
 G.game.loadMap = function(...)
-	if isClient() then
+	if isClient() and not sw.hostLoadMap then
 		COOP.banner = "Waiting for the host to continue"
 
 		return

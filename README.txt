@@ -38,6 +38,8 @@ Good to know
   for the rest of the level, so every revive makes you easier to kill.
 - A cyan line by your player points to your teammate; it turns into a dot on them when they're on screen.
 - Only the host can save. Reset, quickload and the next level are the host's call; the joiner follows.
+- When the host loads a save or a level, the joiner loads the same one at the same time and waits on its
+  loading screen ("waiting for the host to continue") until the host presses a key.
 - Leaving: Multiplayer > Leave. If the host quits, the joiner returns to the main menu.
 
 Troubleshooting
@@ -45,6 +47,7 @@ Troubleshooting
 - No "Multiplayer" button: check the folder layout above (mods\coop\files\main.lua).
 - Friend not in the Join list: they must be hosting and show as "In-Game: Intravenous 2" in Steam.
 - F8 shows a debug overlay with connection status and errors; include a screenshot of it in bug reports.
+- Bug reports: also attach coop_log.txt from %APPDATA%\intravenous2 (both players' if you can).
 
 Credits
 -------

@@ -1,6 +1,8 @@
 -- NPC sync. The host's NPCs are the real ones; the client's are puppets.
 --   Host: ~15 Hz "npcs" state (changed fields per NPC, full set every FULL_EVERY seconds against packet
---         loss) + reliable events "nfire" (shot, for visuals) and "ndie" (death with attacker).
+--         loss) + reliable events "nfire" (shot, for visuals) and "ndie" (death with attacker) + a reliable
+--         "nchk" digest every CHECK_EVERY seconds (who is dead, each living NPC's pose) that the client
+--         checks its puppets against: fixes and logs a puppet standing/sitting wrong or alive when dead.
 --   Client: no AI (goon.finishUpdate = state machine + detection is skipped), movement code idled, body
 --         position/velocity/facing/animation/health applied from the host. Local deaths are blocked;
 --         local bullet hits still play their effects, but health is overwritten by the host.
@@ -10,10 +12,14 @@
 local sn = {
 	RATE = 1 / 15,
 	FULL_EVERY = 2,
+	CHECK_EVERY = 3,
+	DEATH_TRIES = 4, -- then leave it: a puppet that can't die logs once per try, not forever
 	SNAP_DIST = 96,
 	LERP = 15, -- per second
 	timer = 0,
 	fullTimer = 0,
+	checkTimer = 0,
+	deathTries = {}, -- client: id -> digests that found this puppet alive while the host's NPC is dead
 	last = {}, -- host: id -> last sent state
 	targets = {}, -- client: id -> latest state
 	applying = false,
@@ -164,7 +170,10 @@ local function applyTargets(dt)
 			local av = npc.avatar
 
 			if av and av.curSectionAnim and not s.unc then
-				for i, a in ipairs({ s.a1, s.a2 }) do
+				-- Not ipairs: with no legs animation (nil a1) the body's sit/stand was never applied.
+				for i = 1, 2 do
+					local a = i == 1 and s.a1 or s.a2
+
 					if a and av.curSectionAnim[i] ~= a then
 						COOP.log.guard("npc anim", av.setAnimation, av, a, i)
 					end
@@ -326,6 +335,103 @@ session.on("ndie", function(msg)
 	end
 end)
 
+-- Host: the digest. Small (no positions) and reliable: the 15 Hz stream is unreliable, and a puppet that
+-- lost the one packet that mattered (death, stand up) kept the wrong pose until that NPC changed again.
+local function sendCheck()
+	local dead, alive = {}, {}
+
+	for _, npc in ipairs(game.worldObject:getNPCs()) do
+		local id = npc.getID and npc:getID()
+
+		if id and npc.dead then
+			dead[#dead + 1] = id
+		elseif id then
+			local s = stateOf(npc)
+
+			alive[#alive + 1] = { id = id, a1 = s.a1, a2 = s.a2, lg = s.lg, unc = s.unc }
+		end
+	end
+
+	session.send({ t = "nchk", d = dead, l = alive }, true)
+end
+
+local function poseText(a1, a2, lg)
+	return string.format("%s/%s legs=%s", tostring(a1), tostring(a2), tostring(lg))
+end
+
+-- Sitting: body on the sit idle, or the legs not drawn. Only this is compared: walk/turn animation IDs of a
+-- moving NPC always differ a little between the digest and the puppet (latency).
+local function sits(npc, a2, lg)
+	return (a2 ~= nil and a2 == npc.sitIdleAnimation) or lg == false
+end
+
+-- Client: compare every puppet with the digest. The 15 Hz targets then hold the host's pose again (applyTargets
+-- enforces it every frame); a puppet that stays wrong although its target is right shows up in the log again.
+session.on("nchk", function(msg)
+	if not puppets() then
+		return
+	end
+
+	for _, id in ipairs(msg.d or {}) do
+		local npc = game.getObjectByID(id)
+
+		if npc and not npc.dead and (sn.deathTries[id] or 0) < sn.DEATH_TRIES then
+			local tries = (sn.deathTries[id] or 0) + 1
+
+			sn.deathTries[id] = tries
+			sn.targets[id] = nil
+			sn.fixes = (sn.fixes or 0) + 1
+			COOP.log.info(string.format("npc resync: %s is dead on the host (try %d)", tostring(id), tries))
+			sn.applying = true
+			npc.coopHostDeath = true
+
+			if tries == 1 then
+				COOP.log.guard("npc die (check)", npc.die, npc, nil)
+			else
+				-- die() only queues; a puppet already marked queued (or skipped by the world's death check) never
+				-- got there. Straight to the death itself.
+				npc.IN_DEATH_QUEUE = nil
+				COOP.log.guard("npc _die (check)", npc._die, npc, {})
+			end
+
+			sn.applying = false
+		end
+	end
+
+	for _, h in ipairs(msg.l or {}) do
+		local npc = game.getObjectByID(h.id)
+		local av = npc and npc.avatar
+
+		if npc and not npc.dead and av and av.curSectionAnim then
+			local t = sn.targets[h.id]
+			local a1, a2 = av.curSectionAnim[1], av.curSectionAnim[2]
+			local lg = av.sectionStates and av.sectionStates[1] and true or false
+
+			local wrong = not h.unc and sits(npc, a2, lg) ~= sits(npc, h.a2, h.lg)
+
+			if wrong then
+				sn.fixes = (sn.fixes or 0) + 1
+				COOP.log.info(string.format("npc resync: %s %s, host %s (%s vs %s)%s", tostring(h.id),
+					sits(npc, a2, lg) and "sits" or "stands", sits(npc, h.a2, h.lg) and "sits" or "stands",
+					poseText(a1, a2, lg), poseText(h.a1, h.a2, h.lg), t and "" or ", no host state"))
+			end
+
+			if not t then
+				-- Never heard of it (lost, or cleared): hold it where it is in the host's pose until the stream
+				-- catches up.
+				t = { x = npc.x, y = npc.y, vx = 0, vy = 0, va = npc.viewAngle or 0, hp = npc.health,
+					unc = h.unc, al = npc.alertnessID }
+				sn.targets[h.id] = t
+			end
+
+			-- Only a wrong or missing target takes the digest's pose: otherwise the 15 Hz stream is newer.
+			if wrong or not t.a2 then
+				t.a1, t.a2, t.lg, t.unc = h.a1, h.a2, h.lg, h.unc
+			end
+		end
+	end
+end)
+
 session.on("nfire", function(msg)
 	local npc = puppets() and game.getObjectByID(msg.id)
 
@@ -339,7 +445,7 @@ end)
 
 function sn.tick(dt)
 	if not session.ready() or not game.worldObject then
-		sn.targets, sn.last = {}, {}
+		sn.targets, sn.last, sn.deathTries = {}, {}, {}
 
 		return
 	end
@@ -363,6 +469,13 @@ function sn.tick(dt)
 		end
 
 		sendStates(full)
+	end
+
+	sn.checkTimer = sn.checkTimer - dt
+
+	if sn.checkTimer <= 0 then
+		sn.checkTimer = sn.CHECK_EVERY
+		sendCheck()
 	end
 end
 

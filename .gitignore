@@ -5,3 +5,5 @@ decomp/
 dist/
 # test screenshots stay local
 *.png
+# SteamCMD credentials/settings (copy of .env.example)
+.env

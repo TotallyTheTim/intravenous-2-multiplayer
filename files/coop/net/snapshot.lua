@@ -7,6 +7,23 @@ local snapshot = {
 	JOIN_FILE = "coop_join.gds",
 	MIN_LEVEL_TIME = 1, -- real seconds after the host's level loaded before sending (P2 spawn delay + settling)
 	loadedAt = 0,
+	-- Join timing, all on the host's clock (each joiner reports its own load time): coop_log.txt shows where
+	-- a joiner's wait goes. loadStart: the host's last load call; sentAt: network ID -> snapshot send time.
+	loadStart = nil,
+	sentAt = {},
+	-- Preload: when the host loads a save, joiners load the same file at the same time instead of waiting for
+	-- the host's world afterwards. Both sides fingerprint the loaded world; a match skips the snapshot, a
+	-- mismatch falls back to it. preloading: network ID -> seq (host); prints: network ID -> fingerprint.
+	seq = 0,
+	preloading = {},
+	prints = {},
+	hostPrint = nil,
+	-- Host: joiners whose reset checkpoint equals the host's (same save loaded, or saved together since).
+	-- A host reset (F9, R) then resets them in place too instead of loading a snapshot.
+	checkpointOk = {},
+	-- Seconds after the host's own load without the joiner's fingerprint: send the snapshot after all. Counted
+	-- from the host's load end: a slow host load also delays the preload message (sent, not yet flushed).
+	PRELOAD_TIMEOUT = 30,
 }
 COOP.net.snapshot = snapshot
 
@@ -161,6 +178,8 @@ function snapshot.send(targets)
 		local okFor, data = pcall(buildFor, common, r)
 
 		if okFor then
+			snapshot.sentAt[n] = love.timer.getTime()
+			snapshot.checkpointOk[n] = false -- the host's live world, not its last save
 			-- csid: a client joining mid-cutscene (level intro) plays it too; it missed the "cs" message.
 			session.send({ t = "snapshot", data = data, carries = carries, cs = cs ~= nil, csid = cs and cs.configID }, true, n)
 			-- Until that joiner reports it loaded this world, its state updates describe the old one.
@@ -182,10 +201,116 @@ function snapshot.markAll()
 	end
 end
 
+-- Object IDs and classes of the loaded world, players left out (each machine spawns its own co-op players).
+-- Equal on two machines = the same world came out of the same save.
+function snapshot.fingerprint()
+	local list = {}
+
+	for _, o in ipairs(game.worldObject and game.worldObject.objects or {}) do
+		local id = o.getID and o:getID()
+
+		if id and not COOP.players.api.isCoopPlayer(o) and o.class ~= "player" then
+			-- Runtime objects (lamp flashes, casings, dropped guns) count up per machine: compare the counts only.
+			list[#list + 1] = tostring(o.class) .. ":" .. tostring(id):gsub("_runtime_%d+$", "_runtime") .. (o.dead and "+" or "")
+		end
+	end
+
+	table.sort(list)
+
+	if COOP.DEBUG then -- test builds: diff fp_<pid>.txt of two machines to see what differs
+		pcall(G.love.filesystem.write, "fp_" .. tostring(COOP.agent and COOP.agent.pid) .. ".txt", table.concat(list, "\n"))
+	end
+
+	local h = 0
+
+	for _, item in ipairs(list) do
+		for i = 1, #item do
+			h = (h * 31 + item:byte(i)) % 2147483647
+		end
+	end
+
+	return #list .. "/" .. h
+end
+
+-- Host: a preloading joiner reported in. Once the host's own load is done and that joiner's player exists
+-- here, a matching world needs only everyone's loadouts; otherwise it gets the full snapshot after all.
+function snapshot.resolvePreloads()
+	for n, seq in pairs(snapshot.preloading) do
+		local theirs = snapshot.prints[n]
+
+		if not session.roster[n] then
+			snapshot.preloading[n] = nil
+		elseif not theirs and snapshot.hostPrint
+			and love.timer.getTime() - math.max(snapshot.sentAt[n] or 0, snapshot.loadedAt) > snapshot.PRELOAD_TIMEOUT then
+			snapshot.preloading[n], snapshot.checkpointOk[n] = nil, false
+			COOP.log.info("net: no word from player " .. n .. " on loading alongside: sending the host's world")
+		elseif theirs and snapshot.hostPrint and COOP.players.api.actorFor(n) then
+			snapshot.preloading[n], snapshot.prints[n] = nil, nil
+
+			snapshot.checkpointOk[n] = theirs == snapshot.hostPrint
+
+			if theirs == snapshot.hostPrint then
+				snapshot.pending[n] = nil
+				session.send({ t = "preloadok", seq = seq, carries = allCarries() }, true, n)
+				COOP.log.info("net: player " .. n .. " loaded the save alongside the host")
+			else
+				COOP.log.info(string.format("net: player %d's world differs (%s vs %s): sending the host's", n, theirs, snapshot.hostPrint))
+			end
+		end
+	end
+end
+
+local HOLD_TEXT = "Loaded - waiting for the host to continue"
+
+-- Joiner: no key press past the loading screen while the host is still on its own.
+-- Host: leaving the loading screen (hide; isActive already turns false at "Press any key") lets them in.
+do
+	local ls = G.loadingScreen
+	local origGo, origHide = ls.attemptGoToGame, ls.hide
+
+	ls.attemptGoToGame = function(self, ...)
+		if snapshot.hostWaiting and session.isClient() and session.ready() then
+			return
+		end
+
+		return origGo(self, ...)
+	end
+
+	ls.hide = function(...)
+		if session.isHost() and session.ready() then
+			session.send({ t = "continued" }, true)
+		end
+
+		return origHide(...)
+	end
+end
+
+session.on("continued", function()
+	snapshot.hostWaiting = false
+end)
+
 -- Host: send the snapshot once the client's P2 (attached by sync_players) exists in the level.
 function snapshot.tick(dt)
-	-- Client: no "press any key" after a join load; the host's game is already running.
-	if snapshot.autoContinue and G.loadingScreen.finished then
+	-- A joiner that loaded alongside waits on its loading screen until the host leaves its own: in the level
+	-- earlier, it saw the host and the NPCs stand still.
+	local holding = snapshot.hostWaiting and session.isClient() and session.ready()
+
+	if holding and not G.loadingScreen.REMOVED then
+		COOP.banner = HOLD_TEXT
+	elseif COOP.banner == HOLD_TEXT then
+		COOP.banner = nil
+	end
+
+	if snapshot.queued and not snapshot.loading then
+		local q = snapshot.queued
+
+		snapshot.queued = nil
+		COOP.log.guard("queued load", q.fn, q.msg)
+	end
+
+	-- Client: no "press any key" after a join load; the host's game is already running. Once per load
+	-- (again on a closed loading screen errors every frame).
+	if snapshot.autoContinue and G.loadingScreen.finished and not holding then
 		snapshot.autoContinue = false
 		G.loadingScreen:attemptGoToGame()
 	end
@@ -202,11 +327,15 @@ function snapshot.tick(dt)
 	local p1 = COOP.players[1]
 	local over = (p1 and p1.dead) or game.worldObject and game.worldObject.isResetting
 
+	snapshot.resolvePreloads()
+
 	if next(snapshot.pending) and not over and game.worldObject and love.timer.getTime() - snapshot.loadedAt > snapshot.MIN_LEVEL_TIME then
 		local targets = {}
 
 		for n in pairs(snapshot.pending) do
-			if COOP.players.api.actorFor(n) then -- its player has spawned here
+			if snapshot.preloading[n] then
+				-- loading the same save; decided when its fingerprint arrives
+			elseif COOP.players.api.actorFor(n) then -- its player has spawned here
 				targets[#targets + 1] = n
 			elseif not session.roster[n] then
 				snapshot.pending[n] = nil -- left meanwhile
@@ -256,16 +385,244 @@ end, game.EVENTS.PLAYER_SET)
 -- Real time, not level time: the level clock stands still in an intro cutscene or loadout menu, and a
 -- friend joining then waited for the whole intro.
 -- Own receiver key: the game ignores a second receiver with the same key for one event.
-events:addFunctionReceiver({}, function()
+-- A save load ends in FINISHED_LOAD, a fresh map (new game, restart, next level) in MAP_LOADED.
+local function onLoaded()
 	snapshot.loadedAt = love.timer.getTime()
-end, game.EVENTS.FINISHED_LOAD)
+
+	if session.isHost() and next(snapshot.preloading) then
+		snapshot.hostPrint = snapshot.fingerprint()
+	end
+end
+
+events:addFunctionReceiver({}, onLoaded, game.EVENTS.FINISHED_LOAD)
+events:addFunctionReceiver({}, onLoaded, game.EVENTS.MAP_LOADED)
+events:addFunctionReceiver({}, onLoaded, game.EVENTS.RESET_FINISHED)
 
 session.on("loaded", function(msg)
 	COOP.net.players.awaiting[msg.n] = nil
+
+	if session.isHost() and msg.preload and msg.preload == snapshot.preloading[msg.n] then
+		snapshot.prints[msg.n] = msg.fp
+	end
+
+	local sent = snapshot.sentAt[msg.n]
+
+	if sent and session.isHost() then
+		snapshot.sentAt[msg.n] = nil
+
+		local now, own = love.timer.getTime(), tonumber(msg.loadSecs) or 0
+		local load = snapshot.loadStart and snapshot.loadedAt >= snapshot.loadStart and snapshot.loadedAt - snapshot.loadStart
+		COOP.log.info(string.format("join timing P%d%s: host load %s, host wait %.1fs, transfer %.1fs, joiner load %.1fs, total %.1fs",
+			msg.n, msg.preload and " (alongside)" or "", load and string.format("%.1fs", load) or "-", math.max(0, sent - snapshot.loadedAt),
+			now - sent - own, own, now - (load and snapshot.loadStart or sent)))
+	end
 end)
 
-session.on("snapshot", function(msg)
-	if not session.isClient() then
+-- Host: a save or a fresh map is loading. Tell every joiner right away so they load the same alongside:
+-- a save goes as the file (it only exists here), a map as loadMap's arguments plus the chosen difficulty.
+local function startPreload(name, ...)
+	local msg, size
+	local targets = session.peerIds()
+
+	if #targets == 0 then
+		return
+	elseif name == "reset" then
+		targets = {}
+
+		for _, n in ipairs(session.peerIds()) do
+			if snapshot.checkpointOk[n] and not COOP.net.players.awaiting[n] then
+				targets[#targets + 1] = n
+			end
+		end
+
+		if #targets == 0 then
+			return
+		end
+
+		msg, size = { t = "preload", reset = true }, 0
+	elseif name == "load" then
+		local ok, data = pcall(G.love.filesystem.read, (...))
+
+		if not ok or type(data) ~= "string" then
+			return
+		end
+
+		msg, size = { t = "preload", data = data }, #data
+	else
+		msg = { t = "preload", map = { n = select("#", ...), args = { ... }, difficulty = G.game.desiredDifficulty } }
+
+		local ok, wire = pcall(bitser.dumps, msg) -- tables the wire can't carry: no preload, the snapshot follows
+
+		if not ok then
+			COOP.log.info("net: level start not preloadable (" .. tostring(wire) .. ")")
+
+			return
+		end
+
+		size = #wire
+	end
+
+	snapshot.seq = snapshot.seq + 1
+	snapshot.hostPrint, snapshot.prints = nil, {}
+
+	for _, n in ipairs(targets) do
+		snapshot.preloading[n] = snapshot.seq
+		snapshot.sentAt[n] = love.timer.getTime()
+		COOP.net.players.awaiting[n] = true
+		COOP.net.players.states[n] = nil
+		msg.seq = snapshot.seq
+		session.send(msg, true, n)
+	end
+
+	COOP.log.info(string.format("net: joiners load %s alongside (%d KB)", tostring((...) or name), math.floor(size / 1024)))
+end
+
+-- Host: when a load starts (save/quickload/level change), for the join timing.
+for _, name in ipairs({ "load", "loadMap" }) do
+	local orig = G.game[name]
+
+	G.game[name] = function(...)
+		if session.isHost() then
+			snapshot.loadStart = love.timer.getTime()
+
+			if session.ready() then
+				COOP.log.guard("preload", startPreload, name, ...)
+			end
+		end
+
+		return orig(...)
+	end
+end
+
+-- Host: reset to the last save (F9, R). G.world is the class; sync_world wraps it again for the joiner block.
+do
+	local origReset = G.world.beginReset
+
+	G.world.beginReset = function(self, ...)
+		if session.isHost() and session.ready() then
+			snapshot.loadStart = love.timer.getTime()
+			COOP.log.guard("preload", startPreload, "reset")
+		end
+
+		return origReset(self, ...)
+	end
+end
+
+-- Host: a save is the new reset checkpoint. Joiners in this world store theirs at the same moment.
+local origSave = G.game.save
+
+G.game.save = function(...)
+	local r = { origSave(...) }
+
+	if session.isHost() and session.ready() and game.worldObject then
+		for _, n in ipairs(session.peerIds()) do
+			if not COOP.net.players.awaiting[n] then
+				snapshot.checkpointOk[n] = true
+				session.send({ t = "checkpoint" }, true, n)
+			end
+		end
+	end
+
+	return unpack(r)
+end
+
+session.on("checkpoint", function()
+	local w = game.worldObject
+
+	if session.isClient() and w and not snapshot.loading then
+		COOP.log.guard("checkpoint", w.save, w)
+	end
+end)
+
+-- Joiner: the host started loading this save or map; load it too.
+local onPreload
+
+-- Joiner: a load on top of a running one errors (envLight); the newer world loads once this one is in.
+local function queueIfLoading(fn, msg)
+	if snapshot.loading then
+		snapshot.queued = { fn = fn, msg = msg }
+		COOP.log.info("net: still loading - the host's newer world follows")
+
+		return true
+	end
+end
+
+onPreload = function(msg)
+	if not session.isClient() or not (msg.reset or type(msg.data) == "string" or type(msg.map) == "table") then
+		return
+	end
+
+	if queueIfLoading(onPreload, msg) then
+		return
+	end
+
+	local sw = COOP.net.world
+
+	if msg.reset then
+		local w = game.worldObject
+
+		if not w then
+			session.send({ t = "loaded", preload = msg.seq, fp = "none" }, true)
+
+			return
+		end
+
+		snapshot.loading, snapshot.preloadSeq = love.timer.getTime(), msg.seq
+		snapshot.resetting = true -- no loading screen to continue past
+		COOP.log.info("net: resetting to the last save along with the host")
+		sw.hostReset = true -- past the joiner's reset block
+		COOP.log.guard("preload reset", w.beginReset, w)
+		sw.hostReset = false
+
+		return
+	end
+
+	sw.remoteCs, sw.localCs = false, false
+	sw.pendingCs, sw.pendingCsPos = nil, nil
+	snapshot.loading = love.timer.getTime()
+	snapshot.preloadSeq = msg.seq
+	snapshot.hostWaiting = true
+
+	if msg.data then
+		G.love.filesystem.write(snapshot.JOIN_FILE, msg.data)
+		COOP.log.info(string.format("net: loading the host's save alongside it (%d KB)", math.floor(#msg.data / 1024)))
+		G.game.load(snapshot.JOIN_FILE, true)
+	else
+		COOP.log.info("net: starting the host's level alongside it")
+		G.game.desiredDifficulty = msg.map.difficulty
+		sw.hostLoadMap = true -- past the joiner's loadMap block
+		COOP.log.guard("preload map", G.game.loadMap, unpack(msg.map.args, 1, msg.map.n))
+		sw.hostLoadMap = false
+	end
+end
+
+session.on("preload", onPreload)
+
+-- Joiner: same world as the host. The save's player was the host's: take on our own loadout, and give the
+-- teammates theirs.
+session.on("preloadok", function(msg)
+	if not session.isClient() or msg.seq ~= snapshot.preloadSeq then
+		return
+	end
+
+	snapshot.preloadSeq = nil
+	COOP.net.players.carries = msg.carries or {}
+
+	for n, carry in pairs(COOP.net.players.carries) do
+		local p = COOP.players.api.actorFor(tonumber(n) or n)
+
+		if p and not p.dead then
+			COOP.context.run(p, nil, function()
+				p:removeWeapons()
+				p:clearAmmo()
+				p:loadInterLevelData(carry)
+			end)
+		end
+	end
+end)
+
+local function onSnapshot(msg)
+	if not session.isClient() or queueIfLoading(onSnapshot, msg) then
 		return
 	end
 
@@ -276,17 +633,38 @@ session.on("snapshot", function(msg)
 	COOP.net.world.localCs = false
 	COOP.net.world.pendingCs, COOP.net.world.pendingCsPos = msg.csid, nil -- starts once this world is loaded
 	fs.write(snapshot.JOIN_FILE, msg.data)
-	snapshot.loading = true
+	snapshot.loading = love.timer.getTime()
+	snapshot.preloadSeq = nil
+	snapshot.hostWaiting = false -- the host's world is running
 	COOP.log.info(string.format("net: loading host world (%d KB)", math.floor(#msg.data / 1024)))
 	G.game.load(snapshot.JOIN_FILE, true)
-end)
+end
 
-events:addFunctionReceiver(snapshot, function()
+session.on("snapshot", onSnapshot)
+
+local function onJoinerLoaded()
 	if snapshot.loading then
+		local secs = love.timer.getTime() - snapshot.loading
 		snapshot.loading = false
 		G.love.filesystem.remove(snapshot.JOIN_FILE)
-		snapshot.autoContinue = true
-		session.send({ t = "loaded" }, true)
+		-- A save/map loaded alongside put our player on the host's spot (the save has one player); stand next
+		-- to it like a snapshot join does. A reset restores our own saved position instead.
+		local p = game.playerActor
+
+		if snapshot.preloadSeq and not snapshot.resetting and p and not p.dead then
+			COOP.log.guard("preload spawn", function()
+				p:setPos(p:adjustSpawnPosition(p.x + COOP.players.api.SPAWN_OFFSET, p.y))
+			end)
+		end
+
+		snapshot.autoContinue = not snapshot.resetting
+		snapshot.resetting = false
+		session.send({ t = "loaded", loadSecs = secs, preload = snapshot.preloadSeq,
+			fp = snapshot.preloadSeq and snapshot.fingerprint() }, true)
 		COOP.log.info("net: host world loaded")
 	end
-end, game.EVENTS.FINISHED_LOAD)
+end
+
+events:addFunctionReceiver(snapshot, onJoinerLoaded, game.EVENTS.FINISHED_LOAD)
+events:addFunctionReceiver({}, onJoinerLoaded, game.EVENTS.MAP_LOADED)
+events:addFunctionReceiver({}, onJoinerLoaded, game.EVENTS.RESET_FINISHED)

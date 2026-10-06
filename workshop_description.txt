@@ -1,0 +1,70 @@
+[h1]4 Player Co-op[/h1]
+
+Play the Intravenous 2 campaign online with up to 3 Steam friends. One player hosts and plays as usual; friends join straight into the host's level as extra players.
+
+[quote][b]⚠ Work in progress![/b]
+This mod is [b]not bug free[/b]. Desyncs, odd AI behaviour and the occasional crash can happen. Every bug report helps a lot and is [b]highly appreciated[/b]: see [i]Reporting bugs[/i] below.[/quote]
+
+[h2]Features[/h2]
+[list]
+[*][b]Up to 4 players[/b] online over Steam (host + 3 friends). The host sets the max player count.
+[*][b]Full campaign[/b]: play any level together, joiners load straight into the host's game, even mid-level.
+[*][b]Synced world[/b]: enemies, alertness, deaths, corpses, doors (open, lockpick, push, bash), closets, vents, lamps and weapon drops.
+[*][b]Revive downed teammates[/b]: hold E on them for 3 seconds. It costs the reviver half their max health for the rest of the level, so choose wisely.
+[*][b]Spectate when dead[/b]: watch your teammates (click to switch between them). A cutscene or the level exit brings you back.
+[*][b]Shared cutscenes[/b]: everyone is brought to the scene and sees the same dialogue; the host makes the choices and can skip for everyone.
+[*][b]Own loadout[/b]: every player picks their own gear.
+[*][b]Teammate HUD[/b]: a pointer and health bar for each teammate, in their colour.
+[*][b]Name and colour[/b]: pick your own name and colour (sliders, hex code, Random or Auto by slot).
+[*][b]Positional sounds[/b]: you hear your teammates where they are.
+[*][b]Version check[/b]: a mismatched mod version is refused instead of breaking your game.
+[/list]
+
+[h2]How to play[/h2]
+[b]Everyone:[/b] subscribe to this mod and start the game. The main menu now has a [b]Multiplayer[/b] button. Set your name and colour there.
+
+[b]Host[/b]
+[olist]
+[*]Multiplayer > [b]Host game[/b].
+[*]Load a level as usual (Continue, Savefiles, ...).
+[*]Optional: [b]Invite friends[/b] opens the Steam overlay so you can message them.
+[/olist]
+
+[b]Joining a friend[/b]
+[olist]
+[*]Make sure your friend is hosting (step 1 above).
+[*]Multiplayer > [b]Join friend[/b].
+[*]Pick the host from the list. Not there? Press [b]Refresh[/b] and check the Steam caveat below.
+[*]You load in next to the host. Done!
+[/olist]
+
+[b]Leaving:[/b] Multiplayer > Leave session. If the host quits, everyone returns to the main menu.
+
+[h2]Good to know[/h2]
+[list]
+[*]The [b]host's game is the real one[/b]: enemies, damage, saving and level changes follow the host.
+[*]Only the host can save, reset (R), quickload (F9) or go to the next level. Everyone else follows automatically.
+[*]If everyone is down, the host presses R (or F9 for the last quicksave).
+[/list]
+
+[h2]Caveats[/h2]
+[list]
+[*][b]NO MOD SUPPORT (yet).[/b] Other mods are not synced and may break co-op. Play with only this mod enabled.
+[*][b]Steam must show you as online and in-game.[/b] The Join list only shows friends whose Steam status is Online (not Invisible or Offline) and who show as "In-Game: Intravenous 2". You may have to change your Steam status or privacy settings. This might be fixed later.
+[*][b]Everyone needs the same mod version.[/b] After an update, restart the game.
+[*]Progress is saved on the host's save only.
+[*]Gamepad players can't switch spectate target yet.
+[*]Tested on game version 1.4.12HF3. Other versions may not work.
+[/list]
+
+[h2]Reporting bugs[/h2]
+Please leave a comment or start a discussion with:
+[list]
+[*]What happened and what you were doing (host or joiner, which level).
+[*]A screenshot of the [b]F8[/b] overlay (connection status and errors).
+[*]Your log file: [b]%APPDATA%\intravenous2\coop_log.txt[/b] (paste it in Win+R to open it).
+[/list]
+
+[h2]Credits[/h2]
+Mod by TotallyTheTim, built with Claude Code (Anthropic's Claude) as an AI pair programmer.
+Intravenous 2 by Ivan Kotomin / Hyperstrange. This mod contains no game files.

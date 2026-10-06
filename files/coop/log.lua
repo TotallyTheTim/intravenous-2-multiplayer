@@ -17,6 +17,20 @@ end
 -- Everything also goes to <save dir>\coop_log.txt (%APPDATA%\intravenous2), so players can send it in.
 local G = COOP.native and COOP.native.G
 
+-- One log per game launch keeps it small enough to send. The previous launch's log is kept as
+-- coop_log_prev.txt, since after a crash the useful one is the run before the restart.
+if G and G.love and G.love.filesystem then
+	pcall(function()
+		local fs = G.love.filesystem
+		local old = fs.read("coop_log.txt")
+
+		if old then
+			fs.write("coop_log_prev.txt", old)
+			fs.remove("coop_log.txt")
+		end
+	end)
+end
+
 local function toFile(line)
 	if G and G.love and G.love.filesystem then
 		pcall(G.love.filesystem.append, "coop_log.txt", G.os.date("%H:%M:%S ") .. line .. "\n")

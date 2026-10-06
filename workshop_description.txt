@@ -58,12 +58,9 @@ This mod is [b]not bug free[/b]. Desyncs, odd AI behaviour and the occasional cr
 [/list]
 
 [h2]Reporting bugs[/h2]
-Please leave a comment or start a discussion with:
-[list]
-[*]What happened and what you were doing (host or joiner, which level).
-[*]A screenshot of the [b]F8[/b] overlay (connection status and errors).
-[*]Your log file: [b]%APPDATA%\intravenous2\coop_log.txt[/b] (paste it in Win+R to open it).
-[/list]
+[b]Please post bugs and crashes in the [url=https://steamcommunity.com/workshop/filedetails/discussion/3814521793/583936001036292600/]Bug Reports thread[/url][/b]. Comments are limited to 1000 characters, too short for logs. The thread has a template and explains where to find your crash log and co-op log.
+
+Quick notes and feedback in the comments are welcome too!
 
 [h2]Credits[/h2]
 Mod by TotallyTheTim, built with Claude Code (Anthropic's Claude) as an AI pair programmer.

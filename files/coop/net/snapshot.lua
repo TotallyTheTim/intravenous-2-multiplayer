@@ -273,6 +273,14 @@ do
 			return
 		end
 
+		-- The host left while this joiner sat on its loading screen: back in the main menu there is no world,
+		-- and continuing crashed (onLoadingFinished indexes game.worldObject). Just close the screen.
+		if not game.worldObject then
+			snapshot.hostWaiting, snapshot.autoContinue = false, false
+
+			return origHide(self)
+		end
+
 		return origGo(self, ...)
 	end
 
@@ -581,7 +589,6 @@ onPreload = function(msg)
 	sw.pendingCs, sw.pendingCsPos = nil, nil
 	snapshot.loading = love.timer.getTime()
 	snapshot.preloadSeq = msg.seq
-	snapshot.hostWaiting = true
 
 	if msg.data then
 		G.love.filesystem.write(snapshot.JOIN_FILE, msg.data)
@@ -596,7 +603,16 @@ onPreload = function(msg)
 	end
 end
 
-session.on("preload", onPreload)
+-- The hold starts when the message arrives, not when the load runs: a preload queued behind a running load
+-- ran after the host's "continued" (sent later, arrived earlier than the queued load), and that joiner then
+-- waited for the host to continue for good.
+session.on("preload", function(msg)
+	if session.isClient() and not msg.reset then
+		snapshot.hostWaiting = true
+	end
+
+	return onPreload(msg)
+end)
 
 -- Joiner: same world as the host. The save's player was the host's: take on our own loadout, and give the
 -- teammates theirs.

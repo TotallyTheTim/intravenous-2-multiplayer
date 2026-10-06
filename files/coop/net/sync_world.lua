@@ -179,6 +179,8 @@ session.on("int", function(msg)
 		return
 	end
 
+	local done
+
 	context.run(r, CONTROLLER, function()
 		local option = obj:getInteractOptions(r).options[msg.opt or 1]
 		local ok = option and (not option.actionCheck or option.actionCheck(obj, r))
@@ -186,12 +188,22 @@ session.on("int", function(msg)
 		if ok then
 			option.interact(obj, r)
 			obj:postInteract(r)
+			done = true
 		end
 
 		if COOP.DEBUG then
 			COOP.log.info(string.format("int %s opt=%s -> %s, state %s", msg.id, tostring(msg.opt), option and (ok and "done" or "check failed") or "no option", tostring(r.state and r.state.id)))
 		end
 	end)
+
+	-- Mission objectives (put on the balaclava, eat the pizza) listen for this event and count only the local
+	-- player, then start their cutscene. A teammate's replay never fired it, so the host's story stalled when a
+	-- joiner did it (softlock). Fired as this machine's own player, outside the swap: whoever does it, the
+	-- story moves on everywhere. ponytail: also cancels this player's reload, like its own interaction would.
+	-- Not for gun pickups: no objective is one, and the game's receivers index the gun the pickup just took.
+	if done and game.playerActor and not msg.wid and not tostring(msg.id):find("^dropped_weapon") then
+		events:fire(objectSelector.EVENTS.OBJECT_INTERACTED, obj, game.playerActor)
+	end
 end)
 
 -- Security cameras ---------------------------------------------------------------------------------------
@@ -759,6 +771,14 @@ do
 	local origSkip = G.cutscene.skip
 
 	G.cutscene.skip = function(cs, ...)
+		-- A joiner still loading hasn't started this cutscene yet; skipped now, it played the whole intro alone
+		-- once in. The host waits for everyone to be in first.
+		if session.isHost() and online() and next(COOP.net.players.awaiting) and not cs:getSkipped() then
+			COOP.notify("Waiting for others to load in", 2)
+
+			return
+		end
+
 		if session.isHost() and online() and not cs:getSkipped() then
 			session.send({ t = "csskip", id = cs.configID }, true)
 		end

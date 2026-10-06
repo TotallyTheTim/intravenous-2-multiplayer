@@ -328,6 +328,16 @@ gui.register("CoopMenuFrame", {
 
 		if menu.frame == self and self.coopKey and self.coopKey ~= sessionKey() then
 			COOP.log.guard("menu refresh", menu.open)
+		elseif menu.frame == self and self.coopConnect then
+			local secs = love.timer.getTime() - (session.joinStartedAt or love.timer.getTime())
+			local tries = COOP.net.transport.joinAttempts or 0
+			local text = string.format("Waiting for an answer%-3s  %d s%s", string.rep(".", math.floor(secs * 2) % 4),
+				secs, tries > 1 and string.format(", attempt %d", tries) or "")
+
+			if text ~= self.coopConnectText then
+				self.coopConnectText = text
+				self.coopConnect:setText(text)
+			end
 		elseif menu.frame == self then
 			for n, row in pairs(self.coopRows or {}) do
 				local e = session.roster[n]
@@ -377,9 +387,7 @@ local function status()
 
 		return GREEN, "Your friends are in! Close this window and load a save or start a level - everyone joins you there."
 	elseif session.role == "client" then
-		if session.state ~= "ready" then
-			return GOLD, "Connecting to " .. tostring(session.joinLabel or "the host") .. "..."
-		elseif inLevel then
+		if inLevel then
 			return GREEN, "In game with " .. host .. "."
 		end
 
@@ -491,6 +499,29 @@ function menu.open()
 		y = y + 26
 	end
 
+	local function finish()
+		frame:setSize(W, y + 5)
+		frame:center()
+		frameController:push(frame)
+		frame.coopKey = sessionKey()
+		menu.frame = frame
+	end
+
+	-- Joining: a loader and Cancel until the host answers; the lobby replaces it by itself (the state changes).
+	if session.role == "client" and session.state ~= "ready" then
+		paragraph("Attempting to connect to " .. tostring(session.joinLabel or "the host"), GOLD)
+		frame.coopConnect = label("", 10, GREY, "pixellari18")
+		row(34)
+		button("Cancel", 10, W - 20, function()
+			session.leave("left")
+			menu.open()
+		end)
+		row()
+		finish()
+
+		return
+	end
+
 	local statusHex, statusText = status()
 
 	paragraph(statusText, statusHex)
@@ -533,7 +564,8 @@ function menu.open()
 	-- Colour: hex box, preview, Random and Auto, then OKLCH sliders. Auto (nothing saved) = the colour of your
 	-- player slot; the sliders then show that colour.
 	local myN = session.role and session.myId()
-	local autoHex = session.DEFAULT_COLORS[myN or 1]
+	-- myId is 0 while connecting (no slot yet): slot 1's colour until the host assigns one.
+	local autoHex = session.DEFAULT_COLORS[myN] or session.DEFAULT_COLORS[1]
 	local shown = s.color or autoHex
 	-- Chroma is relative: 0-100% of the most vivid colour the screen can show at this lightness and hue, so
 	-- the whole slider does something (absolute chroma ran out of gamut halfway for most hues).
@@ -699,7 +731,7 @@ function menu.open()
 			row()
 		end
 
-		button(session.role == "client" and session.state ~= "ready" and "Cancel" or "Leave session", 10, W - 20, function()
+		button("Leave session", 10, W - 20, function()
 			session.leave("left")
 			menu.open()
 		end)
@@ -746,11 +778,7 @@ function menu.open()
 		end
 	end
 
-	frame:setSize(W, y + 5)
-	frame:center()
-	frameController:push(frame)
-	frame.coopKey = sessionKey()
-	menu.frame = frame
+	finish()
 end
 
 local function createButton(self, cfg, parent)

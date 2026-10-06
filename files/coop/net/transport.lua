@@ -150,6 +150,7 @@ function St.connect(key)
 	St.role, St.peers = "client", {}
 	St.target = { id = id, name = steam.friendName(id) }
 	St.synTimer, St.synCount, St.joinStart = 0, 0, love.timer.getTime()
+	transport.joinAttempts = 0
 	COOP.log.info("steam: joining " .. St.target.name .. " (" .. key .. "), me " .. steam.key(steam.me()))
 
 	return true
@@ -240,9 +241,7 @@ local function clientSyn(dt, now, onDisconnect)
 
 	COOP.log.info(string.format("steam: join request #%d to %s sent=%s | %s", St.synCount, target.name, tostring(sent), state))
 
-	if St.synCount % 3 == 1 then
-		COOP.notify(string.format("Connecting to %s... attempt %d (%s)", target.name, St.synCount, state:match("error=([^ ]+)") or "?"), 3.5)
-	end
+	transport.joinAttempts = St.synCount -- the Multiplayer panel's connecting view shows it
 
 	if now - St.joinStart > transport.STEAM_JOIN_GIVE_UP then
 		COOP.log.error("steam: no answer from " .. target.name .. " after " .. transport.STEAM_JOIN_GIVE_UP .. " s | " .. state)

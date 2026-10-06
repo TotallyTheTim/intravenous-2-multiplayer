@@ -779,14 +779,15 @@ do
 			return
 		end
 
-		-- It may arrive before this copy of the cutscene started; a skip nothing picked up expires.
-		if love.timer.getTime() - sw.pendingSkipAt > 10 then
-			sw.pendingSkip = nil
-
-			return
-		end
-
+		-- It may arrive before this copy of the cutscene started; a skip nothing picked up expires. Not while
+		-- that cutscene runs here: it waited for the loadout menu (can't be skipped), and a pick slower than the
+		-- old 10 s expiry played the rest of the intro alone - dialogue the host had skipped, "The host is
+		-- choosing" for good.
 		if not cs or cs.configID ~= sw.pendingSkip or cs.finished then
+			if love.timer.getTime() - sw.pendingSkipAt > 10 then
+				sw.pendingSkip = nil
+			end
+
 			return
 		end
 

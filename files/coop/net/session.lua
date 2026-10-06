@@ -45,10 +45,8 @@ function session.onPlayer(fn)
 	session.playerHooks[#session.playerHooks + 1] = fn
 end
 
+-- Connecting has no toast: the Multiplayer panel shows it (loader + Cancel).
 local NOTICES = {
-	connecting = function(reason)
-		return "Connecting to " .. tostring(reason) .. "..."
-	end,
 	offline = function(reason)
 		return reason and reason ~= "left" and ("Disconnected: " .. reason) or nil
 	end,
@@ -224,6 +222,7 @@ function session.join(kind, target, label)
 
 	session.role, session.kind = "client", kind
 	session.joinLabel = label or target
+	session.joinStartedAt = love.timer.getTime()
 	session.roster, session.keyToId, session.myAssignedId = {}, {}, nil
 	transport.connect(kind, target)
 	setState("connecting", label or target)

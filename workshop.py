@@ -6,7 +6,7 @@
 #   WORKSHOP_ITEM_ID=          (empty = create new item; then paste the id SteamCMD writes into the vdf)
 #   WORKSHOP_VISIBILITY=2      (0 public, 1 friends, 2 private, 3 unlisted)
 #   WORKSHOP_PREVIEW=          (.png/.jpg under 1 MB)
-import json, os, pathlib, subprocess, sys
+import json, os, pathlib, shutil, subprocess, sys
 
 APPID = "2608270"
 root = pathlib.Path(__file__).parent
@@ -26,7 +26,15 @@ if preview.suffix.lower() not in (".png", ".jpg") or not preview.is_file():
     sys.exit(f"preview must be an existing .png/.jpg: {preview}")
 
 subprocess.run([sys.executable, "package.py"], cwd=root, check=True)
-content = (root / "dist" / "coop").resolve()
+# The game loads a Workshop item from <item>/main.lua (steam.LoadMod), unlike a local mod's
+# mods/<name>/files/main.lua: the item root is the files/ folder's contents, plus metadata (the game's own
+# uploader does the same). Uploading dist/coop as-is left main.lua one level down and the mod never loaded.
+local_build = root / "dist" / "coop"
+content = (root / "dist" / "workshop").resolve()
+shutil.rmtree(content, ignore_errors=True)
+shutil.copytree(local_build / "files", content)
+for extra in ("metadata", "README.md"):
+    shutil.copy2(local_build / extra, content / extra)
 meta = json.loads((root / "metadata").read_text(encoding="utf-8"))
 upload = "--upload" in sys.argv
 note = next((a for a in sys.argv[1:] if a != "--upload"), "")

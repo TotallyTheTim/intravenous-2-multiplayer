@@ -15,7 +15,8 @@ for line in (root / ".env").read_text(encoding="utf-8").splitlines():
     if "=" in line and not line.lstrip().startswith("#"):
         k, v = line.split("=", 1)
         env[k.strip()] = v.strip()
-env.update({k: os.environ[k] for k in env if k in os.environ})  # one-off overrides, e.g. WORKSHOP_VISIBILITY=2
+KEYS = ("STEAM_USER", "STEAMCMD", "WORKSHOP_ITEM_ID", "WORKSHOP_VISIBILITY", "WORKSHOP_PREVIEW")
+env.update({k: os.environ[k] for k in KEYS if k in os.environ})  # one-off overrides, e.g. WORKSHOP_VISIBILITY=2
 
 for key in ("STEAM_USER", "STEAMCMD", "WORKSHOP_PREVIEW"):
     if not env.get(key):

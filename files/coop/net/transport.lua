@@ -133,6 +133,75 @@ end
 
 local St = { peers = {} }
 
+-- Diagnostics (0.4.4): for TRACE_SECS after hosting, joining or a new peer, log every handshake/control
+-- packet both ways plus the Steam session state every 3 s. Game data is only counted.
+transport.TRACE_SECS = 120
+transport.traceUntil = 0
+local TRACED = { hello = true, welcome = true, roster = true, reject = true, ident = true }
+
+function transport.tracing()
+	return love.timer.getTime() < (transport.traceUntil or 0)
+end
+
+local function packetType(data)
+	local ok, msg = pcall(bitser.loads, data)
+
+	return ok and type(msg) == "table" and tostring(msg.t) or "?"
+end
+
+if steam and steam.available and bitser then
+	local origSend, origRead = steam.send, steam.read
+
+	steam.send = function(id, data, reliable)
+		local ok = origSend(id, data, reliable)
+
+		if transport.tracing() then
+			local t = packetType(data)
+
+			if t:sub(1, 1) == "_" or TRACED[t] then
+				COOP.log.info(string.format("TRACE out %s -> %s %s %dB ok=%s", t, steam.friendName(id), reliable and "rel" or "unrel", #data, tostring(ok)))
+			else
+				transport.traceOut = (transport.traceOut or 0) + 1
+			end
+		end
+
+		return ok
+	end
+
+	steam.read = function()
+		local data, sender = origRead()
+
+		if data and transport.tracing() then
+			local t = packetType(data)
+
+			if t:sub(1, 1) == "_" or TRACED[t] then
+				COOP.log.info(string.format("TRACE in  %s <- %s %dB", t, steam.friendName(sender), #data))
+			else
+				transport.traceIn = (transport.traceIn or 0) + 1
+			end
+		end
+
+		return data, sender
+	end
+
+	local origAccept = steam.accept
+
+	steam.accept = function(id)
+		local ok = origAccept(id)
+
+		if transport.tracing() then
+			local k = steam.key(id) .. tostring(ok)
+
+			if St.lastAccept ~= k then
+				St.lastAccept = k
+				COOP.log.info("TRACE accept " .. steam.friendName(id) .. " -> " .. tostring(ok) .. " | " .. steam.sessionState(id))
+			end
+		end
+
+		return ok
+	end
+end
+
 local function stSend(peer, t, reliable)
 	steam.send(peer.id, bitser.dumps({ t = t, ts = love.timer.getTime() }), reliable)
 end
@@ -140,6 +209,7 @@ end
 function St.listen()
 	St.role, St.peers = "host", {}
 	St.acceptTimer = 0
+	transport.traceUntil = love.timer.getTime() + transport.TRACE_SECS
 
 	return true
 end
@@ -150,6 +220,7 @@ function St.connect(key)
 	St.role, St.peers = "client", {}
 	St.target = { id = id, name = steam.friendName(id) }
 	St.synTimer, St.synCount, St.joinStart = 0, 0, love.timer.getTime()
+	transport.traceUntil = love.timer.getTime() + transport.TRACE_SECS
 	transport.joinAttempts = 0
 	COOP.log.info("steam: joining " .. St.target.name .. " (" .. key .. "), me " .. steam.key(steam.me()))
 
@@ -298,6 +369,7 @@ function St.poll(onData, onConnect, onDisconnect)
 			if not peer then
 				peer = { id = sender, lastHeard = now, connectedAt = now }
 				St.peers[key] = peer
+				transport.traceUntil = now + transport.TRACE_SECS
 				stSend(peer, "_ack", true)
 				onConnect(key)
 			else
@@ -329,6 +401,33 @@ function St.poll(onData, onConnect, onDisconnect)
 			elseif t and t:sub(1, 1) ~= "_" then
 				onData(data, key)
 			end
+		end
+	end
+
+	if transport.tracing() then
+		St.traceTimer = (St.traceTimer or 0) - dt
+
+		if St.traceTimer <= 0 then
+			St.traceTimer = 3
+			local ids = {}
+
+			if St.target then
+				ids[#ids + 1] = St.target.id
+			end
+
+			for _, peer in pairs(St.peers) do
+				if peer.id ~= (St.target and St.target.id) then
+					ids[#ids + 1] = peer.id
+				end
+			end
+
+			for _, id in ipairs(ids) do
+				COOP.log.info(string.format("TRACE state %s %s | peers=%d | other in/out %d/%d", steam.friendName(id),
+					steam.sessionState(id), (function() local c = 0 for _ in pairs(St.peers) do c = c + 1 end return c end)(),
+					transport.traceIn or 0, transport.traceOut or 0))
+			end
+
+			transport.traceIn, transport.traceOut = 0, 0
 		end
 	end
 

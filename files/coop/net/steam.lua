@@ -40,7 +40,10 @@ if ffi then
 		bool SteamAPI_ISteamNetworking_AllowP2PPacketRelay(void*, bool);
 		typedef struct { uint8_t active, connecting, error, relay; int32_t bytesQueued, packetsQueued; uint32_t ip; uint16_t port; } coop_P2PState;
 		bool SteamAPI_ISteamNetworking_GetP2PSessionState(void*, uint64_t, coop_P2PState*);
+		bool SteamAPI_ISteamFriends_SetRichPresence(void*, const char*, const char*);
+		void SteamAPI_ISteamFriends_ClearRichPresence(void*);
 	]])
+	pcall(ffi.cdef, "const char* GetCommandLineA();")
 
 	local ok, err = pcall(function()
 		S = ffi.load("steam_api64")
@@ -123,6 +126,87 @@ function steam.friendsInGame()
 	end)
 
 	return list
+end
+
+-- Rich presence "connect" gives friends a "Join Game" button in Steam. A friend whose game isn't running gets
+-- it launched with this string on the command line (picked up below); a running game isn't handled yet.
+function steam.setHosting(on, status)
+	if not steam.available then
+		return
+	end
+
+	if on then
+		S.SteamAPI_ISteamFriends_SetRichPresence(friends, "connect", "+coop_join " .. steam.key(steam.me()))
+		S.SteamAPI_ISteamFriends_SetRichPresence(friends, "status", status or "Hosting co-op")
+	else
+		S.SteamAPI_ISteamFriends_ClearRichPresence(friends)
+	end
+end
+
+-- Joining from Steam ("Join Game" in the friends list, or accepting an invite). Game closed: Steam launches it
+-- with the "connect" string on the command line. Game running: Steam sends GameRichPresenceJoinRequested_t
+-- (337) instead, caught by a hand-built CCallbackBase that the game's own SteamAPI_RunCallbacks dispatches.
+-- Either way only the friend's ID is stored here; the join runs from the frame hook.
+local GAME_JOIN_REQUESTED = 337
+local keep = {} -- the callback object, its vtable and the ffi callbacks must never be collected
+
+local function wantJoin(connect, from)
+	local key = tostring(connect or ""):match("%+coop_join%s+(%d+)")
+
+	if key then
+		COOP.log.info("steam: join requested (" .. from .. ") " .. key)
+		steam.pendingJoin = key
+	end
+end
+
+if ffi and steam.available then
+	local ok, line = pcall(function() return ffi.string(ffi.C.GetCommandLineA()) end)
+
+	if ok then
+		wantJoin(line, "launch")
+	end
+
+	local okCb, err = pcall(function()
+		ffi.cdef([[
+			typedef struct { void** vtbl; uint8_t flags; int32_t id; } coop_CCallbackBase;
+			void SteamAPI_RegisterCallback(coop_CCallbackBase*, int);
+		]])
+
+		-- MSVC puts overloaded virtuals in reverse order: Run(param, ioFailure, call), Run(param), size.
+		local runResult = ffi.cast("void (*)(void*, void*, bool, uint64_t)", function() end)
+		local run = ffi.cast("void (*)(void*, void*)", function(_, param)
+			-- Steam's thread is the game's main thread here; keep it tiny and never throw back into C.
+			pcall(wantJoin, ffi.string(ffi.cast("const char*", param) + 8), "invite")
+		end)
+		local size = ffi.cast("int (*)(void*)", function() return 8 + 256 end)
+		local vtbl = ffi.new("void*[3]", runResult, run, size)
+		local cb = ffi.new("coop_CCallbackBase")
+
+		cb.vtbl, cb.id = vtbl, GAME_JOIN_REQUESTED
+		keep[1], keep[2], keep[3], keep[4], keep[5] = runResult, run, size, vtbl, cb
+		S.SteamAPI_RegisterCallback(cb, GAME_JOIN_REQUESTED)
+	end)
+
+	COOP.log.info("steam: invite callback " .. (okCb and "registered" or ("failed: " .. tostring(err))))
+
+	local t0
+
+	table.insert(COOP.frameFns, function()
+		local G = COOP.native.G
+		local session = COOP.net.session
+		t0 = t0 or G.love.timer.getTime()
+
+		-- After launch, wait for the main menu to settle. Already in a session: leave it, join next frame.
+		if steam.pendingJoin and G.love.timer.getTime() - t0 > 4 then
+			if session.role then
+				session.leave("joining a friend from Steam")
+			else
+				local key = steam.pendingJoin
+				steam.pendingJoin = nil
+				session.join("steam", key, steam.friendName(steam.id(key)))
+			end
+		end
+	end)
 end
 
 function steam.openFriendsOverlay()

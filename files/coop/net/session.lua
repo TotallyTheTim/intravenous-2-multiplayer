@@ -210,6 +210,9 @@ function session.host(kind, opts)
 	session.roster = { [1] = { n = 1, name = me.name, color = me.color or session.DEFAULT_COLORS[1] } }
 	session.keyToId = {}
 	setState("listening", (kind == "steam" and "Steam friends can join" or ("port " .. transport.PORT)) .. ", up to " .. session.maxPlayers .. " players")
+	if kind == "steam" then
+		COOP.net.steam.setHosting(true, "Hosting co-op, up to " .. session.maxPlayers .. " players")
+	end
 end
 
 -- target: friend's SteamID key for "steam", "ip:port" for "enet". label: what to show while connecting.
@@ -230,6 +233,7 @@ end
 
 function session.leave(reason)
 	transport.close()
+	COOP.net.steam.setHosting(false)
 
 	local wasRole = session.role
 
@@ -353,12 +357,17 @@ session.on("reject", function(msg)
 	session.leave("rejected")
 end)
 
+local function sendHello()
+	local me = session.myIdentity()
+
+	session.helloAt = love.timer.getTime()
+	transport.send({ t = "hello", v = COOP.VERSION, name = me.name, color = me.color }, true)
+end
+
 local function onConnect(key)
 	if session.isClient() then
-		local me = session.myIdentity()
-
 		setState("handshake")
-		transport.send({ t = "hello", v = COOP.VERSION, name = me.name, color = me.color }, true)
+		sendHello()
 	elseif session.state ~= "ready" then
 		setState("handshake", "player connecting")
 	end
@@ -429,6 +438,14 @@ end
 function session.tick(dt)
 	if session.role then
 		transport.poll(onMessage, onConnect, onDisconnect)
+	end
+
+	-- A hello can get lost on a Steam P2P session that was still opening (a joiner launched from a Steam invite
+	-- hung in the handshake). The host ignores repeats, so resend until welcomed.
+	if session.isClient() and session.state == "handshake" and not session.myAssignedId
+		and love.timer.getTime() - (session.helloAt or 0) > 2 then
+		COOP.log.info("net: no welcome yet, resending hello")
+		sendHello()
 	end
 end
 

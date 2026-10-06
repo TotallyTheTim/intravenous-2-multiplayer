@@ -3,7 +3,8 @@
 -- here and shares state through the COOP global (mod files share one env table).
 
 COOP = {
-	VERSION = "0.4.7",
+	VERSION = "0.4.8",
+	WORKSHOP_ID = "3814521793",
 	DEBUG = true, -- test build: agent bridge, overlay, F6/F7/F11 helpers, localhost menu (package.py sets false)
 	players = {},      -- slot -> playerActor; slot 1 is always the game's own player
 	sources = {},      -- slot -> input source
@@ -16,6 +17,34 @@ COOP.LOCAL_COOP = COOP.DEBUG
 
 -- Full-env handles (_G, enet, ffi). Must run now: the loader only resolves mod paths during mod load.
 COOP.native = mapEditor:getMapConfigFileData("net/boot.lua")
+
+-- One copy of the mod per game. A local install (mods/coop) loads before the Workshop subscription, which then
+-- loaded on top of it and wrapped every game function a second time. The Workshop copy is skipped for this
+-- launch only: it leaves the disabled list again once all mods are in, so a settings save can't keep it off.
+do
+	local G = COOP.native.G
+
+	if G.COOP_LOADED then
+		return
+	end
+
+	G.COOP_LOADED = true
+
+	local ws = G.workshop
+
+	if ws and G.MOD_LOAD_ID == nil then
+		ws.disabledMods = ws.disabledMods or {}
+
+		for _, id in ipairs({ COOP.WORKSHOP_ID, tonumber(COOP.WORKSHOP_ID) }) do
+			if not ws.disabledMods[id] then
+				ws.disabledMods[id] = true
+				events:addFunctionReceiver({}, function()
+					ws.disabledMods[id] = nil
+				end, game.EVENTS.POST_MODS_LOADED)
+			end
+		end
+	end
+end
 
 require("coop/log")
 require("coop/context")

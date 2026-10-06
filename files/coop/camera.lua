@@ -266,8 +266,10 @@ do
 		end
 	end
 
-	-- The other player's night vision cone would light up this screen's view.
-	for _, name in ipairs({ "enableNVGCone", "disableNVGCone" }) do
+	-- The other player's night vision cone would light up this screen's view. The scope's aim cone blur is one
+	-- screen shader too: a teammate aiming down a scope blurred this screen (applyAimCone runs in every
+	-- player's update).
+	for _, name in ipairs({ "enableNVGCone", "disableNVGCone", "applyAimCone" }) do
 		local orig = playerActor[name]
 
 		playerActor[name] = function(self, ...)
@@ -276,6 +278,23 @@ do
 			end
 
 			return orig(self, ...)
+		end
+	end
+
+	-- The HUD health bar takes every player's health events: a teammate's hit played the loss flash on this
+	-- screen's bar (measured from the teammate's health). It only follows the player it shows.
+	local hudHealth = COOP.native.G.gui.getClassTable("HUDHealth")
+	local origEvent = hudHealth and hudHealth.handleEvent
+
+	if origEvent then
+		local HEALTH = { [playerActor.EVENTS.HEALTH_CHANGED] = true, [playerActor.EVENTS.HEALTH_REGEN_ADDED] = true }
+
+		hudHealth.handleEvent = function(self, event, p, ...)
+			if HEALTH[event] and p ~= self.actor then
+				return
+			end
+
+			return origEvent(self, event, p, ...)
 		end
 	end
 end

@@ -25,7 +25,7 @@ local transport = COOP.net.transport
 -- Messages about one player that other joiners need too: the host forwards them.
 local RELAY = {
 	ps = true, act = true, wep = true, climb = true, dact = true, int = true, loadout = true, wall = true, wdrop = true,
-	lamp = true,
+	lamp = true, disrupt = true,
 }
 
 -- Several modules may listen to one message type ("loaded": snapshot and loadout); all of them run.
@@ -259,6 +259,26 @@ local function refuse(key, reason)
 	COOP.log.info("net: refused a joiner: " .. reason)
 end
 
+-- Host: who a joiner is across rejoins (its Steam ID; its name without Steam), for what the host keeps per
+-- player (loadouts). Two copies of one account (local tests) are told apart by their network ID.
+local function playerKey(msg, name, n)
+	local sid = (type(msg.sid) == "string" and msg.sid ~= "" and msg.sid or "name:" .. name):sub(1, 64)
+
+	for _, e in pairs(session.roster) do
+		if e.sid == sid then
+			return sid .. "#" .. n
+		end
+	end
+
+	return sid
+end
+
+function session.playerKey(n)
+	local e = session.roster[n]
+
+	return e and e.sid
+end
+
 -- Host: a connected peer introduces itself.
 local function onHello(msg, key)
 	if msg.v ~= COOP.VERSION then
@@ -285,7 +305,7 @@ local function onHello(msg, key)
 
 	local name = type(msg.name) == "string" and msg.name:sub(1, 32) or ("Player " .. n)
 	local color = type(msg.color) == "string" and msg.color:match("^#%x%x%x%x%x%x$") or session.DEFAULT_COLORS[n]
-	local entry = { n = n, name = name, color = color, key = key }
+	local entry = { n = n, name = name, color = color, key = key, sid = playerKey(msg, name, n) }
 
 	session.roster[n], session.keyToId[key] = entry, n
 	transport.send({ t = "welcome", v = COOP.VERSION, id = n, roster = rosterForWire(), max = session.maxPlayers, n = 1 }, true, key)
@@ -361,7 +381,10 @@ local function sendHello()
 	local me = session.myIdentity()
 
 	session.helloAt = love.timer.getTime()
-	transport.send({ t = "hello", v = COOP.VERSION, name = me.name, color = me.color }, true)
+	local steam = COOP.net.steam
+
+	transport.send({ t = "hello", v = COOP.VERSION, name = me.name, color = me.color,
+		sid = steam and steam.available and steam.key(steam.me()) or nil }, true)
 end
 
 local function onConnect(key)

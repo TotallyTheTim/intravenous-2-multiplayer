@@ -15,12 +15,25 @@ local sw = {
 	LOCAL_GRACE = 1, -- seconds the client keeps its own door change over the host's older state
 	known = setmetatable({}, { __mode = "k" }), -- client: door -> last state agreed with the host
 	localUntil = setmetatable({}, { __mode = "k" }),
+	-- The host's doors are the ones enemies see and shoot through. A joiner's own door state that the host
+	-- keeps disagreeing with (its copy of that player doesn't hold the door there, an NPC pushes it) loses after
+	-- HOST_WINS_AFTER seconds, and that door then follows the host only for HOST_LOCK seconds.
+	HOST_WINS_AFTER = 0.6,
+	HOST_LOCK = 2,
+	disagree = setmetatable({}, { __mode = "k" }),
+	hostLock = setmetatable({}, { __mode = "k" }),
+	-- Doors near a joiner are re-sent this often even unchanged (the stream is unreliable and change-only, and a
+	-- joiner's local physics can move a door the host's copy never touched); all doors every DOOR_FULL_EVERY.
+	DOOR_NEAR_EVERY = 0.3,
+	DOOR_NEAR_RANGE = 480,
+	nearTimer = 0,
 	DOOR_FULL_EVERY = 3,
 	timer = 0,
 	fullTimer = 0,
 	doors = nil, -- cached swing doors of the current world
 	doorWorld = nil,
 	lastDoor = {},
+	CS_JOIN_DIST = 600, -- a joiner farther than this from the host when a cutscene starts is moved to the host
 }
 COOP.net.world = sw
 
@@ -180,6 +193,15 @@ session.on("int", function(msg)
 	end
 
 	local done
+	-- The player passed the facing check (breaker boxes) on its own screen; its copy here stands a little
+	-- differently, and the flip failed on this side.
+	local ownAngleCheck = rawget(obj, "isAngleValid")
+
+	if obj.isAngleValid then
+		obj.isAngleValid = function()
+			return true
+		end
+	end
 
 	context.run(r, CONTROLLER, function()
 		local option = obj:getInteractOptions(r).options[msg.opt or 1]
@@ -195,6 +217,8 @@ session.on("int", function(msg)
 			COOP.log.info(string.format("int %s opt=%s -> %s, state %s", msg.id, tostring(msg.opt), option and (ok and "done" or "check failed") or "no option", tostring(r.state and r.state.id)))
 		end
 	end)
+
+	obj.isAngleValid = ownAngleCheck
 
 	-- Mission objectives (put on the balaclava, eat the pizza) listen for this event and count only the local
 	-- player, then start their cutscene. A teammate's replay never fired it, so the host's story stalled when a
@@ -374,6 +398,109 @@ session.on("cams", function(msg)
 	end
 end)
 
+-- Disruptor (EMP gun): a shot disrupts the object under the shooter's cursor (playerActor.aimObj). A copy of a
+-- teammate aims with this screen's aim data, so its replayed shot disrupted the wrong thing or nothing: a
+-- joiner's EMP never reached the host's lights and cameras. The shooter names the object; replayed shots
+-- disrupt nothing.
+--   disrupt (reliable, relayed): { id }
+do
+	local disruptor = G.weapons and G.weapons.registeredByID and G.weapons.registeredByID.disruptor
+	local origFire = disruptor and rawget(disruptor, "fire")
+
+	if origFire then
+		disruptor.fire = function(w, ...)
+			local owner = w.owner
+			local copy = online() and owner ~= P[1] and P.api.isCoopPlayer(owner)
+			local obj = owner and owner.aimObj
+
+			if copy then
+				owner.aimObj = nil
+			end
+
+			local r = { pcall(origFire, w, ...) }
+
+			if copy then
+				owner.aimObj = obj
+			elseif online() and owner == P[1] and obj and obj.DISRUPTABLE and not P.api.isCoopPlayer(obj)
+				and obj.getID and obj:getID() then
+				session.send({ t = "disrupt", id = obj:getID() }, true)
+			end
+
+			if not r[1] then
+				error(r[2], 0)
+			end
+
+			return unpack(r, 2)
+		end
+	end
+end
+
+session.on("disrupt", function(msg)
+	local obj = game.getObjectByID(msg.id)
+
+	-- No weapon argument: a breaker box answers the disruptor with a line for the shooter's screen only.
+	if obj and obj.DISRUPTABLE and obj.disrupt then
+		COOP.log.guard("disrupted by teammate", obj.disrupt, obj)
+	end
+end)
+
+-- Breaker boxes: power on/off is the host's. A replayed flip could fail its angle check on the other side
+-- (the copy stands a bit differently) and goons flip boxes back on only on the host, so the client's power
+-- drifted. The host sends every box's state; the client follows a difference it sees twice in a row (a flip of
+-- its own is still on its way to the host for the first one).
+--   boxes (unreliable, host -> client, every CAM_RATE): { l = { {id, powered}, ... } }
+local function breakerBoxes()
+	if sw.boxWorld ~= game.worldObject then
+		sw.boxWorld, sw.boxes, sw.boxMiss = game.worldObject, {}, {}
+
+		for _, o in ipairs(game.worldObject.objects or {}) do
+			if o.class == "breaker_box" and o.getID and o:getID() then
+				sw.boxes[#sw.boxes + 1] = o
+			end
+		end
+	end
+
+	return sw.boxes
+end
+
+local function sendBoxes()
+	local list = {}
+
+	for _, b in ipairs(breakerBoxes()) do
+		if b._isValid ~= false then
+			list[#list + 1] = { b:getID(), b.powered and true or false }
+		end
+	end
+
+	if #list > 0 then
+		session.send({ t = "boxes", l = list }, false)
+	end
+end
+
+session.on("boxes", function(msg)
+	if not isClient() then
+		return
+	end
+
+	breakerBoxes()
+
+	for _, s in ipairs(msg.l) do
+		local b = game.getObjectByID(s[1])
+
+		if b and b.class == "breaker_box" and not b.useless and not b.broken and (b.powered and true or false) ~= s[2] then
+			sw.boxMiss[s[1]] = (sw.boxMiss[s[1]] or 0) + 1
+
+			if sw.boxMiss[s[1]] >= 2 then
+				sw.boxMiss[s[1]] = nil
+				COOP.log.info("breaker box " .. tostring(s[1]) .. ": power " .. (s[2] and "on" or "off") .. " as on the host")
+				COOP.log.guard("breaker box power", s[2] and b.flipOn or b.flipOff, b)
+			end
+		else
+			sw.boxMiss[s[1]] = nil
+		end
+	end
+end)
+
 -- Walls (windows) ----------------------------------------------------------------------------------------
 -- Windows are wall tiles: breaking glass (shot, melee, vaulting through) swaps the tile's wall type
 -- (world.changeWall / changeWalls). Each side sends the tiles its own world changed; the other applies any
@@ -488,7 +615,18 @@ local function doorState(d)
 	return s
 end
 
-local function sendDoors(full)
+local function nearRemote(d)
+	local r2 = sw.DOOR_NEAR_RANGE ^ 2
+
+	for _, r in ipairs(P.api.remotes()) do
+		if (d.x - r.x) ^ 2 + (d.y - r.y) ^ 2 < r2 then
+			return true
+		end
+	end
+end
+
+-- full: every door; near: also the unchanged doors close to a joiner.
+local function sendDoors(full, near)
 	local list = {}
 
 	for _, d in ipairs(allDoors()) do
@@ -496,7 +634,8 @@ local function sendDoors(full)
 			local s = doorState(d)
 			local prev = sw.lastDoor[d]
 
-			if full or not prev or prev.a ~= s.a or prev.x ~= s.x or prev.y ~= s.y or prev.op ~= s.op or prev.lk ~= s.lk then
+			if full or not prev or prev.a ~= s.a or prev.x ~= s.x or prev.y ~= s.y or prev.op ~= s.op or prev.lk ~= s.lk
+				or (near and nearRemote(d)) then
 				sw.lastDoor[d] = s
 				s.id = d:getID()
 				list[#list + 1] = s
@@ -551,6 +690,14 @@ local function validDoor(d)
 	return d and d.body and not d.body:isDestroyed() and d._isValid ~= false
 end
 
+-- More than the lag of a door still swinging: about 20 degrees, or 12 units for a sliding door.
+local function doorsDiffer(a, b)
+	local da = math.abs((a.a or 0) - (b.a or 0)) % 628 -- hundredths of a radian, either way round
+
+	return a.op ~= b.op or a.lk ~= b.lk or math.min(da, 628 - da) > 35
+		or math.abs((a.x or 0) - (b.x or 0)) > 12 or math.abs((a.y or 0) - (b.y or 0)) > 12
+end
+
 session.on("doors", function(msg)
 	if not isClient() then
 		return
@@ -561,10 +708,24 @@ session.on("doors", function(msg)
 	for _, s in ipairs(msg.l) do
 		local d = game.getObjectByID(s.id)
 
-		-- A door this client just changed keeps its local state until the host has caught up.
+		-- A door this client just changed keeps its local state until the host has caught up - unless the host
+		-- keeps a different one: then the host's wins (doorsDiffer).
 		if validDoor(d) and (sw.localUntil[d] or 0) < now then
 			applyDoor(d, s)
 			sw.known[d] = s
+			sw.disagree[d] = nil
+		elseif validDoor(d) and doorsDiffer(doorState(d), s) then
+			sw.disagree[d] = sw.disagree[d] or now
+
+			if now - sw.disagree[d] > sw.HOST_WINS_AFTER then
+				sw.localUntil[d], sw.disagree[d] = nil, nil
+				sw.hostLock[d] = now + sw.HOST_LOCK
+				applyDoor(d, s)
+				sw.known[d] = s
+				COOP.log.info("door " .. tostring(s.id) .. ": the host's state differs from ours, following the host")
+			end
+		elseif validDoor(d) then
+			sw.disagree[d] = nil
 		end
 	end
 end)
@@ -582,7 +743,7 @@ local function sendLocalDoorChanges()
 	local now, r2, list = love.timer.getTime(), sw.LOCAL_DOOR_RANGE ^ 2, {}
 
 	for _, d in ipairs(allDoors()) do
-		if validDoor(d) and (d.x - p.x) ^ 2 + (d.y - p.y) ^ 2 < r2 then
+		if validDoor(d) and (d.x - p.x) ^ 2 + (d.y - p.y) ^ 2 < r2 and (sw.hostLock[d] or 0) < now then
 			local s, k = doorState(d), sw.known[d]
 
 			if not k then
@@ -643,7 +804,7 @@ G.game.save = function(...)
 				local carry = {}
 
 				if r.coopNet and not r.dead and pcall(r.saveInterLevelData, r, carry) then
-					COOP.net.players.joinerCarry[r.coopNet] = carry
+					COOP.net.players.joinerCarry[COOP.net.players.carryKey(r.coopNet)] = carry
 				end
 			end
 		end
@@ -681,6 +842,11 @@ if worldClass and worldClass.beginReset then
 end
 
 session.onState(function(state)
+	-- Nothing from the old session may play in the next one (a rejoin): cutscene or skip still pending.
+	if state == "offline" then
+		sw.pendingCs, sw.pendingCsPos, sw.pendingSkip = nil, nil, nil
+	end
+
 	-- The host left mid-level: its world is gone, so the client's copy is meaningless.
 	if state == "offline" and game.worldObject and G.game.quitToMainMenu and sw.wasClientInLevel then
 		sw.wasClientInLevel = false
@@ -738,18 +904,18 @@ do
 		end
 
 		-- Cutscene actions move "the player": here that is the client's own player, wherever it is. Started
-		-- far away, it walked across the map to the host's scene (the camera seemed stuck to the host). It
-		-- joins the host at the scene first.
+		-- far away, it walked across the map to the host's scene (the camera seemed stuck to the host). Only a
+		-- player that far away joins the host first, on the host's own spot: a spot next to it could be inside
+		-- a wall (players stuck in the map, softlock). Players don't collide with each other, so sharing it is fine.
 		local at = sw.pendingCsPos
+		local p = game.playerActor
 
 		sw.pendingCs, sw.pendingCsPos = nil, nil
 
-		if at and not game.playerActor.dead then
-			local p = game.playerActor
-
-			COOP.log.guard("join host at cutscene", function()
-				p:setPos(p:adjustSpawnPosition(at.x + COOP.players.api.SPAWN_OFFSET, at.y))
-			end)
+		if at and not p.dead and (p.x - at.x) ^ 2 + (p.y - at.y) ^ 2 > sw.CS_JOIN_DIST ^ 2 then
+			COOP.log.info(string.format("cutscene %s: far from the host (%d units), moved to it", tostring(id),
+				math.floor(math.sqrt((p.x - at.x) ^ 2 + (p.y - at.y) ^ 2))))
+			COOP.log.guard("join host at cutscene", p.setPos, p, at.x, at.y)
 		end
 
 		sw.applyingCutscene = true
@@ -969,6 +1135,17 @@ local function paceCutscenes()
 	setFrozen(text ~= nil)
 end
 
+-- The door, camera and breaker box lists are cached per world, but the world exists before its objects are in:
+-- a list built during a load stayed empty, and after any host reload no door or camera was synced again for
+-- that level (doors open on one screen, closed on the other). Built again once a load is done.
+local function dropObjectCaches()
+	sw.doorWorld, sw.camWorld, sw.boxWorld = nil, nil, nil
+end
+
+for _, event in ipairs({ game.EVENTS.FINISHED_LOAD, game.EVENTS.MAP_LOADED, game.EVENTS.RESET_FINISHED }) do
+	events:addFunctionReceiver({}, dropObjectCaches, event)
+end
+
 -- A new world (level change, reload, join): the cutscene flags described the old one. Both sides re-report.
 -- (Own receiver key: the game ignores a second receiver with the same key for one event.)
 events:addFunctionReceiver({}, function()
@@ -1029,7 +1206,7 @@ session.on("loadout", function(msg)
 	local r = P.api.actorFor(msg.n)
 
 	if session.isHost() and msg.data then
-		COOP.net.players.joinerCarry[msg.n] = msg.data -- the joiner's pick also counts for a reset
+		COOP.net.players.joinerCarry[COOP.net.players.carryKey(msg.n)] = msg.data -- the joiner's pick also counts for a reset
 	end
 
 	if r and not r.dead and msg.data then
@@ -1161,18 +1338,30 @@ function sw.tick(dt)
 	end
 
 	sw.fullTimer = sw.fullTimer - dt
+	sw.nearTimer = sw.nearTimer - dt
 
 	if sw.timer <= 0 then
 		sw.timer = sw.DOOR_RATE
 
-		local full = sw.fullTimer <= 0
+		local full, near = sw.fullTimer <= 0, sw.nearTimer <= 0
 
 		if full then
 			sw.fullTimer = sw.DOOR_FULL_EVERY
 		end
 
-		sendDoors(full)
+		if near then
+			sw.nearTimer = sw.DOOR_NEAR_EVERY
+		end
+
+		sendDoors(full, near)
 	end
 
 	sendCameras(dt)
+
+	sw.boxTimer = (sw.boxTimer or 0) - dt
+
+	if sw.boxTimer <= 0 then
+		sw.boxTimer = sw.CAM_RATE
+		sendBoxes()
+	end
 end

@@ -24,6 +24,7 @@ local snapshot = {
 	-- Seconds after the host's own load without the joiner's fingerprint: send the snapshot after all. Counted
 	-- from the host's load end: a slow host load also delays the preload message (sent, not yet flushed).
 	PRELOAD_TIMEOUT = 30,
+	STALE_LOAD = 90, -- seconds; a joiner load older than this is taken as lost
 }
 COOP.net.snapshot = snapshot
 
@@ -366,10 +367,28 @@ session.onState(function(state)
 	end
 end)
 
--- A joiner arriving while others play: only that joiner loads the world.
+-- A joiner arriving while others play: only that joiner loads the world. One that left is forgotten: a rejoin
+-- usually gets the same network ID, and leftovers (a preload it never finished, a checkpoint it no longer has)
+-- held its snapshot back for the 30 s preload timeout or reset it in place on a host F9 into a world it
+-- didn't have.
 session.onPlayer(function(event, n)
-	if event == "joined" and session.isHost() then
-		snapshot.pending[n] = true
+	if not session.isHost() then
+		return
+	end
+
+	snapshot.preloading[n], snapshot.prints[n], snapshot.sentAt[n], snapshot.checkpointOk[n] = nil, nil, nil, nil
+	snapshot.pending[n] = event == "joined" or nil
+end)
+
+-- A joiner leaving (or losing) the session starts clean on the next join: nothing held, queued or awaited
+-- from the old one.
+session.onState(function(state)
+	if state == "offline" and not session.isHost() then
+		snapshot.hostWaiting, snapshot.queued, snapshot.preloadSeq = false, nil, nil
+
+		if not snapshot.loading then -- a load still running finishes as usual
+			snapshot.autoContinue = false
+		end
 	end
 end)
 
@@ -547,6 +566,12 @@ local onPreload
 
 -- Joiner: a load on top of a running one errors (envLight); the newer world loads once this one is in.
 local function queueIfLoading(fn, msg)
+	-- A load that never reported back (its session ended mid-load) doesn't hold the next world forever.
+	if snapshot.loading and love.timer.getTime() - snapshot.loading > snapshot.STALE_LOAD then
+		COOP.log.info("net: the previous load never finished - loading the host's world anyway")
+		snapshot.loading = false
+	end
+
 	if snapshot.loading then
 		snapshot.queued = { fn = fn, msg = msg }
 		COOP.log.info("net: still loading - the host's newer world follows")

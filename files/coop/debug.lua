@@ -183,6 +183,11 @@ events:addFunctionReceiver(debug, function()
 	debug.loads = debug.loads + 1
 end, game.EVENTS.FINISHED_LOAD)
 
+-- A fresh map (new level, restart) ends in MAP_LOADED instead. Own receiver key (one per key and event).
+events:addFunctionReceiver({}, function()
+	debug.loads = debug.loads + 1
+end, game.EVENTS.MAP_LOADED)
+
 -- Shared UI game states that are open on this screen (weapon/ammo menus, hold states, overlays).
 function debug.activeUI()
 	local G = COOP.native.G

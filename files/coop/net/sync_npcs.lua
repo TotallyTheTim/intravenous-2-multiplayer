@@ -229,6 +229,28 @@ if goon then
 		return origFinish(self, ...)
 	end
 
+	-- The global alertness counters (combat state, action music) count each NPC under its alertnessID, and a
+	-- state change takes the old state's own ID off them. A puppet's alertnessID comes from the host while its
+	-- state stays local (no AI), so its death took "idle" off and left "combat" counted for good: the action
+	-- music never stopped on joiners after the last enemy died. Count the puppet under its state's ID first.
+	local origSetState = goon.setState
+
+	function goon.setState(self, ...)
+		local st = puppets() and self.state
+
+		if st and st.getAlertnessStateID then
+			local own = st:getAlertnessStateID()
+
+			if own ~= self.alertnessID then
+				self.prevAlertnessID, self.alertnessID = self.alertnessID, own
+				COOP.log.guard("puppet alertness", self.relayAlertness, self)
+				self.prevAlertnessID = own
+			end
+		end
+
+		return origSetState(self, ...)
+	end
+
 	local origUpdate = goon.update
 
 	function goon.update(self, dt, ...)
@@ -365,6 +387,55 @@ local function sits(npc, a2, lg)
 	return (a2 ~= nil and a2 == npc.sitIdleAnimation) or lg == false
 end
 
+-- Client: the alertness counters (combat state, action music) recounted from the puppets themselves. Any drift
+-- (a counter left up by a path goon.setState doesn't cover) is fixed and logged.
+function sn.checkAlertness()
+	local count, lists = {}, {}
+	local counted = {}
+
+	-- Players count too (their states have an alertness ID, "idle").
+	for _, list in ipairs({ game.worldObject:getNPCs(), P.api.all() }) do
+		for _, a in ipairs(list) do
+			counted[#counted + 1] = a
+		end
+	end
+
+	for _, npc in ipairs(counted) do
+		local id = npc.alertnessID
+
+		if id ~= nil then
+			count[id] = (count[id] or 0) + 1
+			lists[id] = lists[id] or {}
+			lists[id][#lists[id] + 1] = npc
+		end
+	end
+
+	local na, fixed = npcAlertnessStates, nil
+
+	for _, id in ipairs(na.STATE_LIST) do
+		if (na.npcStateCounter[id] or 0) ~= (count[id] or 0) then
+			fixed = (fixed and fixed .. ", " or "") .. string.format("%s: %d -> %d", tostring(id), na.npcStateCounter[id] or 0, count[id] or 0)
+			na.npcStateCounter[id] = count[id] or 0
+
+			local list = na.npcsByStateID[id]
+
+			for i = #list, 1, -1 do
+				list[i] = nil
+			end
+
+			for i, npc in ipairs(lists[id] or {}) do
+				list[i] = npc
+			end
+		end
+	end
+
+	if fixed then
+		COOP.log.info("npc resync: alertness counters " .. fixed)
+		na:updateHighestState()
+		na:addStateNotifier(na:getHighestState())
+	end
+end
+
 -- Client: compare every puppet with the digest. The 15 Hz targets then hold the host's pose again (applyTargets
 -- enforces it every frame); a puppet that stays wrong although its target is right shows up in the log again.
 session.on("nchk", function(msg)
@@ -397,6 +468,8 @@ session.on("nchk", function(msg)
 			sn.applying = false
 		end
 	end
+
+	sn.checkAlertness()
 
 	for _, h in ipairs(msg.l or {}) do
 		local npc = game.getObjectByID(h.id)

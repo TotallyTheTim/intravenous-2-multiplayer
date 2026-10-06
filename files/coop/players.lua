@@ -749,6 +749,9 @@ function playerActor._die(self, info)
 		COOP.revive.setBody(self, true)
 	end
 
+	-- Vanilla never has a dead player in a running level, so goons kept the body as their enemy and stayed
+	-- aggressive on it. Off their lists until revived (revive adds it back).
+	COOP.ai.onPlayerRemoved(self)
 	COOP.log.info("P" .. tostring(self.coopSlot or 1) .. " is down")
 
 	if self == game.playerActor then

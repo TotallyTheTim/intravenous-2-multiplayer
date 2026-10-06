@@ -15,7 +15,11 @@ local sp = {
 	timer = 0,
 	hpTimer = 0,
 	states = {}, -- latest ps per remote player (network ID -> msg)
-	joinerCarry = {}, -- host: each joiner's loadout (network ID -> carry), last pick or checkpoint
+	-- Host, by player key (session.playerKey: Steam ID, the same across rejoins): each joiner's loadout as of its
+	-- last pick, checkpoint or leaving, and as of the start of this level (what a restart gives back).
+	joinerCarry = {},
+	startCarry = {},
+	START_WINDOW = 10, -- level seconds after a new level's start in which a joiner's start loadout is taken
 	carries = {}, -- joiner: every player's loadout from the last snapshot (network ID -> carry)
 	awaiting = {}, -- host: joiners that haven't loaded the world they were sent yet (network ID -> true)
 	applying = false, -- true while applying host-authoritative damage/death on the client
@@ -657,7 +661,17 @@ local function applyHP(p, h)
 		-- Also a body left in its dead state while flagged alive (shown dead here, alive elsewhere).
 		COOP.log.guard("net revive", P.api.revive, p, h.x, h.y)
 	elseif not p.dead and p.health ~= h.hp then
+		local old = p.health
+
 		p.health = h.hp
+
+		-- Hits are the host's (local damage is ignored here): this screen's own player gets the hit flash and
+		-- the health bar's loss animation from the host's number.
+		if p == P[1] and h.hp < old then
+			playerActor.hurtEffectState:addIntensity(old - h.hp)
+		end
+
+		events:fire(playerActor.EVENTS.HEALTH_CHANGED, p, h.hp - old, old)
 	end
 
 	-- Max health can be cut by reviving (coop/revive.lua); the host's value is the real one.
@@ -709,9 +723,30 @@ end
 
 -- Local slots of remote players: network ID -> slot (2..4), stable while that player stays.
 sp.slots = {}
+sp.slotKeys = {}
+
+-- Host: the key a joiner's loadout is kept under.
+function sp.carryKey(n)
+	return session.playerKey(n) or n
+end
+
+local function saveCarry(p)
+	local carry = {}
+
+	if p and not p.dead and pcall(p.saveInterLevelData, p, carry) then
+		return carry
+	end
+end
 
 local function releaseSlot(n)
 	local slot = sp.slots[n]
+
+	-- Leaving mid-level: a rejoin gets this player its own loadout back, not the host's.
+	if session.isHost() and slot and sp.slotKeys[n] and not sp.awaiting[n] then
+		sp.joinerCarry[sp.slotKeys[n]] = saveCarry(P[slot]) or sp.joinerCarry[sp.slotKeys[n]]
+	end
+
+	sp.slotKeys[n] = nil
 
 	sp.slots[n] = nil
 	sp.states[n] = nil
@@ -733,6 +768,7 @@ local function syncSlots()
 			for slot = 2, 4 do
 				if not COOP.sources[slot] and not P[slot] then
 					sp.slots[n] = slot
+					sp.slotKeys[n] = session.isHost() and sp.carryKey(n) or nil -- still known once the roster forgot n
 					COOP.input.attach(slot, sp.source(n))
 
 					break
@@ -773,7 +809,69 @@ function sp.spawnCarry(slot)
 	if session.isClient() and n then
 		return sp.carries[n]
 	elseif session.isHost() and n then
-		return sp.joinerCarry[n] -- that joiner's own loadout (last pick or checkpoint), nil before the first
+		return sp.joinerCarry[sp.carryKey(n)] -- that joiner's own loadout, nil before the first (host's then)
+	end
+end
+
+-- Host: level start loadouts, like the game's own levelStartData for the host's player. A new level starts each
+-- joiner with what it carried out of the last one; restarting the level gives back what it had at its start
+-- (it kept its mid-level loadout and health, or got the host's). A joiner without one (joined mid-level) gets
+-- the host's start loadout, as the host's own player does.
+local function levelStartCarries(mapID, restart)
+	local lsd = COOP.native.G.game.levelStartData
+
+	if restart and lsd and lsd.mapID == mapID then
+		for _, n in ipairs(session.peerIds()) do
+			local key = sp.carryKey(n)
+
+			sp.joinerCarry[key] = sp.startCarry[key] or lsd.playerData
+		end
+
+		COOP.log.info("level restart: joiners get their level start loadouts")
+
+		return
+	end
+
+	-- A new level: everyone carries in what they have now. The start loadout itself is taken once the level is
+	-- built (sp.tick), like the game's levelStartData: the new level can change it (max health).
+	sp.startCarry, sp.startOpen = {}, true
+
+	for _, r in ipairs(P.api.remotes()) do
+		local carry = r.coopNet and saveCarry(r)
+
+		if carry then
+			sp.joinerCarry[sp.carryKey(r.coopNet)] = carry
+		end
+	end
+end
+
+-- Host: each joiner's start loadout, from its player's first moments in a new level.
+local function takeStartCarries()
+	if (game.levelTime or 0) > sp.START_WINDOW then
+		sp.startOpen = false
+
+		return
+	end
+
+	for _, r in ipairs(P.api.remotes()) do
+		local key = r.coopNet and sp.carryKey(r.coopNet)
+
+		if key and not sp.startCarry[key] and not sp.awaiting[r.coopNet] then
+			sp.startCarry[key] = saveCarry(r)
+		end
+	end
+end
+
+do
+	local game_ = COOP.native.G.game
+	local origLoadMap = game_.loadMap
+
+	game_.loadMap = function(mapID, restart, ...)
+		if session.isHost() and session.ready() then
+			COOP.log.guard("level start loadouts", levelStartCarries, mapID, restart)
+		end
+
+		return origLoadMap(mapID, restart, ...)
 	end
 end
 
@@ -795,6 +893,10 @@ function sp.tick(dt)
 
 	sendWeapon()
 	sendInventory()
+
+	if session.isHost() and sp.startOpen and not COOP.native.G.loadingScreen:isActive() then
+		takeStartCarries()
+	end
 
 	if session.isHost() then
 		sp.hpTimer = sp.hpTimer - dt

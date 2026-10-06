@@ -19,7 +19,7 @@ out = dist / "coop"
 shutil.copytree(root / "files", out / "files", ignore=shutil.ignore_patterns("agent"))
 (out / "files" / "main.lua").write_text(release_main, encoding="utf-8")
 shutil.copy(root / "metadata", out / "metadata")
-(out / "README.txt").write_text((root / "README.txt").read_text(encoding="utf-8").replace("{{VERSION}}", version), encoding="utf-8")
+(out / "README.md").write_text((root / "README.md").read_text(encoding="utf-8").replace("{{VERSION}}", version), encoding="utf-8")
 
 zip_path = shutil.make_archive(str(dist / f"IV2-Coop-{version}"), "zip", dist, "coop")
 print(zip_path)

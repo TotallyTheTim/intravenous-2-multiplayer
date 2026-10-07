@@ -256,6 +256,27 @@ session.on("revend", function(msg)
 	end
 end)
 
+-- Is someone reviving this screen's own player right now? (coop/spectate.lua: the camera goes to the body.)
+function rv.beingRevived()
+	local me = P[1]
+
+	if not me or not me.dead then
+		return false
+	end
+
+	if session.isClient() then
+		return ui.clientTarget == session.myId() and ui.clientUntil ~= nil and love.timer.getTime() < ui.clientUntil
+	end
+
+	for _, job in pairs(rv.active) do
+		if job.target == me then
+			return true
+		end
+	end
+
+	return false
+end
+
 -- Progress of a revive running on the host, drawn on that body here too.
 session.on("rev", function(msg)
 	if session.isClient() then

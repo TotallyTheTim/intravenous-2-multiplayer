@@ -273,7 +273,25 @@ function players.applyRecord(p, rec)
 
 	data.dead, data.state, data.avatar = false, nil, nil
 	data.id = p.id -- each slot keeps its own object ID (nil here left the joiner's own player without one: goon crash)
-	context.run(p, CONTROLLER, p.reset, p, data)
+
+	-- A record comes from the host: its health may be lower than now, which a joiner otherwise only takes from the
+	-- host's health stream (coop/net/sync_players.lua blocks local drops). A reloaded joiner came back at full health.
+	local sync = COOP.net.players
+	local was = sync and sync.applying
+
+	if sync then
+		sync.applying = true
+	end
+
+	local ok, err = pcall(context.run, p, CONTROLLER, p.reset, p, data)
+
+	if sync then
+		sync.applying = was
+	end
+
+	if not ok then
+		error(err, 0)
+	end
 	p.dead = false
 
 	if p.state and p.state.DEAD then
@@ -509,6 +527,12 @@ local SYSTEM_COMMANDS = {
 -- While a teammate who took over is alive, P1's keys must not steer them. Once everyone is down (game
 -- over) the keys belong to the game again: R on the death screen resets.
 local function blockForSurvivor()
+	-- Online: this screen's player is down while a teammate is up (spectating). R on the death screen would reset
+	-- everyone's level mid-game, and other keys would drive the corpse.
+	if COOP.net.session.role and P[1] and P[1].dead and P[1] == game.playerActor then
+		return #players.alive() > 0
+	end
+
 	return players.survivorSource() ~= nil and not game.playerActor.dead
 end
 
@@ -527,7 +551,11 @@ for _, name in ipairs({ "handleMouseClick", "handleMouseRelease" }) do
 		if self == game.playerActor and blockForSurvivor() and not context.inSwap() then
 			-- ponytail: mouse only; a pad player on their own screen can't cycle yet
 			if name == "handleMouseClick" and P[1] and P[1].dead then
-				players.spectateNext()
+				if COOP.net.session.role and COOP.spectate then
+					COOP.spectate.next()
+				else
+					players.spectateNext()
+				end
 			end
 
 			return nil
@@ -864,14 +892,17 @@ function playerActor._die(self, info)
 	COOP.ai.onPlayerRemoved(self)
 	COOP.log.info("P" .. tostring(self.coopSlot or 1) .. " is down")
 
-	if self == game.playerActor then
-		if self == P[1] then
-			self:purgeWeaponUI()
-		end
-
-		-- hurt-effect desaturation, aim and slow-mo would otherwise keep tracking the corpse
-		setPrimary(survivor)
-		COOP.log.info("camera/HUD now follow P" .. tostring(survivor.coopSlot or 1))
+	-- This screen's own player: it stays game.playerActor (HUD, aim, prompts, keys stay its own); the camera, vision
+	-- and sound follow a teammate instead (coop/spectate.lua). Handing game.playerActor to the teammate broke too
+	-- much. What used to keep tracking the corpse is cleared here: hurt desaturation, slow motion, aim line.
+	if self == P[1] and self == game.playerActor then
+		self:purgeWeaponUI()
+		COOP.log.guard("down: screen effects", function()
+			playerActor.hurtEffectState:resetIntensity()
+			playerActor.sloMo:disable()
+			playerActor.aimLineRenderer:hide()
+		end)
+		COOP.log.info("spectating while down")
 	end
 end
 

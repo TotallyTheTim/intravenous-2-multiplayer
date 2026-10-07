@@ -534,8 +534,11 @@ function pointer.drawOwnStatus()
 	end
 
 	local status, frac, out = bleedStatus(me)
+	local spec = COOP.spectate
+	local watching = spec and spec.label()
+	local tip = spec and spec.canSwitch()
 
-	if not status then
+	if not status and not watching and not tip then
 		return
 	end
 
@@ -545,21 +548,40 @@ function pointer.drawOwnStatus()
 
 	font = ok and font or G.fonts.get(pointer.FONT)
 
-	local t = textObject(font, status)
+	local small = G.fonts.get(pointer.FONT)
 	local w = g.getDimensions()
-	local x, y = math.floor((w - font:getWidth(status)) / 2), math.floor(g.getHeight() * 0.18)
-	local glow = out and 1 or pulse(me, frac)
+	local y = math.floor(g.getHeight() * 0.18)
 
-	g.setColorRaw(0, 0, 0, 0.8)
-	g.draw(t, x + 2, y + 2)
+	-- one centred line with a drop shadow
+	local function line(f, text, r, gr, b)
+		local t = textObject(f, text)
+		local x = math.floor((w - f:getWidth(text)) / 2)
 
-	if out then
-		g.setColorRaw(0.7, 0.7, 0.7, 1)
-	else
-		g.setColorRaw(0.8 + 0.2 * glow, 0.13 + 0.3 * glow, 0.13 + 0.3 * glow, 1)
+		g.setColorRaw(0, 0, 0, 0.8)
+		g.draw(t, x + 2, y + 2)
+		g.setColorRaw(r, gr, b, 1)
+		g.draw(t, x, y)
+		y = y + f:getHeight() + 4
 	end
 
-	g.draw(t, x, y)
+	if status then
+		local glow = out and 1 or pulse(me, frac)
+
+		if out then
+			line(font, status, 0.7, 0.7, 0.7)
+		else
+			line(font, status, 0.8 + 0.2 * glow, 0.13 + 0.3 * glow, 0.13 + 0.3 * glow)
+		end
+	end
+
+	-- Spectating (coop/spectate.lua): whom, and how to switch - only when there is someone to switch to.
+	if watching then
+		line(font, "Spectating " .. watching, 0.82, 0.78, 0.68)
+	end
+
+	if tip then
+		line(small, "[Left click] next player", 0.6, 0.6, 0.6)
+	end
 end
 
 function pointer.drawBar()

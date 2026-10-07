@@ -892,6 +892,28 @@ local function levelStartCarries(mapID, restart)
 	-- built (sp.tick), like the game's levelStartData: the new level can change it (max health).
 	sp.startCarry, sp.startOpen = {}, true
 
+	-- Unless the level switches character (Sean -> Steve: Mob Corporate Front starts Steve with a VP9). The game
+	-- gives the host's player that character's start gear; joiners carried their old loadout in, plus more
+	-- (2026-10-07). An empty plan spawns them with the host's start loadout instead.
+	local maps = COOP.native.G.maps
+	local function playerType(id)
+		local ok, d = pcall(maps.getData, maps, id)
+
+		return ok and type(d) == "table" and d.playerType or nil
+	end
+
+	local from, to = game.worldObject and playerType(game.worldObject.mapID), playerType(mapID)
+
+	if from and to and from ~= to then
+		for key in pairs(present) do
+			sp.plans[key] = {}
+		end
+
+		COOP.log.info(string.format("new level switches character (%s -> %s): joiners start with the host's loadout", from, to))
+
+		return
+	end
+
 	for _, r in ipairs(P.api.remotes()) do
 		local carry = r.coopNet and saveCarry(r)
 
@@ -1106,5 +1128,82 @@ do
 				class.addMagazine = addMagazine
 			end
 		end
+	end
+end
+
+-- Ammo picked up by someone without a gun for it goes to a teammate who has one (2026-10-07, Sean's apartment
+-- part 2: the host took the pistol, the joiner its loaded magazine, and the host could never reload). Every
+-- pickup of loose ammo (a loaded magazine, an ammo box) ends in giveAmmo. Both machines run the same pickup,
+-- so the teammate is chosen by network ID (the same everywhere): the lowest one carrying a gun for that ammo.
+do
+	local function usesAmmo(p, id)
+		for _, w in ipairs(p.weapons or {}) do
+			if w.ammoType == id then
+				return true
+			end
+		end
+
+		return false
+	end
+
+	-- Only for pickups: giveAmmo also restores loadouts (spawns, reloads, level starts), maybe before the gun is in.
+	local function pickupPath(owner, name)
+		local orig = owner and owner[name]
+
+		if type(orig) == "function" then
+			owner[name] = function(...)
+				local was = sp.ammoPickup
+
+				sp.ammoPickup = true
+
+				local r = { pcall(orig, ...) }
+
+				sp.ammoPickup = was
+
+				if not r[1] then
+					error(r[2], 0)
+				end
+
+				return unpack(r, 2)
+			end
+		end
+	end
+
+	local objs = COOP.native.G.objects.registeredByID
+
+	pickupPath(objs.dropped_mag, "pickUpAmmo") -- a loaded magazine on the floor
+	pickupPath(objs.ammo_pickup and objs.ammo_pickup.interactionList and objs.ammo_pickup.interactionList[1], "interact") -- an ammo box
+
+	local origGiveAmmo = playerActor.giveAmmo
+
+	function playerActor.giveAmmo(self, id, amount, ...)
+		if sp.ammoPickup and id and session.ready() and P.api.isCoopPlayer(self) and not self.coopRoutingAmmo and not usesAmmo(self, id) then
+			local best, bestN
+
+			for _, p in ipairs(P.api.all()) do
+				local n = P.api.netId(p)
+
+				if p ~= self and not p.dead and n and usesAmmo(p, id) and (not bestN or n < bestN) then
+					best, bestN = p, n
+				end
+			end
+
+			if best then
+				COOP.log.info(string.format("%s ammo goes to P%d, who has a gun for it", tostring(id), bestN))
+				best.coopRoutingAmmo = true
+
+				local r = { pcall(origGiveAmmo, best, id, amount, ...) }
+
+				best.coopRoutingAmmo = nil
+
+				if not r[1] then
+					error(r[2], 0)
+				end
+
+				return unpack(r, 2)
+			end
+		end
+
+		return origGiveAmmo(self, id, amount, ...)
 	end
 end

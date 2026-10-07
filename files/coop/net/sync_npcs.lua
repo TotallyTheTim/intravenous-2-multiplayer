@@ -205,6 +205,11 @@ local function applyTargets(dt)
 
 					npc.avatar:setSectionState(playerAvatar.SECTIONS.LEGS, not s.unc)
 				end)
+
+				-- The body's Carry / Finish off: the host's knockout puts the goon in its choked state, which makes
+				-- the body interactable (INTERACT). A puppet never ran that, so joiners got no option on a knocked-out
+				-- goon (2026-10-07). Their choice still reaches the host as "int" (coop/net/sync_world.lua).
+				COOP.log.guard("npc body interaction", npc.updateBodyInteractionState, npc, s.unc and true or false)
 			end
 
 			-- Alertness feeds the global counters behind combat state and music (npcAlertnessStates).

@@ -165,16 +165,27 @@ session.on("dact", function(msg)
 		return
 	end
 
+	local done
+
 	context.run(r, inputService.INPUT_TYPES.KEYBOARD, function()
 		local can = ({ interactDoor = door.getCanOpen, unlockDoor = door.getCanUnlockDoor,
 			lockpickDoor = door.getCanLockpick, beginDoorBash = door.getCanBash })[msg.m]
 
-		if not can or can(door, r) then
+		-- interactDoor on a locked door is the "it's locked" try that story objectives wait for: always replayed.
+		if not can or can(door, r) or msg.m == "interactDoor" then
 			door[msg.m](door, r)
+			done = true
 		elseif COOP.DEBUG then
 			COOP.log.info("dact " .. msg.id .. " " .. msg.m .. ": not possible here")
 		end
 	end)
+
+	-- Objectives count interactions of this machine's own player only (OBJECT_INTERACTED), like the "int"
+	-- replays above: a joiner trying a locked door with the door key moved only its own quest on ("get the key")
+	-- and the host could never pick that key up (2026-10-07). Fired as this machine's player, outside the swap.
+	if done and game.playerActor and msg.m ~= "beginDoorBash" then
+		events:fire(objectSelector.EVENTS.OBJECT_INTERACTED, door, game.playerActor)
+	end
 end)
 
 session.on("int", function(msg)

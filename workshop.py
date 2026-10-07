@@ -38,6 +38,8 @@ for extra in ("metadata", "README.md"):
 meta = json.loads((root / "metadata").read_text(encoding="utf-8"))
 upload = "--upload" in sys.argv
 note = next((a for a in sys.argv[1:] if a != "--upload"), "")
+# The VDF writer doesn't escape: a double quote in the note broke SteamCMD's parse (failed upload, 2026-10-07).
+note = note.replace('"', "'")
 
 def q(s):
     return '"' + str(s).replace("\\", "\\\\").replace('"', '\\"') + '"'

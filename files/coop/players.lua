@@ -389,8 +389,10 @@ end
 -- They stay hidden and out of the HUD controller, so showing the HUD later can't bring them back.
 local origAddHUD = game.addHUDElement
 
+-- A swap into this screen's own player (applyRecord after a reload or rejoin) builds its real HUD: kept. Hiding
+-- it there left the joiner without health bar and weapon panel until the next cutscene (0.4.9).
 function game.addHUDElement(el, ...)
-	if context.inSwap() then
+	if context.inSwap() and game.playerActor ~= context.screenPlayer() then
 		COOP.log.guard("hide other's hud", el.hide, el)
 
 		return

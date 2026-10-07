@@ -3,7 +3,7 @@
 -- here and shares state through the COOP global (mod files share one env table).
 
 COOP = {
-	VERSION = "0.4.9",
+	VERSION = "0.4.10",
 	WORKSHOP_ID = "3814521793",
 	DEBUG = true, -- test build: agent bridge, overlay, F6/F7/F11 helpers, localhost menu (package.py sets false)
 	players = {},      -- slot -> playerActor; slot 1 is always the game's own player
@@ -74,6 +74,9 @@ table.insert(COOP.frameFns, COOP.net.npcs.tick)
 table.insert(COOP.frameFns, COOP.net.world.tick)
 table.insert(COOP.frameFns, COOP.net.dialogue.tick)
 table.insert(COOP.frameFns, COOP.revive.tick)
+table.insert(COOP.frameFns, function()
+	COOP.log.guard("outline", COOP.pointer.tick)
+end)
 table.insert(COOP.frameFns, COOP.agent.tick)
 
 COOP.log.info("---- co-op " .. COOP.VERSION .. " started, steam " .. (COOP.net.steam.available and ("ok as " .. COOP.net.steam.myName()) or ("unavailable: " .. tostring(COOP.net.steam.error))))

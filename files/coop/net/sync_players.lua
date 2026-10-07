@@ -15,10 +15,17 @@ local sp = {
 	timer = 0,
 	hpTimer = 0,
 	states = {}, -- latest ps per remote player (network ID -> msg)
-	-- Host, by player key (session.playerKey: Steam ID, the same across rejoins): each joiner's loadout as of its
-	-- last pick, checkpoint or leaving, and as of the start of this level (what a restart gives back).
-	joinerCarry = {},
+	-- Host, by player key (session.playerKey: Steam ID, the same across rejoins):
+	--   records: each joiner's whole player (actor save: spot, health, loadout, keys, down) as of the last save.
+	--            Kept in the save file under "coop" too, so a reload gives every joiner its own player back.
+	--   plans:   how each joiner's player comes back the next time it spawns here: { rec = record } (reload,
+	--            quickload, rejoin), { carry = loadout } (new level, restart) or nil (a new player: level spawn,
+	--            nothing in hand, full health).
+	--   startCarry: each joiner's loadout as of the start of this level (what a restart gives back).
+	records = {},
+	plans = {},
 	startCarry = {},
+	SAVE_VERSION = 1,
 	START_WINDOW = 10, -- level seconds after a new level's start in which a joiner's start loadout is taken
 	carries = {}, -- joiner: every player's loadout from the last snapshot (network ID -> carry)
 	awaiting = {}, -- host: joiners that haven't loaded the world they were sent yet (network ID -> true)
@@ -738,12 +745,28 @@ local function saveCarry(p)
 	end
 end
 
+-- Host: a player as a record, or nil when it can't be stored (anything the save file couldn't hold).
+function sp.recordOf(p)
+	local ok, data = pcall(context.run, p, CONTROLLER, p.save, p)
+	local rec = ok and data and { data = data, dead = p.dead and true or false }
+
+	if rec and pcall(COOP.native.bitser.dumps, rec) then
+		return rec
+	end
+
+	COOP.log.info("player record not storable: " .. tostring(ok and "bad data" or data))
+end
+
 local function releaseSlot(n)
 	local slot = sp.slots[n]
 
-	-- Leaving mid-level: a rejoin gets this player its own loadout back, not the host's.
-	if session.isHost() and slot and sp.slotKeys[n] and not sp.awaiting[n] then
-		sp.joinerCarry[sp.slotKeys[n]] = saveCarry(P[slot]) or sp.joinerCarry[sp.slotKeys[n]]
+	-- Leaving mid-level: a rejoin in this level gets this player back as it left (spot, health, loadout, down).
+	if session.isHost() and slot and sp.slotKeys[n] and not sp.awaiting[n] and P[slot] then
+		local rec = sp.recordOf(P[slot])
+
+		if rec then
+			sp.plans[sp.slotKeys[n]] = { rec = rec }
+		end
 	end
 
 	sp.slotKeys[n] = nil
@@ -803,13 +826,15 @@ session.onState(function(state)
 end)
 
 -- Host P1's loadout for the avatar the client spawns (sent with the snapshot).
-function sp.spawnCarry(slot)
+-- How the player in this slot spawns: { carry }, { rec } or { new = true } (host); a joiner spawns its
+-- teammates with the loadouts the host sent ({ carry }, nil: the host's player's).
+function sp.spawnPlan(slot)
 	local n = COOP.sources[slot] and COOP.sources[slot].netId
 
 	if session.isClient() and n then
-		return sp.carries[n]
+		return sp.carries[n] and { carry = sp.carries[n] }
 	elseif session.isHost() and n then
-		return sp.joinerCarry[sp.carryKey(n)] -- that joiner's own loadout, nil before the first (host's then)
+		return sp.plans[sp.carryKey(n)] or { new = true }
 	end
 end
 
@@ -820,11 +845,18 @@ end
 local function levelStartCarries(mapID, restart)
 	local lsd = COOP.native.G.game.levelStartData
 
-	if restart and lsd and lsd.mapID == mapID then
-		for _, n in ipairs(session.peerIds()) do
-			local key = sp.carryKey(n)
+	local present = {}
 
-			sp.joinerCarry[key] = sp.startCarry[key] or lsd.playerData
+	for _, n in ipairs(session.peerIds()) do
+		present[sp.carryKey(n)] = n
+	end
+
+	-- Whoever isn't here is a new player in the next level.
+	sp.plans = {}
+
+	if restart and lsd and lsd.mapID == mapID then
+		for key in pairs(present) do
+			sp.plans[key] = { carry = sp.startCarry[key] or lsd.playerData }
 		end
 
 		COOP.log.info("level restart: joiners get their level start loadouts")
@@ -840,7 +872,7 @@ local function levelStartCarries(mapID, restart)
 		local carry = r.coopNet and saveCarry(r)
 
 		if carry then
-			sp.joinerCarry[sp.carryKey(r.coopNet)] = carry
+			sp.plans[sp.carryKey(r.coopNet)] = { carry = carry }
 		end
 	end
 end
@@ -874,6 +906,88 @@ do
 		return origLoadMap(mapID, restart, ...)
 	end
 end
+
+-- Host, saving: every joiner present becomes a record (absent ones keep theirs), and the records go into the save
+-- under "coop". The game reads only the fields it knows from a save, so without the mod that key is ignored (the
+-- joiners just aren't there) and the next vanilla save drops it.
+function sp.takeRecords()
+	for _, r in ipairs(P.api.remotes()) do
+		local rec = r.coopNet and not sp.awaiting[r.coopNet] and sp.recordOf(r)
+
+		if rec then
+			sp.records[sp.carryKey(r.coopNet)] = rec
+		end
+	end
+end
+
+local hooks = COOP.native.G.hook
+
+if hooks and hooks.add then
+	hooks.add("saveGame", "coop_players", function(data)
+		if session.isHost() and session.ready() and type(data) == "table" then
+			local coop = { v = sp.SAVE_VERSION, players = sp.records, start = sp.startCarry }
+
+			-- Never cost a save: data the file can't hold stays out.
+			if pcall(COOP.native.bitser.dumps, coop) then
+				data.coop = coop
+			end
+		end
+
+		return data
+	end)
+else
+	COOP.log.error("save hook not found; joiners are not kept in saves")
+end
+
+-- Host, loading a save: its records are every joiner's player (none: new players). Joiners' own loads also end in
+-- FINISHED_LOAD; those are not the host's save.
+local function onSaveLoaded()
+	if not session.isHost() or COOP.net.snapshot.loading then
+		return
+	end
+
+	local coop = COOP.native.G.game.saveData and COOP.native.G.game.saveData.coop
+	local ok = type(coop) == "table" and coop.v == sp.SAVE_VERSION and type(coop.players) == "table"
+
+	sp.records = ok and coop.players or {}
+	sp.startCarry = ok and type(coop.start) == "table" and coop.start or {}
+	sp.plans = {}
+
+	for key, rec in pairs(sp.records) do
+		sp.plans[key] = { rec = rec }
+	end
+
+	local count = 0
+
+	for _ in pairs(sp.records) do
+		count = count + 1
+	end
+
+	COOP.log.info(string.format("save loaded: %d joiner(s) kept in it", count))
+end
+
+events:addFunctionReceiver({}, function()
+	COOP.log.guard("joiner records", onSaveLoaded)
+end, game.EVENTS.FINISHED_LOAD)
+
+-- Host, quickload / reset to the last save: everyone comes back as that save had them. A joiner that save doesn't
+-- hold (joined after it) was already playing here, so it isn't a new player: its level start loadout, else the
+-- host's ({} plan). Everyone is usually down at R, so its current loadout can't be read.
+events:addFunctionReceiver({}, function()
+	if session.isHost() then
+		sp.plans = {}
+
+		for _, n in ipairs(session.peerIds()) do
+			local key = sp.carryKey(n)
+
+			sp.plans[key] = sp.startCarry[key] and { carry = sp.startCarry[key] } or {}
+		end
+
+		for key, rec in pairs(sp.records) do
+			sp.plans[key] = { rec = rec }
+		end
+	end
+end, game.EVENTS.RESET_STARTED)
 
 function sp.tick(dt)
 	if not sp.online() then

@@ -138,6 +138,13 @@ local function buildFor(d, r)
 	local pd = COOP.context.run(r, nil, r.save, r)
 
 	pd.id = "player"
+
+	-- A downed player loads standing (a save's player in its dead state is game over); the host's health stream
+	-- puts it down again right after, as a teammate's quiet death.
+	if pd.dead or r.dead then
+		pd.dead, pd.state, pd.avatar = false, nil, nil
+	end
+
 	d.world.player = pd
 
 	return G.love.data.compress("string", "lz4", bitser.dumps(d), 9)
@@ -182,7 +189,8 @@ function snapshot.send(targets)
 			snapshot.sentAt[n] = love.timer.getTime()
 			snapshot.checkpointOk[n] = false -- the host's live world, not its last save
 			-- csid: a client joining mid-cutscene (level intro) plays it too; it missed the "cs" message.
-			session.send({ t = "snapshot", data = data, carries = carries, cs = cs ~= nil, csid = cs and cs.configID }, true, n)
+			session.send({ t = "snapshot", data = data, carries = carries, cs = cs ~= nil, csid = cs and cs.configID,
+				menu = snapshot.wantsLoadoutMenu(r) }, true, n)
 			-- Until that joiner reports it loaded this world, its state updates describe the old one.
 			sp.awaiting[n] = true
 			sp.states[n] = nil
@@ -191,6 +199,15 @@ function snapshot.send(targets)
 			COOP.log.error("snapshot for player " .. n .. ": " .. tostring(data))
 		end
 	end
+end
+
+-- Host: a new player (nothing in hand) gets the loadout screen when someone already picked a loadout in this
+-- level: the others are running custom loadouts. world.savedLoadout is the pick, kept in saves too (the level's
+-- intro cutscene opens the menu; getLoadoutOnLevelStart stays nil in such levels).
+function snapshot.wantsLoadoutMenu(r)
+	local w = game.worldObject
+
+	return r ~= nil and r.coopNew == true and w ~= nil and (w.savedLoadout ~= nil or COOP.net.world.pickedIn == w)
 end
 
 -- Pending snapshots: network ID -> true. A new joiner needs only its own; a reset or new level, everyone's.
@@ -252,7 +269,12 @@ function snapshot.resolvePreloads()
 
 			if theirs == snapshot.hostPrint then
 				snapshot.pending[n] = nil
-				session.send({ t = "preloadok", seq = seq, carries = allCarries() }, true, n)
+
+				-- That joiner becomes exactly what the host made of it: the save had only the host's player.
+				local r = COOP.players.api.actorFor(n)
+
+				session.send({ t = "preloadok", seq = seq, carries = allCarries(), rec = r and COOP.net.players.recordOf(r),
+					menu = snapshot.wantsLoadoutMenu(r) }, true, n)
 				COOP.log.info("net: player " .. n .. " loaded the save alongside the host")
 			else
 				COOP.log.info(string.format("net: player %d's world differs (%s vs %s): sending the host's", n, theirs, snapshot.hostPrint))
@@ -652,7 +674,7 @@ session.on("preloadok", function(msg)
 	for n, carry in pairs(COOP.net.players.carries) do
 		local p = COOP.players.api.actorFor(tonumber(n) or n)
 
-		if p and not p.dead then
+		if p and not p.dead and not (msg.rec and p == COOP.players[1]) then
 			COOP.context.run(p, nil, function()
 				p:removeWeapons()
 				p:clearAmmo()
@@ -660,6 +682,20 @@ session.on("preloadok", function(msg)
 			end)
 		end
 	end
+
+	-- Our own player: spot, health, loadout and keys as the host has it (down follows in the health stream).
+	if msg.rec and COOP.players[1] then
+		local p = COOP.players[1]
+
+		COOP.log.guard("own player from host", COOP.players.api.applyRecord, p, msg.rec)
+
+		-- The reset checkpoint (F9 in place) still held the save's player, the host's: it takes ours.
+		if game.worldObject then
+			game.worldObject.playerSaveData = COOP.context.run(p, nil, p.save, p)
+		end
+	end
+
+	COOP.net.players.menuPending = msg.menu and true or nil
 end)
 
 local function onSnapshot(msg)
@@ -670,6 +706,7 @@ local function onSnapshot(msg)
 	local fs = G.love.filesystem
 
 	COOP.net.players.carries = msg.carries or {}
+	COOP.net.players.menuPending = msg.menu and true or nil
 	COOP.net.world.remoteCs = msg.cs and true or false
 	COOP.net.world.localCs = false
 	COOP.net.world.pendingCs, COOP.net.world.pendingCsPos = msg.csid, nil -- starts once this world is loaded

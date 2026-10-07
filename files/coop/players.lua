@@ -214,23 +214,124 @@ function players.spawn(slot)
 	p2.coopNet = COOP.sources[slot] and COOP.sources[slot].netId -- remote player: its network ID
 	P[slot] = p2
 
-	-- Same loadout: the game's own between-level carry-over data (weapons, ammo, gear).
-	local carry = COOP.net.players and COOP.net.players.spawnCarry(slot)
+	-- carry: the game's own between-level carry-over data (weapons, ammo, gear); rec: that player as it was saved
+	-- or left; new: a player this level has never seen, at the level spawn with nothing in hand.
+	local plan = COOP.net.players and COOP.net.players.spawnPlan(slot) or {}
+	local carry = plan.carry
 
-	if not carry then
+	if not carry and not plan.new then
 		carry = {}
 		COOP.log.guard("save loadout", p1.saveInterLevelData, p1, carry)
 	end
+
 	context.run(p2, CONTROLLER, function()
-		p2:loadInterLevelData(carry)
+		if carry then
+			p2:loadInterLevelData(carry)
+		elseif plan.new then
+			p2:removeWeapons()
+			p2:clearAmmo()
+			p2:positionOnSpawn()
+		end
+
 		-- A new actor starts with every skill at level 1 (slower, noisier); P1 reads the campaign's skills.
 		-- Without this each side's copy of the other player moved slower than the real one (rubber-banding).
 		p2:updateSkillReferences()
 		p2:setInputState(true)
+
+		if plan.new then
+			p2.health = p2.maxHealth or p2.health
+		end
 	end)
 
+	p2.coopNew = plan.new or nil
+
+	players.spawning = true
+
+	if plan.rec then
+		COOP.log.guard("restore player", players.applyRecord, p2, plan.rec)
+	end
+
+	COOP.log.guard("team keys", players.shareKeys, p2)
+	players.spawning = false
 	COOP.ai.onPlayerAdded(p2)
-	COOP.log.info(string.format("P%d spawned at %d,%d with %d weapons", slot, p2.x, p2.y, #p2.weapons))
+	COOP.log.info(string.format("P%d spawned at %d,%d with %d weapons%s", slot, p2.x, p2.y, #p2.weapons,
+		plan.rec and (plan.rec.dead and " (saved, down)" or " (saved)") or plan.new and " (new player)" or ""))
+
+	if plan.rec and plan.rec.dead then
+		COOP.log.guard("saved down", p2._die, p2, {})
+	end
+end
+
+-- A player back as recorded (coop/net/sync_players.lua): its own spot, health, loadout, keys. Loaded standing,
+-- through the same reset as a revive; a record of a downed player is put down again by the caller.
+function players.applyRecord(p, rec)
+	local data = {}
+
+	for k, v in pairs(rec.data) do
+		data[k] = v
+	end
+
+	data.dead, data.state, data.avatar = false, nil, nil
+	data.id = p.id -- each slot keeps its own object ID (nil here left the joiner's own player without one: goon crash)
+	context.run(p, CONTROLLER, p.reset, p, data)
+	p.dead = false
+
+	if p.state and p.state.DEAD then
+		p:setState(p:getStateObject(p.startState))
+	end
+
+	players.standUp(p)
+	game.gameOver = false
+
+	if p ~= P[1] then
+		restoreSingletons(P[1], p)
+		p:setCameraEnabled(false)
+	else
+		p:setID("player")
+	end
+end
+
+-- Keys belong to the team: one picked up by anyone opens doors for everyone (the pickup itself replays on every
+-- machine, so each one shares it). A popup says who found it.
+local sharingKeys = false
+local origAddKey = playerActor.addKey
+
+function playerActor.addKey(self, id, ...)
+	local had = self:hasKey(id)
+	local r = { origAddKey(self, id, ...) }
+
+	-- players.spawning: a player being built or restored gets its keys back, nobody picked them up.
+	if not had and not sharingKeys and not players.spawning and players.isCoopPlayer(self) and COOP.net.session.ready() then
+		sharingKeys = true
+
+		for _, p in ipairs(players.all()) do
+			if p ~= self and not p:hasKey(id) then
+				COOP.log.guard("share key", origAddKey, p, id, ...)
+			end
+		end
+
+		sharingKeys = false
+
+		local n = players.netId(self)
+		local name = n == COOP.net.session.myId() and COOP.net.session.myIdentity().name or COOP.net.session.playerName(n)
+
+		COOP.notify(name .. " picked up a key", 3)
+	end
+
+	return unpack(r)
+end
+
+-- A player joining the team gets every key the others hold.
+function players.shareKeys(p)
+	for _, other in ipairs(players.all()) do
+		if other ~= p then
+			for _, k in ipairs(other.keys or {}) do
+				if not p:hasKey(k[1]) then
+					origAddKey(p, k[1], k[2])
+				end
+			end
+		end
+	end
 end
 
 function players.despawn(slot)

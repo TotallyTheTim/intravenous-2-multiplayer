@@ -797,16 +797,10 @@ local origSave = G.game.save
 -- game.save gives them back) but never reaches the disk: saves are the host's.
 G.game.save = function(...)
 	if not isClient() then
-		-- The save only holds the host's player. Remember the joiner's loadout as of this checkpoint: a reset
-		-- respawns the joiner's player with it (it used to get the host's loadout).
+		-- The save itself only holds the host's player: every joiner is kept as a record (into the file through
+		-- the save hook, coop/net/sync_players.lua), which a reload or quickload gives back.
 		if session.isHost() then
-			for _, r in ipairs(P.api.remotes()) do
-				local carry = {}
-
-				if r.coopNet and not r.dead and pcall(r.saveInterLevelData, r, carry) then
-					COOP.net.players.joinerCarry[COOP.net.players.carryKey(r.coopNet)] = carry
-				end
-			end
+			COOP.log.guard("joiner records", COOP.net.players.takeRecords)
 		end
 
 		return origSave(...)
@@ -1181,11 +1175,18 @@ end
 events:addFunctionReceiver(sw, function()
 	local p = P[1]
 
+	sw.pickedIn = game.worldObject -- someone picked a loadout in this level (coop/players.lua: new players)
+
+	if sw.newPlayerMenu then
+		sw.newPlayerMenu = false
+		session.send({ t = "lomenu", on = false }, true)
+	end
+
 	if online() and p then
 		local carry = {}
 
 		COOP.log.guard("loadout save", p.saveInterLevelData, p, carry)
-		session.send({ t = "loadout", data = carry }, true)
+		session.send({ t = "loadout", data = carry, pick = true }, true)
 	end
 end, G.loadoutSelectionMenu.EVENTS.MENU_CLOSED)
 
@@ -1205,8 +1206,8 @@ end)
 session.on("loadout", function(msg)
 	local r = P.api.actorFor(msg.n)
 
-	if session.isHost() and msg.data then
-		COOP.net.players.joinerCarry[COOP.net.players.carryKey(msg.n)] = msg.data -- the joiner's pick also counts for a reset
+	if msg.pick then
+		sw.pickedIn = game.worldObject
 	end
 
 	if r and not r.dead and msg.data then
@@ -1216,6 +1217,36 @@ session.on("loadout", function(msg)
 			r:loadInterLevelData(msg.data)
 		end)
 		COOP.log.info("other player's loadout updated")
+	end
+end)
+
+-- A new player arriving while the others run custom loadouts gets the loadout screen (the host decides:
+-- coop/net/snapshot.lua). While it is open that player is hidden from enemies and can't be hurt.
+--   lomenu (reliable, joiner -> host): { on }
+local function openNewPlayerMenu()
+	local sp = COOP.net.players
+	local snap = COOP.net.snapshot
+
+	if not sp.menuPending or not isClient() or game.playerActor ~= P[1] or not P[1] or P[1].dead
+		or G.loadingScreen:isActive() or snap.loading or snap.hostWaiting or cutscene.state:getCutscene()
+		or G.loadoutSelectionMenu.loadoutMenuOpen
+		-- The teammates spawn on level time, which the menu stops: opened first, they never appeared.
+		or P.api.pendingSpawn then
+		return
+	end
+
+	sp.menuPending = nil
+	sw.newPlayerMenu = true
+	session.send({ t = "lomenu", on = true }, true)
+	COOP.log.info("new player: loadout screen")
+	COOP.log.guard("new player loadout menu", G.loadoutSelectionMenu.createLoadoutMenu, G.loadoutSelectionMenu)
+end
+
+session.on("lomenu", function(msg)
+	local r = session.isHost() and P.api.actorFor(msg.n)
+
+	if r and r ~= P[1] then
+		COOP.ai.setHidden(r, msg.on)
 	end
 end)
 
@@ -1283,6 +1314,7 @@ end)
 
 function sw.tick(dt)
 	sw.wasClientInLevel = isClient()
+	openNewPlayerMenu()
 	sw.startPendingCutscene()
 	sw.applyPendingSkip()
 

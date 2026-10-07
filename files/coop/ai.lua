@@ -8,7 +8,7 @@ local goon = actor.registeredByID and actor.registeredByID.goon
 
 local function addCoopEnemies(npc)
 	for _, p in ipairs(COOP.players.api.alive()) do
-		if p ~= game.playerActor and npc:passesEnemyFilter(p) then
+		if p ~= game.playerActor and not p.coopHidden and npc:passesEnemyFilter(p) then
 			npc:addEnemy(p)
 		end
 	end
@@ -52,6 +52,10 @@ local function eachNPC(fn)
 end
 
 function ai.onPlayerAdded(p)
+	if p.coopHidden then
+		return
+	end
+
 	eachNPC(function(npc)
 		if npc:passesEnemyFilter(p) then
 			npc:addEnemy(p)
@@ -78,4 +82,26 @@ function ai.countTargeting(p)
 	end)
 
 	return n
+end
+
+-- A new player choosing a loadout mid-level (coop/net/sync_world.lua) is hidden: enemies can't see or hurt it,
+-- teammates still see it. Set on the host, which runs the enemies and decides damage.
+function ai.setHidden(p, on)
+	p.coopHidden = on or nil
+
+	if on then
+		ai.onPlayerRemoved(p)
+	else
+		ai.onPlayerAdded(p)
+	end
+end
+
+local origTakeDamage = playerActor.takeDamage
+
+function playerActor.takeDamage(self, ...)
+	if self.coopHidden then
+		return
+	end
+
+	return origTakeDamage(self, ...)
 end

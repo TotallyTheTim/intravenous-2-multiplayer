@@ -1045,8 +1045,49 @@ function sw.anyCutscene()
 	return online() and (sw.localCs or sw.remoteCs or friendLoading()) and true or false
 end
 
+-- Why this side waits (for the log): who is still loading, who is in which cutscene.
+local function waitReason()
+	local parts = {}
+
+	for n in pairs(COOP.net.players.awaiting) do
+		parts[#parts + 1] = "P" .. tostring(n) .. " loading"
+	end
+
+	for n, c in pairs(sw.joinerCs) do
+		if c.on then
+			parts[#parts + 1] = "P" .. tostring(n) .. " in cutscene " .. tostring(c.id)
+		end
+	end
+
+	if sw.remoteCs then
+		parts[#parts + 1] = "someone in a cutscene (host says)"
+	end
+
+	if sw.remoteLoad then
+		parts[#parts + 1] = "someone loading (host says)"
+	end
+
+	return #parts > 0 and table.concat(parts, ", ") or "nothing listed"
+end
+
 local function setFrozen(on)
+	-- 2026-10-07: a host stayed frozen after a mission-failed reset; the log now says what it waited for, and every
+	-- 5 s while it lasts.
+	local now = love.timer.getTime()
+
+	if on and sw.frozen and now - (sw.waitLoggedAt or now) >= 5 then
+		sw.waitLoggedAt = now
+		COOP.log.info(string.format("still waiting for teammates (%.0f s): %s", now - sw.waitSince, waitReason()))
+	end
+
 	if on ~= sw.frozen then
+		if on then
+			sw.waitSince, sw.waitLoggedAt, sw.waitWhy = now, now, waitReason()
+			COOP.log.info("waiting for teammates: " .. sw.waitWhy)
+		else
+			COOP.log.info(string.format("done waiting for teammates after %.1f s (was: %s)", now - (sw.waitSince or now), tostring(sw.waitWhy)))
+		end
+
 		sw.frozen = on
 
 		if on then
@@ -1088,7 +1129,13 @@ local function paceCutscenes()
 	local p = P[1]
 	local text = nil
 
-	if not nowCs and p and not p.dead and p == game.playerActor then
+	-- Never while this machine's own loading screen is still loading: the freeze stops the game clock the world
+	-- setup runs on, so a host waiting for its joiners never finished "Initializing world" (and the joiners
+	-- waited for the host: stuck until the cap, 2026-10-07, new campaign with 2 joiners). The wait happens once
+	-- this side is in the level.
+	local ownLoad = G.loadingScreen and G.loadingScreen:isActive()
+
+	if not nowCs and not ownLoad and p and not p.dead and p == game.playerActor then
 		if friendLoading() then
 			text = LOAD_TEXT
 		elseif friendInSameCutscene() then
@@ -1396,4 +1443,27 @@ function sw.tick(dt)
 		sw.boxTimer = sw.CAM_RATE
 		sendBoxes()
 	end
+end
+
+-- Game over (death or a failed mission: both go through goToGameOverState) and resets, in the log: a host that
+-- softlocked after resetting a failed mission (2026-10-07) left nothing to go on.
+do
+	local origGameOver = G.game.goToGameOverState
+
+	if origGameOver then
+		G.game.goToGameOverState = function(text, cameraObject, ...)
+			COOP.log.info(string.format("game over: %q, camera on %s", tostring(text),
+				tostring(cameraObject and (cameraObject.getID and cameraObject:getID() or cameraObject.class) or "player")))
+
+			return origGameOver(text, cameraObject, ...)
+		end
+	end
+
+	events:addFunctionReceiver({}, function()
+		COOP.log.info("reset started (" .. (session.isHost() and "host" or session.isClient() and "joiner" or "offline") .. ")")
+	end, game.EVENTS.RESET_STARTED)
+
+	events:addFunctionReceiver({}, function()
+		COOP.log.info("reset finished")
+	end, game.EVENTS.RESET_FINISHED)
 end

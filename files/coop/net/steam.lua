@@ -143,13 +143,15 @@ function steam.setHosting(on, status)
 	end
 end
 
--- Joining from Steam ("Join Game" in the friends list, or accepting an invite). Game closed: Steam launches it
--- with the "connect" string on the command line. Game running: Steam sends GameRichPresenceJoinRequested_t
--- (337) instead, caught by a hand-built CCallbackBase that the game's own SteamAPI_RunCallbacks dispatches.
--- Either way only the friend's ID is stored here; the join runs from the frame hook.
-local GAME_JOIN_REQUESTED = 337
-local keep = {} -- the callback object, its vtable and the ffi callbacks must never be collected
-
+-- Joining from Steam ("Join Game" in the friends list, or accepting an invite) with the game closed: Steam
+-- launches it with the "connect" string on the command line. Only the friend's ID is stored here; the join runs
+-- from the frame hook.
+-- No Steam callbacks (0.4.14): 0.4.5-0.4.13 registered hand-built ones for GameRichPresenceJoinRequested (337,
+-- "Join Game" with the game already open) and P2PSessionRequest (1202). Steam runs those from the game's own
+-- callback pump; arriving while that loop is JIT-compiled, LuaJIT aborts the whole process (no crash log).
+-- That closed friends' games at startup and in the menu while a host's game kept contacting them (2026-10-07,
+-- coop_boot.txt: "session request from <host>" and then nothing). The host finds joiners by polling instead
+-- (transport.lua hostAccept); with the game already open, a friend joins from the Multiplayer panel.
 local function wantJoin(connect, from)
 	local key = tostring(connect or ""):match("%+coop_join%s+(%d+)")
 
@@ -165,47 +167,6 @@ if ffi and steam.available then
 	if ok then
 		wantJoin(line, "launch")
 	end
-
-	pcall(ffi.cdef, [[
-		typedef struct { void** vtbl; uint8_t flags; int32_t id; } coop_CCallbackBase;
-		void SteamAPI_RegisterCallback(coop_CCallbackBase*, int);
-	]])
-
-	-- A Steam callback (id, struct size) -> fn(param pointer), via a hand-built CCallbackBase.
-	local function onCallback(name, id, size, fn)
-		local ok, err = pcall(function()
-			-- MSVC puts overloaded virtuals in reverse order: Run(param, ioFailure, call), Run(param), size.
-			local runResult = ffi.cast("void (*)(void*, void*, bool, uint64_t)", function() end)
-			local run = ffi.cast("void (*)(void*, void*)", function(_, param)
-				-- Steam's thread is the game's main thread here; keep it tiny and never throw back into C.
-				pcall(fn, param)
-			end)
-			local sizeFn = ffi.cast("int (*)(void*)", function() return size end)
-			local vtbl = ffi.new("void*[3]", runResult, run, sizeFn)
-			local cb = ffi.new("coop_CCallbackBase")
-
-			cb.vtbl, cb.id = vtbl, id
-			keep[#keep + 1] = { runResult, run, sizeFn, vtbl, cb }
-			S.SteamAPI_RegisterCallback(cb, id)
-		end)
-
-		COOP.log.info("steam: " .. name .. " callback " .. (ok and "registered" or ("failed: " .. tostring(err))))
-	end
-
-	onCallback("invite", GAME_JOIN_REQUESTED, 8 + 256, function(param)
-		wantJoin(ffi.string(ffi.cast("const char*", param) + 8), "invite")
-	end)
-
-	-- P2PSessionRequest_t (1202): someone opens a P2P session with us. The host's transport accepts it from
-	-- friends; polling "friends shown in IV2" missed anyone whose game details are private (joins timed out).
-	steam.sessionRequests = {}
-
-	onCallback("session request", 1202, 8, function(param)
-		local id = ffi.cast("uint64_t*", param)[0]
-
-		steam.sessionRequests[steam.key(id)] = id
-		COOP.log.info("steam: session request from " .. steam.friendName(id) .. " (" .. steam.key(id) .. ")")
-	end)
 
 	local t0
 

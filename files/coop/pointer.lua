@@ -1,5 +1,5 @@
 -- Player HUD in each player's roster colour (multiplayer only):
---   outline: a thin line around every living player's sprite, yours included.
+--   outline: a thin line around every living or downed player's sprite, yours included (not once bled out).
 --   pointer: a short line around your own player pointing at a teammate that is off screen; longer and
 --            more solid the closer they are.
 --   bar:     the teammate's name and health, stacked above your own HUD panel (bottom left), in the game's
@@ -13,6 +13,9 @@ local pointer = {
 	DISTANCE = 70, -- from your player's centre to the start of the line
 	NEAR = 500, -- world units to the teammate where the line is at its biggest, FAR at its smallest
 	FAR = 2500,
+	MARKER_SIZE = 7, -- bleed-out drop / bled-out skull, world units
+	MARKER_ABOVE = 34, -- how far above a body's centre its marker sits
+	VENT_ALPHA = 0.5, -- outline strength for a player in a vent
 	MARGIN = 12, -- screen pixels: teammate this close to the screen edge counts as off screen
 	COLOR = { 0.25, 0.9, 1, 0.95 }, -- offline (local co-op): no roster colour
 	BAR_W = 78, -- the game's own health bar size (hud_frame.lua), in HUD scale units
@@ -75,7 +78,10 @@ local function drawPointer(me, mate)
 	local k = camera.scaleX or 1
 
 	if mx > pointer.MARGIN and mx < w - pointer.MARGIN and my > pointer.MARGIN and my < h - pointer.MARGIN then
-		return -- on screen: the outline shows them
+		-- on screen: the outline shows them; downed or bled out, a marker above the body too
+		pointer.drawMarker(mate, mx, my - pointer.MARKER_ABOVE * k, k)
+
+		return
 	end
 
 	-- Range: 0 for a teammate just off screen, 1 at FAR and beyond. Close: long, thick and solid; far: short,
@@ -93,6 +99,11 @@ local function drawPointer(me, mate)
 
 	g.setLineWidth(pointer.WIDTH * (1.5 - 0.75 * t) * k)
 	g.line(x1, y1, x1 + c * len, y1 + s * len)
+
+	-- just past the arrow's tip
+	local gap = len + pointer.MARKER_SIZE * 1.2 * k
+
+	pointer.drawMarker(mate, x1 + c * gap, y1 + s * gap, k * 0.8)
 end
 
 function pointer.draw()
@@ -105,6 +116,8 @@ function pointer.draw()
 	for _, mate in ipairs(mates()) do
 		drawPointer(me, mate)
 	end
+
+	pointer.drawOwnStatus()
 end
 
 -- Outline ------------------------------------------------------------------------------------------------------
@@ -154,11 +167,26 @@ function outline:draw()
 		w, h = target:getDimensions()
 	end
 
-	if not buffer or buffer:getWidth() ~= w or buffer:getHeight() ~= h then
-		buffer = g.newCanvas(w, h)
+	-- A driver that rejects the shader (or the canvas) costs the outlines, never the game: the renderer calls this
+	-- outside any of the mod's guards.
+	if self.broken then
+		return
 	end
 
-	edgeShader = edgeShader or g.newShader(EDGE)
+	local ok, err = pcall(function()
+		if not buffer or buffer:getWidth() ~= w or buffer:getHeight() ~= h then
+			buffer = g.newCanvas(w, h)
+		end
+
+		edgeShader = edgeShader or g.newShader(EDGE)
+	end)
+
+	if not ok then
+		self.broken = true
+		COOP.log.error("player outlines off, graphics driver refused them: " .. tostring(err))
+
+		return
+	end
 
 	local step = math.max(1, math.floor((camera.scaleX or 1) + 0.5)) -- one sprite pixel on screen
 
@@ -178,7 +206,7 @@ function outline:draw()
 
 		-- The list is from this frame's tick: a player despawned since (session ended, slot freed) has no
 		-- avatar any more (crash, 2026-10-07). Anything else going wrong costs the outline, never the game.
-		local ok, err = p.avatar ~= nil and not p.dead and COOP.players.api.isCoopPlayer(p), nil
+		local ok, err = p.avatar ~= nil and COOP.players.api.isCoopPlayer(p), nil
 
 		if ok then
 			ok, err = pcall(p.drawOutline, p)
@@ -189,7 +217,10 @@ function outline:draw()
 
 		if ok then
 			g.setShader(edgeShader)
-			edgeShader:send("lineColor", { colorOf(p, 1) })
+			-- In a vent (crawling, entering, leaving, down inside): half strength, they're out of sight.
+			local inVent = p.state and tostring(p.state.id):find("vent") ~= nil
+
+			edgeShader:send("lineColor", { colorOf(p, inVent and pointer.VENT_ALPHA or 1) })
 			g.setColorRaw(1, 1, 1, 1)
 			g.draw(buffer, 0, 0)
 		elseif err then
@@ -201,14 +232,37 @@ function outline:draw()
 	camera:set()
 end
 
+-- Frames in a row the scene has been calm enough to draw outlines (see pointer.tick).
+local calmFrames = 0
+
+pointer.CALM_FRAMES = 60
+
 function pointer.tick()
 	local list = {}
+	local G = COOP.native.G
+	local ls = G.loadingScreen
 
-	-- Never across a load or reset: the world under the players is being torn down. Living players only: a
-	-- downed body gets the game's own highlight when it can be revived.
-	if inSession() and shouldDraw(1) and not COOP.net.snapshot.loading and not game.worldObject.isResetting then
+	-- Drawing a player's sprite again is only safe while nothing rebuilds it. A loading screen closing straight
+	-- into a cutscene (new campaign: the host continues, the joiner's hold ends, the intro sets up its actors)
+	-- frees and rebuilds sprites, and drawing one in between killed the joiner's game without a crash log
+	-- (2026-10-07, 2/2 with outlines on, 0/1 off). So: no load, reset, loading screen (even "Press any key"),
+	-- pending cutscene or held join, and then only after CALM_FRAMES such frames in a row.
+	-- Dialogue counts too: between an intro's lines no cutscene object runs, yet its actors are still posed (a
+	-- second joiner death, 2026-10-07, clicking through the prologue intro). So does anyone else's cutscene or load.
+	local dh = G.dialogueHandler
+	local talking = dh and dh.currentDialogue ~= nil and not dh.currentDialogue.finished
+	local calm = inSession() and shouldDraw(1) and not COOP.net.snapshot.loading and not game.worldObject.isResetting
+		and ls and ls.REMOVED and not COOP.net.snapshot.hostWaiting and not COOP.net.world.pendingCs and not talking
+		and not COOP.net.world.anyCutscene()
+
+	calmFrames = calm and calmFrames + 1 or 0
+
+	-- Living and downed players (still revivable) get one; a bled-out body doesn't, nor anyone a cutscene drives.
+	if calmFrames > pointer.CALM_FRAMES then
 		for _, p in ipairs(COOP.players.api.all()) do
-			if not p.dead and p.avatar then
+			local scripted = p.state and p.state.id == "player_dummy"
+
+			if p.avatar and not scripted and not (p.dead and select(3, COOP.revive.stateOf(p))) then
 				list[#list + 1] = p
 			end
 		end
@@ -301,7 +355,100 @@ local function switcherOpen(me)
 	return me.weaponSelection ~= nil
 end
 
--- One teammate's box; `below` is the y its bottom edge sits at. Returns the box's top.
+-- Bleed-out pulse: slow while there's time, faster the closer to 0 (once a second at full, ~3x a second at the
+-- end). One phase per player, advanced by real frame time so a changing speed never jumps.
+local pulsePhase, pulseAt = {}, {}
+
+local function pulse(p, frac)
+	local hz = 0.5 + 2.5 * (1 - frac) ^ 1.5
+	local now = love.timer.getTime()
+
+	-- once per frame: the box, the marker and the centred line share one player's pulse
+	if pulseAt[p] ~= now then
+		pulseAt[p] = now
+		pulsePhase[p] = ((pulsePhase[p] or 0) + love.timer.getDelta() * hz * 2 * math.pi) % (2 * math.pi)
+	end
+
+	return 0.5 + 0.5 * math.sin(pulsePhase[p]) -- 0..1
+end
+
+-- Nobody standing: game over / waiting for the host's R. Bleed-out timers and markers mean nothing then.
+local function teamDown()
+	for _, p in ipairs(COOP.players.api.all()) do
+		if not p.dead then
+			return false
+		end
+	end
+
+	return true
+end
+
+-- "BLEEDING OUT - 38%", "DEAD - back next level" or nil (alive, or the whole team down), plus the bleed fraction
+-- left.
+local function bleedStatus(p)
+	if not COOP.revive or teamDown() then
+		return nil
+	end
+
+	local down, frac, out = COOP.revive.stateOf(p) -- down as the host says
+
+	if not down then
+		return nil
+	end
+
+	if out then
+		return "DEAD - back next level", 0, true
+	end
+
+	return string.format("BLEEDING OUT - %d%%", math.ceil(frac * 100)), frac, false
+end
+
+pointer.statusOf = bleedStatus -- tests: what this screen shows for a player (nil: nothing)
+
+-- Marker for a downed teammate: a red blood drop pulsing like their bleed-out bar; bled out, a grey skull. Drawn
+-- above the body (on screen) or past the tip of the arrow pointing at them (off screen). `k` is the screen scale.
+function pointer.drawMarker(p, x, y, k)
+	if p == COOP.players[1] then
+		return -- your own body: the centred BLEEDING OUT line covers it
+	end
+
+	local status, frac, out = bleedStatus(p)
+
+	if not status then
+		return
+	end
+
+	local g = love.graphics
+	local s = pointer.MARKER_SIZE * k
+
+	if out then
+		g.setColorRaw(0.75, 0.75, 0.72, 0.95)
+		g.circle("fill", x, y, s * 0.6)
+		g.rectangle("fill", x - s * 0.32, y + s * 0.3, s * 0.64, s * 0.42)
+		g.setColorRaw(0.1, 0.1, 0.1, 1)
+		g.circle("fill", x - s * 0.22, y - s * 0.05, s * 0.15)
+		g.circle("fill", x + s * 0.22, y - s * 0.05, s * 0.15)
+		g.rectangle("fill", x - s * 0.05, y + s * 0.15, s * 0.1, s * 0.12)
+
+		return
+	end
+
+	local glow = pulse(p, frac)
+	local v = 0.55 + 0.45 * glow
+
+	-- drop: a round bottom with a point on top, a dark rim so it reads on light floors
+	g.setColorRaw(0, 0, 0, 0.6)
+	g.circle("fill", x, y + s * 0.3, s * 0.62)
+	g.polygon("fill", x, y - s * 0.95, x - s * 0.58, y + s * 0.1, x + s * 0.58, y + s * 0.1)
+	g.setColorRaw(0.9 * v, 0.08 * v, 0.08 * v, 1)
+	g.circle("fill", x, y + s * 0.3, s * 0.5)
+	g.polygon("fill", x, y - s * 0.75, x - s * 0.47, y + s * 0.12, x + s * 0.47, y + s * 0.12)
+	g.setColorRaw(1, 0.6, 0.6, 0.6 * v)
+	g.circle("fill", x - s * 0.17, y + s * 0.2, s * 0.12)
+end
+
+-- One teammate's box; `below` is the y its bottom edge sits at. Returns the box's top. Down: a status line
+-- under the name, and the health bar becomes the bleed-out bar (draining, pulsing).
 local function drawOneBar(mate, frame, below)
 	local G = COOP.native.G
 	local g = love.graphics
@@ -312,10 +459,16 @@ local function drawOneBar(mate, frame, below)
 	local name = fit(font, nameOf(mate), barW)
 	local text = textObject(font, name)
 	local textH = font:getHeight()
-	local boxW, boxH = barW + pad * 2 + edge, pad + textH + sh(2) + barH + pad
+	local status, bleedFrac, out = bleedStatus(mate)
+	local statusFont = status and G.fonts.get(pointer.FONT)
+	local statusText = status and textObject(statusFont, status)
+	local statusH = status and statusFont:getHeight() + sh(2) or 0
+	local innerW = math.max(barW, status and statusFont:getWidth(status) or 0)
+	local boxW, boxH = innerW + pad * 2 + edge, pad + textH + sh(2) + statusH + barH + pad
 	local bx, by = frame.x, below - sh(pointer.BAR_GAP) - boxH
 	local x, y = bx + edge + pad, by + pad
-	local frac = mate.dead and 0 or math.max(0, math.min(1, (mate.health or 0) / math.max(1, mate.maxHealth or 1)))
+	local frac = status and bleedFrac or math.max(0, math.min(1, (mate.health or 0) / math.max(1, mate.maxHealth or 1)))
+	local glow = status and not out and pulse(mate, bleedFrac) or 1
 
 	-- box like the HUD panel, left edge in the teammate's pointer colour
 	g.setColorRaw(rgb(22, 22, 30, 235))
@@ -338,17 +491,75 @@ local function drawOneBar(mate, frame, below)
 
 	g.draw(text, math.floor(x), math.floor(y))
 
-	-- health bar (hud_health.lua colours)
 	local barY = y + textH + sh(2)
 
+	if status then
+		g.setColorRaw(0, 0, 0, 0.8)
+		g.draw(statusText, math.floor(x + 1), math.floor(barY + 1))
+
+		if out then
+			g.setColorRaw(0.6, 0.6, 0.6, 1)
+		else
+			g.setColorRaw(0.8 + 0.2 * glow, 0.13 + 0.25 * glow, 0.13 + 0.25 * glow, 1)
+		end
+
+		g.draw(statusText, math.floor(x), math.floor(barY))
+		barY = barY + statusH
+	end
+
+	-- health bar (hud_health.lua colours); bleeding out: the same bar drains with the budget and pulses
 	g.setColorRaw(rgb(0, 0, 0, 150))
 	g.rectangle("fill", x, barY, barW, barH)
-	g.setColorRaw(rgb(204, 32, 32))
+	g.setColorRaw((0.45 + 0.55 * glow) * 0.8, (0.45 + 0.55 * glow) * 0.125, (0.45 + 0.55 * glow) * 0.125, 1)
 	g.rectangle("fill", x, barY, barW * frac, barH)
-	g.setColorRaw(rgb(209, 198, 173))
+
+	if out then
+		g.setColorRaw(0.5, 0.5, 0.5, 1)
+	else
+		g.setColorRaw(rgb(209, 198, 173))
+	end
+
 	g.rectangle("line", x - 0.5, barY - 0.5, barW + 1, barH + 1)
 
 	return by
+end
+
+-- This screen's own player is down: the camera follows a teammate, so the own bleed-out shows as one line at
+-- the top centre, pulsing like the boxes.
+function pointer.drawOwnStatus()
+	local me = COOP.players[1]
+
+	if not me or not COOP.net.session.role or not shouldDraw() then
+		return
+	end
+
+	local status, frac, out = bleedStatus(me)
+
+	if not status then
+		return
+	end
+
+	local G = COOP.native.G
+	local g = love.graphics
+	local ok, font = pcall(G.fonts.get, "pixellari24")
+
+	font = ok and font or G.fonts.get(pointer.FONT)
+
+	local t = textObject(font, status)
+	local w = g.getDimensions()
+	local x, y = math.floor((w - font:getWidth(status)) / 2), math.floor(g.getHeight() * 0.18)
+	local glow = out and 1 or pulse(me, frac)
+
+	g.setColorRaw(0, 0, 0, 0.8)
+	g.draw(t, x + 2, y + 2)
+
+	if out then
+		g.setColorRaw(0.7, 0.7, 0.7, 1)
+	else
+		g.setColorRaw(0.8 + 0.2 * glow, 0.13 + 0.3 * glow, 0.13 + 0.3 * glow, 1)
+	end
+
+	g.draw(t, x, y)
 end
 
 function pointer.drawBar()
@@ -367,6 +578,9 @@ function pointer.drawBar()
 	local below = frame.y
 
 	for _, mate in ipairs(mates()) do
-		below = drawOneBar(mate, frame, below)
+		-- while you're down the camera follows a teammate; your own bleed-out is the centred line instead
+		if mate ~= COOP.players[1] then
+			below = drawOneBar(mate, frame, below)
+		end
 	end
 end

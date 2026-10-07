@@ -201,13 +201,14 @@ function snapshot.send(targets)
 	end
 end
 
--- Host: a new player (nothing in hand) gets the loadout screen when someone already picked a loadout in this
--- level: the others are running custom loadouts. world.savedLoadout is the pick, kept in saves too (the level's
--- intro cutscene opens the menu; getLoadoutOnLevelStart stays nil in such levels).
+-- Host: a new player (nothing in hand) gets the loadout screen when someone picked a loadout in this level, in
+-- this session: the others are running custom loadouts. Not from world.savedLoadout: that can be set in levels
+-- without any loadout screen (a joiner got one in the campaign's first level, 2026-10-07). After reloading a
+-- save of a loadout level, a new player starts empty-handed instead.
 function snapshot.wantsLoadoutMenu(r)
 	local w = game.worldObject
 
-	return r ~= nil and r.coopNew == true and w ~= nil and (w.savedLoadout ~= nil or COOP.net.world.pickedIn == w)
+	return r ~= nil and r.coopNew == true and w ~= nil and COOP.net.world.pickedIn == w
 end
 
 -- Pending snapshots: network ID -> true. A new joiner needs only its own; a reset or new level, everyone's.
@@ -296,9 +297,12 @@ do
 			return
 		end
 
-		-- The host left while this joiner sat on its loading screen: back in the main menu there is no world,
-		-- and continuing crashed (onLoadingFinished indexes game.worldObject). Just close the screen.
-		if not game.worldObject then
+		-- The host left while this joiner sat on its finished loading screen ("Press any key"): back in the main
+		-- menu there is no world, and continuing crashed (onLoadingFinished indexes game.worldObject). Just close
+		-- the screen. Only once loading is done: mid-load there is no world either, and a key pressed on the
+		-- loading screen then closed it and threw the load away - stuck on "Initializing world" for good
+		-- (2026-10-07, new campaign and level changes in real play).
+		if not game.worldObject and self.finished then
 			snapshot.hostWaiting, snapshot.autoContinue = false, false
 
 			return origHide(self)

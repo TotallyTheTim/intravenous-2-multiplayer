@@ -1,15 +1,27 @@
--- Teammate revive, as an interaction on the downed teammate's body (like "Carry" on a goon corpse):
--- "Revive" takes TIME seconds (like lockpicking: the reviver is held in place, progress shown) and costs the
--- reviver COST of their max health for the rest of the level, so every revive makes them easier to kill.
--- Host-authoritative: the host runs the timer and the revive; a client's choice arrives as "revstart".
+-- Teammate revive and bleed-out.
+-- Revive: an interaction on the downed teammate's body ("Revive <name>", like "Carry" on a goon corpse). It takes
+-- TIME seconds (like lockpicking: the reviver is held in place, progress shown on the body) and brings them back
+-- at full health.
+-- Bleed-out: every player has BUDGET seconds of being down per level. It only drains while down, a revive
+-- doesn't refill it, so going down again continues from what was left. At 0 the player has bled out: no revive,
+-- dead until the level is restarted (R, after a team wipe) or the next level. Saves keep everyone's budget and
+-- state: a quickload (F9) restores exactly that.
+-- Host-authoritative: the host runs the revive and the budgets; a client's revive arrives as "revstart", the
+-- budgets go out as "bleed".
 
 local rv = {
 	TIME = 3,
-	COST = 0.5, -- fraction of max health kept per revive
+	BUDGET = 60, -- seconds of being down per player per level
 	RANGE = 64, -- reviver must stay this close to the body
 	OPTION_ID = 1, -- interaction option bit on the body (bodies carry no other options)
+	SEND_EVERY = 0.25, -- bleed state to everyone while someone is down
 	active = {}, -- host: reviver actor -> { target, t }
+	left = {}, -- host: player key -> seconds of budget left (missing = full)
+	out = {}, -- host: player key -> true once bled out
+	saved = nil, -- host: { left, out } as of the last save (what a quickload restores)
+	view = {}, -- client: network ID -> { l = seconds left, o = bled out } as the host last sent
 	sendTimer = 0,
+	bleedTimer = 0,
 }
 COOP.revive = rv
 
@@ -52,23 +64,47 @@ local P = COOP.players
 local session = COOP.net.session
 local context = COOP.context
 
--- The cap lives on the actor (new level = new actor = full health again). Re-applied every tick because
--- the game recomputes maxHealth (armor changes etc.).
-local function applyCap(p)
-	if p.coopMaxCap and p.maxHealth and p.maxHealth > p.coopMaxCap then
-		p.maxHealth = p.coopMaxCap
-	end
+local function keyOf(p)
+	local n = P.api.netId(p)
 
-	if p.coopMaxCap and p.health and p.health > p.coopMaxCap then
-		p.health = p.coopMaxCap
-	end
+	return n and COOP.net.players.carryKey(n)
 end
 
-function rv.penalize(p)
-	p.coopBaseMax = p.coopBaseMax or p.maxHealth
-	p.coopMaxCap = math.max(1, math.floor((p.coopMaxCap or p.maxHealth or p.health) * rv.COST))
-	applyCap(p)
-	COOP.log.info(string.format("P%d max health now %d (revive cost)", p.coopSlot or 1, p.coopMaxCap))
+local function nameOf(p)
+	local n = P.api.netId(p)
+
+	return n and session.role and session.playerName(n) or "your teammate"
+end
+
+local function copy(t)
+	local c = {}
+
+	for k, v in pairs(t) do
+		c[k] = v
+	end
+
+	return c
+end
+
+-- What this screen shows for a player: down, budget fraction left, bled out.
+function rv.stateOf(p)
+	if session.isClient() then
+		local v = rv.view[P.api.netId(p)]
+
+		-- Down or not is the host's word too (v.d): a joiner whose own player went down here while the host had it
+		-- standing showed BLEEDING OUT for nothing.
+		local down = p.dead
+
+		if v and v.d ~= nil then
+			down = v.d
+		end
+
+		return down, v and v.l / (v.b or rv.BUDGET) or 1, v and v.o or false -- the host's budget, not ours
+	end
+
+	local key = keyOf(p)
+
+	return p.dead, key and (rv.left[key] or rv.BUDGET) / rv.BUDGET or 1, key and rv.out[key] or false
 end
 
 local function freeze(p, on)
@@ -81,18 +117,24 @@ local function freeze(p, on)
 	end
 end
 
-local function canRevive(body, reviver)
-	return body.dead and reviver and reviver ~= body and not reviver.dead and P.api.isCoopPlayer(body)
-		and P.api.isCoopPlayer(reviver) and not rv.active[reviver]
+local function bledOut(body)
+	local _, _, out = rv.stateOf(body)
+
+	return out
 end
 
-local function done(ok)
-	COOP.notify(ok and "Teammate revived - your max health is halved for this level" or "Revive interrupted", 3)
+local function canRevive(body, reviver)
+	return body.dead and reviver and reviver ~= body and not reviver.dead and P.api.isCoopPlayer(body)
+		and P.api.isCoopPlayer(reviver) and not rv.active[reviver] and not bledOut(body)
+end
+
+local function done(ok, target)
+	COOP.notify(ok and ("Revived " .. nameOf(target)) or "Revive interrupted", 3)
 end
 
 -- Host: `reviver` starts reviving `target` (rv.active is keyed by the reviver's actor).
 local function start(reviver, target)
-	if not reviver or reviver.dead or not target or not target.dead or rv.active[reviver] then
+	if not reviver or reviver.dead or not target or not target.dead or rv.active[reviver] or bledOut(target) then
 		if reviver and reviver ~= P[1] then
 			-- that player froze itself waiting for this
 			session.send({ t = "revend", ok = false, to = P.api.netId(reviver) }, true)
@@ -121,14 +163,13 @@ local function finish(reviver, ok)
 
 	if ok then
 		COOP.log.guard("teammate revive", P.api.revive, job.target, job.target.x, job.target.y)
-		rv.penalize(reviver)
 	end
 
 	if reviver == P[1] then
 		freeze(reviver, false)
-		done(ok)
+		done(ok, job.target)
 	else
-		session.send({ t = "revend", ok = ok, to = P.api.netId(reviver) }, true)
+		session.send({ t = "revend", ok = ok, to = P.api.netId(reviver), tn = P.api.netId(job.target) }, true)
 	end
 end
 
@@ -147,20 +188,37 @@ local function interact(body, reviver)
 	end
 end
 
-rv.option = {
-	id = rv.OPTION_ID,
-	getText = function()
-		return "Revive (costs half your max HP for this level)"
-	end,
-	interact = interact,
-	actionCheck = function(body, reviver)
-		return canRevive(body, reviver)
-	end,
-}
+-- One option per body: its text carries that player's name.
+local function optionFor(p)
+	return {
+		id = rv.OPTION_ID,
+		getText = function()
+			return "Revive " .. nameOf(p)
+		end,
+		interact = interact,
+		actionCheck = function(body, reviver)
+			return canRevive(body, reviver)
+		end,
+	}
+end
 
--- Called from players.lua: a co-op player's body becomes (or stops being) a revive target.
+-- The interaction box over a body is titled with the object's name: for a player that's the player type
+-- ("protag"). A downed teammate's box carries its own name instead; everything else keeps the game's.
+local origGetName = playerActor.getName
+
+function playerActor.getName(self, ...)
+	if self.dead and session.role and P.api.isCoopPlayer(self) then
+		return nameOf(self)
+	end
+
+	return origGetName(self, ...)
+end
+
+-- Called from players.lua: a co-op player's body becomes (or stops being) a revive target. A bled-out body
+-- offers nothing.
 function rv.setBody(p, down)
-	p.interactionList = { rv.option }
+	down = down and not bledOut(p)
+	p.interactionList = { optionFor(p) }
 	p._interactionList = nil
 	p.currentActionBitmask = 0
 
@@ -169,8 +227,18 @@ function rv.setBody(p, down)
 
 	if down then
 		COOP.log.guard("enable revive interaction", p._enableInteraction, p)
-	elseif p.withinInteraction then
-		COOP.log.guard("disable revive interaction", p.disableInteraction, p)
+	else
+		if p.withinInteraction then
+			COOP.log.guard("disable revive interaction", p.disableInteraction, p)
+		end
+
+		-- The selector's highlight on the body stays drawn after its interaction goes (a bled-out body kept
+		-- glowing as if it could still be revived).
+		local shader = COOP.native.G.outlineShader
+
+		if shader.drawObjectsMap[p] then
+			COOP.log.guard("drop body highlight", shader.removeDrawObject, shader, p)
+		end
 	end
 end
 
@@ -184,7 +252,7 @@ session.on("revend", function(msg)
 	if session.isClient() and (msg.to == nil or msg.to == session.myId()) then
 		rv.clientReviving = false
 		freeze(P[1], false)
-		done(msg.ok)
+		done(msg.ok, msg.tn and P.api.actorFor(msg.tn))
 	end
 end)
 
@@ -192,6 +260,168 @@ end)
 session.on("rev", function(msg)
 	if session.isClient() then
 		ui.clientFrac, ui.clientUntil, ui.clientTarget = msg.f, love.timer.getTime() + 0.4, msg.tn
+	end
+end)
+
+-- Bleed state ----------------------------------------------------------------------------------------------
+
+-- Host: everyone's budget to everyone, by network ID: { [n] = { l, o } }.
+local function sendBleed(reliable)
+	if not session.isHost() or not session.ready() then
+		return
+	end
+
+	local s = {}
+
+	for _, p in ipairs(P.api.all()) do
+		local n, key = P.api.netId(p), keyOf(p)
+
+		if n and key then
+			s[n] = { l = rv.left[key] or rv.BUDGET, o = rv.out[key] or false, b = rv.BUDGET, d = p.dead and true or false }
+		end
+	end
+
+	session.send({ t = "bleed", s = s }, reliable)
+end
+
+session.on("bleed", function(msg)
+	if session.isClient() and type(msg.s) == "table" then
+		rv.view = msg.s
+
+		-- A body that just bled out stops offering Revive here too.
+		for _, p in ipairs(P.api.all()) do
+			local v = rv.view[P.api.netId(p)]
+
+			if v and v.o and p.dead and p.withinInteraction then
+				rv.setBody(p, false)
+			end
+		end
+	end
+end)
+
+-- Drains on game time, not real time: paused, frozen for a loading teammate, resetting or loading, the clock
+-- (game.levelTime) stands still and so does everyone's budget. A reset moves it back: no drain that frame.
+local lastLevelTime
+
+local function bleed(realDt)
+	local now = game.levelTime or 0
+	local dt = lastLevelTime and math.max(0, math.min(0.5, now - lastLevelTime)) or 0
+	local downs = false
+
+	lastLevelTime = now
+
+	if game.worldObject.isResetting or COOP.net.snapshot.loading then
+		dt = 0
+	end
+
+	for _, p in ipairs(P.api.all()) do
+		local key = keyOf(p)
+
+		if key and p.dead and not rv.out[key] then
+			local job
+
+			for _, j in pairs(rv.active) do
+				if j.target == p then
+					job = j
+				end
+			end
+
+			-- Being revived holds the clock: a revive that started in time finishes.
+			if not job then
+				rv.left[key] = math.max(0, (rv.left[key] or rv.BUDGET) - dt)
+			end
+
+			downs = true
+
+			if rv.left[key] <= 0 then
+				rv.out[key] = true
+				rv.setBody(p, false)
+				COOP.notify(nameOf(p) .. " bled out", 4)
+				COOP.log.info("P" .. tostring(P.api.netId(p)) .. " bled out")
+				sendBleed(true)
+			end
+		end
+	end
+
+	-- Anyone going down or getting up: everyone hears it right away (joiners show down/up as the host says).
+	local sig = {}
+
+	for _, p in ipairs(P.api.all()) do
+		sig[#sig + 1] = p.dead and "1" or "0"
+	end
+
+	sig = table.concat(sig)
+
+	if sig ~= rv.lastDownSig then
+		rv.lastDownSig = sig
+		sendBleed(true)
+	end
+
+	rv.bleedTimer = rv.bleedTimer - realDt
+
+	if downs and rv.bleedTimer <= 0 then
+		rv.bleedTimer = rv.SEND_EVERY
+		sendBleed(false)
+	end
+end
+
+-- Host, saving: the budgets go with the save (sync_players.lua puts this into the save file's "coop" entry).
+function rv.saveState()
+	rv.saved = { left = copy(rv.left), out = copy(rv.out) }
+
+	return rv.saved
+end
+
+-- Host, loading a save: the budgets as that save had them (nil: an old or vanilla save, everyone full).
+function rv.loadState(t)
+	t = type(t) == "table" and t or {}
+	rv.left = type(t.left) == "table" and copy(t.left) or {}
+	rv.out = type(t.out) == "table" and copy(t.out) or {}
+	rv.saved = { left = copy(rv.left), out = copy(rv.out) }
+	sendBleed(true)
+end
+
+-- A new level (a fresh map, including a restart of this one): everyone full.
+local function refill()
+	rv.left, rv.out, rv.saved = {}, {}, nil
+	sendBleed(true)
+end
+
+events:addFunctionReceiver({}, function()
+	if not session.isClient() then
+		refill()
+	end
+end, game.EVENTS.MAP_LOADED)
+
+-- Reset to the last save: R is only possible once the whole team is down, and is a restart (everyone full);
+-- any other reset is a quickload (F9) and restores the budgets of that save.
+events:addFunctionReceiver({}, function()
+	if session.isClient() then
+		return
+	end
+
+	local wiped = true
+
+	for _, p in ipairs(P.api.all()) do
+		if not p.dead then
+			wiped = false
+		end
+	end
+
+	if wiped then
+		COOP.log.info("team wipe reset: everyone's bleed-out budget refilled")
+		refill()
+	elseif rv.saved then
+		rv.left, rv.out = copy(rv.saved.left), copy(rv.saved.out)
+		sendBleed(true)
+	end
+end, game.EVENTS.RESET_STARTED)
+
+-- A bled-out player brought back anyway (cutscene start, level end) has no budget left: the next time it goes
+-- down it stays down. Joiners learn the state once they're in.
+session.onPlayer(function(event)
+	if event == "joined" then
+		sendBleed(true)
 	end
 end)
 
@@ -215,10 +445,6 @@ function rv.tick(dt)
 	end
 
 	local anyActive = false
-
-	for _, p in ipairs(P.api.all()) do
-		applyCap(p)
-	end
 
 	rv.sendTimer = rv.sendTimer - dt
 
@@ -251,24 +477,8 @@ function rv.tick(dt)
 	if not anyActive then
 		hideCircle()
 	end
-end
 
--- The cost lasts for the level: a reset or reload lifts it. The host's own player is the same actor after a
--- reset, so the cap stayed (seen: 57 -> 28 -> 14 over reloads); joiner's max follows the host's value.
-local function liftCaps()
-	for _, p in ipairs(P.api.all()) do
-		if p.coopMaxCap then
-			local wasFull = p.health and p.health >= p.coopMaxCap - 0.5
-
-			p.maxHealth = p.coopBaseMax or p.maxHealth
-			p.coopMaxCap, p.coopBaseMax = nil, nil
-
-			if wasFull then
-				p.health = p.maxHealth
-			end
-		end
+	if session.role then
+		bleed(dt)
 	end
 end
-
-events:addFunctionReceiver({}, liftCaps, game.EVENTS.RESET_FINISHED)
-events:addFunctionReceiver({}, liftCaps, game.EVENTS.FINISHED_LOAD)

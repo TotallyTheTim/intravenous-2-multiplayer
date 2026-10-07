@@ -3,7 +3,7 @@
 -- here and shares state through the COOP global (mod files share one env table).
 
 COOP = {
-	VERSION = "0.4.10",
+	VERSION = "0.4.18",
 	WORKSHOP_ID = "3814521793",
 	DEBUG = true, -- test build: agent bridge, overlay, F6/F7/F11 helpers, localhost menu (package.py sets false)
 	players = {},      -- slot -> playerActor; slot 1 is always the game's own player
@@ -18,17 +18,74 @@ COOP.LOCAL_COOP = COOP.DEBUG
 -- Full-env handles (_G, enet, ffi). Must run now: the loader only resolves mod paths during mod load.
 COOP.native = mapEditor:getMapConfigFileData("net/boot.lua")
 
+-- Boot log: <save dir>\coop_boot.txt, one per launch, every line written to disk right away (coop_log.txt holds
+-- its first lines until the first frame). For games that close at startup without a crash log (a native
+-- crash or a quit): the last line shows how far it got. Written for the first BOOT_SECONDS only.
+COOP.BOOT_SECONDS = 120
+
+function COOP.boot(msg)
+	local G = COOP.native and COOP.native.G
+
+	if not (G and G.love and G.love.filesystem and G.love.timer) then
+		return
+	end
+
+	COOP.bootStart = COOP.bootStart or G.love.timer.getTime()
+
+	local t = G.love.timer.getTime() - COOP.bootStart
+
+	if t <= COOP.BOOT_SECONDS then
+		pcall(G.love.filesystem.append, "coop_boot.txt", string.format("%s +%6.2fs %s\n", G.os.date("%H:%M:%S"), t, tostring(msg)))
+	end
+end
+
+-- Game and LÖVE version, OS, graphics driver (a shader a driver rejects is a startup crash on one PC only) and the
+-- launch arguments (a Steam invite starts the game with a connect argument and joins during startup).
+function COOP.environment()
+	local G = COOP.native.G
+	local parts = {}
+
+	local function add(label, fn)
+		local ok, a, b, c, d = pcall(fn)
+
+		parts[#parts + 1] = label .. "=" .. (ok and table.concat({ tostring(a), b and tostring(b) or nil, c and tostring(c) or nil,
+			d and tostring(d) or nil }, " ") or "?")
+	end
+
+	add("game", function()
+		return G.GAME_VERSION or (G.game and (G.game.VERSION or G.game.version)) or G.VERSION
+	end)
+	add("love", G.love.getVersion)
+	add("os", G.love.system.getOS)
+	add("gpu", G.love.graphics.getRendererInfo)
+	add("args", function()
+		return table.concat(G.arg or {}, " ")
+	end)
+	add("workshop", function()
+		return G.workshop ~= nil
+	end)
+
+	return table.concat(parts, " | ")
+end
+
 -- One copy of the mod per game. A local install (mods/coop) loads before the Workshop subscription, which then
 -- loaded on top of it and wrapped every game function a second time. The Workshop copy is skipped for this
 -- launch only: it leaves the disabled list again once all mods are in, so a settings save can't keep it off.
 do
 	local G = COOP.native.G
+	local source = G.debug and G.debug.getinfo(1, "S").source or "?"
 
 	if G.COOP_LOADED then
+		COOP.boot("second copy of the mod skipped (" .. tostring(source) .. ", " .. COOP.VERSION .. ")")
+
 		return
 	end
 
 	G.COOP_LOADED = true
+	pcall(G.love.filesystem.write, "coop_boot.txt", "")
+	COOP.boot("co-op " .. COOP.VERSION .. (COOP.DEBUG and " (debug)" or "") .. " loading from " .. tostring(source)
+		.. " | MOD_LOAD_ID " .. tostring(G.MOD_LOAD_ID))
+	COOP.boot("environment: " .. COOP.environment())
 
 	local ws = G.workshop
 
@@ -46,25 +103,16 @@ do
 	end
 end
 
-require("coop/log")
-require("coop/context")
-require("coop/input")
-require("coop/players")
-require("coop/ai")
-require("coop/camera")
-require("coop/debug")
-require("coop/net/steam")
-require("coop/net/transport")
-require("coop/net/session")
-require("coop/net/snapshot")
-require("coop/net/sync_players")
-require("coop/net/sync_npcs")
-require("coop/net/sync_world")
-require("coop/net/sync_dialogue")
-require("coop/revive")
-require("coop/pointer")
-require("coop/menu")
-require("coop/agent")
+for _, module in ipairs({ "coop/log", "coop/context", "coop/input", "coop/players", "coop/ai", "coop/camera",
+	"coop/debug", "coop/net/steam", "coop/net/transport", "coop/net/session", "coop/net/snapshot",
+	"coop/net/sync_players", "coop/net/sync_npcs", "coop/net/sync_world", "coop/net/sync_dialogue", "coop/revive",
+	"coop/pointer", "coop/menu", "coop/agent" }) do
+	COOP.boot("loading " .. module)
+	require(module)
+end
+
+COOP.boot("all modules loaded")
+COOP.log.watchBoot()
 
 table.insert(COOP.frameFns, COOP.log.tick)
 table.insert(COOP.frameFns, COOP.net.session.tick)

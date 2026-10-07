@@ -117,6 +117,7 @@ local function sendState()
 		look = p.targetLookAngRad or p:getViewAngleRad(),
 		ad = math.floor(p:getAimData():getMouseDistance()),
 		st = p.state and p.state.id,
+		vi = p.state and p.state.id == "player_vent" and p.state.targetIndex or nil, -- tile along the vent shaft
 	}, false)
 end
 
@@ -681,9 +682,8 @@ local function applyHP(p, h)
 		events:fire(playerActor.EVENTS.HEALTH_CHANGED, p, h.hp - old, old)
 	end
 
-	-- Max health can be cut by reviving (coop/revive.lua); the host's value is the real one.
+	-- The host's max health is the real one (armor and skills are its call too).
 	if h.max and not p.dead then
-		p.coopMaxCap = h.max
 		p.maxHealth = h.max
 	end
 
@@ -710,12 +710,36 @@ end)
 
 local origTakeDamage = playerActor.takeDamage
 
-function playerActor.takeDamage(self, ...)
+-- An enemy that is dead or knocked out on the host hurts nobody: a bullet still in flight when its shooter died,
+-- or a shooter only a joiner still saw standing (2026-10-07: players hit by enemies that were dead on the host).
+local function harmless(attacker)
+	return type(attacker) == "table" and attacker.class ~= nil and not P.api.isCoopPlayer(attacker)
+		and (attacker.dead or attacker.unconscious or (attacker.isDead and attacker:isDead()))
+end
+
+function playerActor.takeDamage(self, damage, damageType, attacker, ...)
 	if session.isClient() and sp.online() and P.api.isCoopPlayer(self) and not sp.applying then
 		return
 	end
 
-	return origTakeDamage(self, ...)
+	if sp.online() and P.api.isCoopPlayer(self) and harmless(attacker) then
+		return
+	end
+
+	return origTakeDamage(self, damage, damageType, attacker, ...)
+end
+
+-- Health only drops through the host on a joiner: setHealth is a second way in, next to takeDamage (a joiner saw
+-- itself down and bleeding out while the host had it standing). Healing (regen, medkits) stays local.
+local origSetHealth = playerActor.setHealth
+
+function playerActor.setHealth(self, hp, ...)
+	if session.isClient() and sp.online() and P.api.isCoopPlayer(self) and not sp.applying
+		and type(hp) == "number" and hp < (self.health or 0) then
+		return
+	end
+
+	return origSetHealth(self, hp, ...)
 end
 
 local origDie = playerActor._die
@@ -918,6 +942,8 @@ function sp.takeRecords()
 			sp.records[sp.carryKey(r.coopNet)] = rec
 		end
 	end
+
+	COOP.revive.saveState() -- everyone's bleed-out budget, the host's too
 end
 
 local hooks = COOP.native.G.hook
@@ -925,7 +951,7 @@ local hooks = COOP.native.G.hook
 if hooks and hooks.add then
 	hooks.add("saveGame", "coop_players", function(data)
 		if session.isHost() and session.ready() and type(data) == "table" then
-			local coop = { v = sp.SAVE_VERSION, players = sp.records, start = sp.startCarry }
+			local coop = { v = sp.SAVE_VERSION, players = sp.records, start = sp.startCarry, bleed = COOP.revive.saved }
 
 			-- Never cost a save: data the file can't hold stays out.
 			if pcall(COOP.native.bitser.dumps, coop) then
@@ -951,6 +977,7 @@ local function onSaveLoaded()
 
 	sp.records = ok and coop.players or {}
 	sp.startCarry = ok and type(coop.start) == "table" and coop.start or {}
+	COOP.revive.loadState(ok and coop.bleed)
 	sp.plans = {}
 
 	for key, rec in pairs(sp.records) do
@@ -1028,9 +1055,18 @@ function sp.tick(dt)
 			reconcile(r, s, dt)
 		end
 
-		-- Keep the remote actor on the position its owner reports (only while it moves freely: climbing and
-		-- closets place the actor themselves).
-		if s and not r.dead and FREE[r.state and r.state.id] then
+		-- In a vent the game moves a player tile by tile along the shaft (state.targetIndex), driven by its own
+		-- input: a copy fed only replayed keys never advanced and sat at the entry ("stuck at the start of the
+		-- vent", both directions). The copy takes the owner's tile, and its position follows like below.
+		local inVent = s and not r.dead and s.st == "player_vent" and r.state and r.state.id == "player_vent"
+
+		if inVent and s.vi and r.state.targetIndex ~= s.vi then
+			r.state.targetIndex = s.vi
+		end
+
+		-- Keep the remote actor on the position its owner reports (only while it moves freely or crawls through a
+		-- vent: climbing and closets place the actor themselves).
+		if s and not r.dead and (FREE[r.state and r.state.id] or inVent) then
 			local dx, dy = s.x - r.x, s.y - r.y
 			local d = math.sqrt(dx * dx + dy * dy)
 
@@ -1038,6 +1074,36 @@ function sp.tick(dt)
 				r:setPos(s.x, s.y)
 			elseif d > 2 then
 				r:setPos(r.x + dx * sp.NUDGE, r.y + dy * sp.NUDGE)
+			end
+		end
+	end
+end
+
+-- Magazines picked up off the floor (dropped_mag) go into a weapon with addMagazine, which then refreshes the
+-- owner's HUD: owner:getHUDFrame():onGotAmmo(). A teammate's copy has no HUD, so the replayed pickup crashed on
+-- the host halfway (2026-10-07, Sean's apartment: the pistol's magazine) and the two worlds disagreed about it.
+-- Without a HUD the magazine still goes in.
+do
+	local wc = COOP.native.G.weapons and COOP.native.G.weapons.registeredByID
+	local base = wc and wc.empty_mag and wc.empty_mag.addMagazine
+
+	if base then
+		local function addMagazine(self, prefabID, ...)
+			local owner = self.owner
+
+			if owner and owner.getHUDFrame and not owner:getHUDFrame() then
+				self.mags = self.mags or {}
+				table.insert(self.mags, prefabID)
+
+				return
+			end
+
+			return base(self, prefabID, ...)
+		end
+
+		for _, class in pairs(wc) do
+			if type(class) == "table" and class.addMagazine == base then
+				class.addMagazine = addMagazine
 			end
 		end
 	end

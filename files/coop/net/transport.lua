@@ -279,7 +279,7 @@ local function hostAccept(dt)
 	end
 
 	for _, id in ipairs(steam.allFriends()) do
-		if inGame[steam.key(id)] or steam.sessionPending(id) or (steam.sessionRequests or {})[steam.key(id)] then
+		if inGame[steam.key(id)] or steam.sessionPending(id) then
 			steam.accept(id)
 			pending[#pending + 1] = steam.friendName(id)
 		end

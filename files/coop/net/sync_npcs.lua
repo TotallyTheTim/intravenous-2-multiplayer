@@ -287,6 +287,23 @@ if goon then
 		end
 	end
 
+	-- Hearing is the host's: a puppet has no running AI, and its sound reactions could loop (onHearDoorbash and
+	-- onHearSound calling each other until a stack overflow crashed a joiner, 2026-10-07, iv2_map8_1). The host's
+	-- NPC hears it and its reaction arrives in the state stream.
+	for _, name in ipairs({ "onHearSound", "onHearDoorbash" }) do
+		local orig = goon[name]
+
+		if orig then
+			goon[name] = function(self, ...)
+				if puppets() then
+					return
+				end
+
+				return orig(self, ...)
+			end
+		end
+	end
+
 	local origDie = goon.die
 
 	function goon.die(self, attacker, ...)
@@ -411,6 +428,11 @@ function sn.checkAlertness()
 	end
 
 	local na, fixed = npcAlertnessStates, nil
+
+	-- Levels without enemies (the prologue) never set the counters up: nothing to recount.
+	if type(na.npcStateCounter) ~= "table" or type(na.npcsByStateID) ~= "table" then
+		return
+	end
 
 	for _, id in ipairs(na.STATE_LIST) do
 		if (na.npcStateCounter[id] or 0) ~= (count[id] or 0) then

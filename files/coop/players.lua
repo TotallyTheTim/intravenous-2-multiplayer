@@ -676,24 +676,31 @@ end
 
 -- P2 interaction: every interact path (pad action, playerActor.attemptInteract/Two) goes through
 -- objectSelector.attemptInteract. Fill the shared selector from P2's position and view first, interact,
--- then let P1's next update refill it.
--- ponytail: P1's prompt can show P2's options for one frame; give P2 its own selector if that shows.
+-- then empty it again: its object list and prompt box were built for the teammate (inside the swap, with
+-- controller input), and stayed on this screen - the host saw the joiner's prompt, with pad buttons, next to
+-- the joiner's corpse or item. Emptied, this screen's own update builds its own prompt again next frame.
 local origAttemptInteract = objectSelector.attemptInteract
 
 function objectSelector.attemptInteract(self, p, ...)
 	if p == game.playerActor and context.inSwap() and players.isCoopPlayer(p) then
-		local obj, opt = self.objectIndex, self.interactionIndex
-
 		self.objectIndex, self.interactionIndex = 1, 1
 		COOP.log.guard("p2 selector", origSelectorUpdate, self, p)
 
 		local n = #self.interactableObjects
-		local r = origAttemptInteract(self, p, ...)
+		local r = { pcall(origAttemptInteract, self, p, ...) }
 
 		COOP.log.info(string.format("P%d interact: %d objects in reach", p.coopSlot or 0, n))
-		self.objectIndex, self.interactionIndex = obj, opt
+		COOP.log.guard("p2 selector reset", function()
+			self:_clearInteractableObjects()
+			self:killDescbox()
+			self.objectIndex, self.interactionIndex = 1, 1
+		end)
 
-		return r
+		if not r[1] then
+			error(r[2], 0)
+		end
+
+		return unpack(r, 2)
 	end
 
 	return origAttemptInteract(self, p, ...)

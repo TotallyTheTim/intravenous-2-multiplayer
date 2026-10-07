@@ -19,22 +19,46 @@ local G = COOP.native and COOP.native.G
 
 -- One log per game launch keeps it small enough to send. The previous launch's log is kept as
 -- coop_log_prev.txt, since after a crash the useful one is the run before the restart.
-if G and G.love and G.love.filesystem then
-	pcall(function()
-		local fs = G.love.filesystem
-		local old = fs.read("coop_log.txt")
+-- While mods load, the save folder isn't readable yet (read returns nil, so the old log was never moved and
+-- coop_log.txt grew over 180 launches): rotate on the first frame and hold the lines logged before it.
+local held = {}
 
-		if old then
-			fs.write("coop_log_prev.txt", old)
-			fs.remove("coop_log.txt")
-		end
-	end)
+local function rotate()
+	local fs = G.love.filesystem
+	local old = fs.read("coop_log.txt")
+
+	if old then
+		fs.write("coop_log_prev.txt", old)
+		fs.remove("coop_log.txt")
+	end
 end
 
 local function toFile(line)
-	if G and G.love and G.love.filesystem then
-		pcall(G.love.filesystem.append, "coop_log.txt", G.os.date("%H:%M:%S ") .. line .. "\n")
+	if not (G and G.love and G.love.filesystem) then
+		return
 	end
+
+	COOP.boot(line) -- on disk right away during startup (coop_boot.txt, main.lua)
+	line = G.os.date("%H:%M:%S ") .. line .. "\n"
+
+	if held then
+		held[#held + 1] = line
+	else
+		pcall(G.love.filesystem.append, "coop_log.txt", line)
+	end
+end
+
+local function rotateOnce()
+	if held then
+		COOP.boot("first frame")
+	end
+
+	if held and G and G.love and G.love.filesystem then
+		pcall(rotate)
+		pcall(G.love.filesystem.append, "coop_log.txt", table.concat(held))
+	end
+
+	held = nil
 end
 
 local function push(prefix, msg)
@@ -76,10 +100,63 @@ function log.guard(where, fn, ...)
 	return a, b, c
 end
 
+-- Startup watch for games that close without a crash log (coop_boot.txt): a heartbeat every second for the first
+-- minute (how far did it get: splash, menu, level, session), and a trace of whoever asks the game to quit.
+function log.watchBoot()
+	local start, last, frames = G.love.timer.getTime(), -1, 0
+
+	table.insert(COOP.frameFns, function()
+		frames = frames + 1
+
+		local t = math.floor(G.love.timer.getTime() - start)
+
+		if t > last and t <= 60 then
+			last = t
+
+			local s = COOP.net.session
+
+			COOP.boot(string.format("alive frame=%d splash=%s menu=%s level=%s session=%s/%s", frames,
+				tostring(G.splash and G.splash.images ~= nil and next(G.splash.images) ~= nil),
+				tostring(G.mainMenu and G.mainMenu.active), tostring(game.worldObject ~= nil),
+				tostring(s and s.role), tostring(s and s.state)))
+		end
+	end)
+
+	local function traced(owner, name, label)
+		local orig = owner and owner[name]
+
+		if type(orig) == "function" then
+			owner[name] = function(...)
+				local msg = "QUIT via " .. label .. ": " .. (G.debug.traceback():gsub("\n%s*", " / ")):sub(1, 800)
+
+				COOP.boot(msg)
+				pcall(G.love.filesystem.append, "coop_log.txt", G.os.date("%H:%M:%S ") .. msg .. "\n")
+
+				return orig(...)
+			end
+		end
+	end
+
+	traced(G.love.event, "quit", "love.event.quit")
+	traced(G.os, "exit", "os.exit")
+
+	-- love.quit runs on every orderly shutdown (window closed too). The game has none: a logging one, returning
+	-- nothing so the quit goes ahead. No "QUIT" line at all before a close means the process died (native crash).
+	if G.love.quit == nil then
+		G.love.quit = function()
+			COOP.boot("QUIT: game shutting down normally (window closed or quit)")
+			pcall(G.love.filesystem.append, "coop_log.txt", G.os.date("%H:%M:%S ") .. "QUIT: game shutting down normally\n")
+		end
+	else
+		traced(G.love, "quit", "love.quit")
+	end
+end
+
 local titleTimer = 0
 
 -- Called from the per-frame tick: keeps the window title on the live status line.
 function log.tick(dt)
+	rotateOnce()
 	titleTimer = titleTimer - dt
 
 	if titleTimer <= 0 then

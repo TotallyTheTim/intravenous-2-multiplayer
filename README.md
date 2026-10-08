@@ -78,6 +78,9 @@ All of this happens in the **Multiplayer** panel on the main menu.
 **Bug reports:** post in the Workshop page's Bug Reports thread. Include the F8 screenshot and
 `coop_log.txt` from `%APPDATA%\intravenous2` (every player's, if you can). After a crash, the log from
 before the restart is `coop_log_prev.txt`.
+For things that look different on two screens (an enemy, door or dropped gun in another spot), also send
+`coop_sync_states_p<n>.txt` from the same folder, from the host and the joiner. It records the last 3
+multiplayer sessions, several times a second.
 
 ## Credits
 

@@ -3,7 +3,7 @@
 -- here and shares state through the COOP global (mod files share one env table).
 
 COOP = {
-	VERSION = "0.4.20",
+	VERSION = "0.4.21",
 	WORKSHOP_ID = "3814521793",
 	DEBUG = true, -- test build: agent bridge, overlay, F6/F7/F11 helpers, localhost menu (package.py sets false)
 	players = {},      -- slot -> playerActor; slot 1 is always the game's own player
@@ -105,7 +105,7 @@ end
 
 for _, module in ipairs({ "coop/log", "coop/context", "coop/input", "coop/players", "coop/ai", "coop/camera",
 	"coop/debug", "coop/net/steam", "coop/net/transport", "coop/net/session", "coop/net/snapshot",
-	"coop/net/sync_players", "coop/net/sync_npcs", "coop/net/sync_world", "coop/net/sync_dialogue", "coop/revive", "coop/spectate",
+	"coop/net/sync_players", "coop/net/sync_npcs", "coop/net/sync_world", "coop/net/sync_dialogue", "coop/net/sync_log", "coop/revive", "coop/spectate",
 	"coop/pointer", "coop/menu", "coop/agent" }) do
 	COOP.boot("loading " .. module)
 	require(module)
@@ -127,6 +127,9 @@ table.insert(COOP.frameFns, function()
 end)
 table.insert(COOP.frameFns, function()
 	COOP.log.guard("outline", COOP.pointer.tick)
+end)
+table.insert(COOP.frameFns, function(dt)
+	COOP.log.guard("sync log", COOP.net.syncLog.update, dt)
 end)
 table.insert(COOP.frameFns, COOP.agent.tick)
 

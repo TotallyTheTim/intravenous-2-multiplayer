@@ -22,6 +22,7 @@ local sw = {
 	HOST_LOCK = 2,
 	disagree = setmetatable({}, { __mode = "k" }),
 	hostLock = setmetatable({}, { __mode = "k" }),
+	lastReport = setmetatable({}, { __mode = "k" }), -- host: door -> network ID of the joiner that last reported it (log)
 	-- Doors near a joiner are re-sent this often even unchanged (the stream is unreliable and change-only, and a
 	-- joiner's local physics can move a door the host's copy never touched); all doors every DOOR_FULL_EVERY.
 	DOOR_NEAR_EVERY = 0.3,
@@ -783,6 +784,7 @@ session.on("cdoors", function(msg)
 
 		if validDoor(d) then
 			applyDoor(d, s)
+			sw.lastReport[d] = msg.n
 		end
 	end
 end)

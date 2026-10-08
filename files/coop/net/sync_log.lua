@@ -6,6 +6,9 @@
 --   n<id>    = x,y,view                     a<id>    = hp,alertness,state,anim1,anim2,legs,unconscious,dead,
 --                                                      suspicion,weapon,mag   (corpses keep their n/a entries)
 --   d<id>    = kind,angle (deg) | x/y,opened,locked
+--   e<id>    = door internals: angular speed (deg/s),moving,closing,targetRotation,bashing,doorHealth,lockBroken,
+--              lastOpener,touching now,last pusher,joiner own-state hold left (ms),host lock left (ms),
+--              host disagrees since (ms),host: last joiner door report from (actors: p<netId> or object ID, "+")
 --   i<key>   = class,x,y            (dropped guns keyed by their network tag "w<wid>", the rest by object ID)
 -- Other lines: "#S <date> <version> <role> p<n>" starts a session, "#W <host tick> <mapID>" a world (level, reload).
 -- A tick is 1/60 s of the host's clock since the session start (the game has no fixed tick: players move every
@@ -29,6 +32,7 @@ local sl = {
 	samples = 0,
 	last = {}, -- key -> value string of the previous line
 	world = nil,
+	pusher = setmetatable({}, { __mode = "k" }), -- door -> the last actors seen touching it
 }
 COOP.net.syncLog = sl
 
@@ -77,8 +81,45 @@ local function id(o)
 end
 
 -- Values joined with plain ".." (no varargs/table per entity): a sample builds a few hundred of these.
+local function ref(a)
+	if type(a) ~= "table" then
+		return a
+	end
+
+	local n = P.api.isCoopPlayer(a) and P.api.netId(a)
+
+	return n and ("p" .. n) or id(a)
+end
+
+local function msLeft(t, now)
+	return t and t > now and math.floor((t - now) * 1000) or nil
+end
+
+-- What the door code and the door sync (COOP.net.world) hold about a door: why it is where it is.
+local function doorInternals(o, now)
+	local sw, v = COOP.net.world, val
+	local touching = {}
+
+	for _, a in pairs(o.touchers or {}) do
+		touching[#touching + 1] = ref(a)
+	end
+
+	table.sort(touching)
+	touching = table.concat(touching, "+")
+
+	if touching ~= "" then
+		sl.pusher[o] = touching
+	end
+
+	return v(math.deg(o.body:getAngularVelocity())) .. "," .. flag(o.moving) .. "," .. flag(o.closing) .. ","
+		.. v(o.targetRotation) .. "," .. flag(o.bashing) .. "," .. v(o.doorHealth) .. "," .. flag(o.lockBroken) .. ","
+		.. v(o.lastOpener and ref(o.lastOpener) or o.lastOpenerID) .. "," .. touching .. "," .. v(sl.pusher[o]) .. ","
+		.. v(msLeft(sw.localUntil[o], now)) .. "," .. v(msLeft(sw.hostLock[o], now)) .. ","
+		.. v(sw.disagree[o] and math.floor((now - sw.disagree[o]) * 1000)) .. "," .. v(sw.lastReport[o] and ("p" .. sw.lastReport[o]))
+end
+
 local function collect()
-	local cur, v = {}, val
+	local cur, v, now = {}, val, love.timer.getTime()
 
 	for slot = 1, 4 do
 		local p = P[slot]
@@ -121,6 +162,8 @@ local function collect()
 			else
 				cur["d" .. id(o)] = "w," .. v(math.deg(o.body:getAngle())) .. "," .. state
 			end
+
+			cur["e" .. id(o)] = doorInternals(o, now)
 		elseif ITEMS[class] and o._isValid ~= false then
 			local x, y = o.x, o.y
 

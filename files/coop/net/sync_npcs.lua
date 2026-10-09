@@ -1,7 +1,8 @@
 -- NPC sync. The host's NPCs are the real ones; the client's are puppets.
 --   Host: ~15 Hz "npcs" state (changed fields per NPC, full set every FULL_EVERY seconds against packet
---         loss) + reliable events "nfire" (shot, for visuals) and "ndie" (death with attacker) + a reliable
---         "nchk" digest every CHECK_EVERY seconds (who is dead, each living NPC's pose) that the client
+--         loss) + reliable events "nfire" (shot, for visuals), "ndie" (death with attacker and spot) and "nrem"
+--         (NPCs gone from the world: civilians that fled the map) + a reliable "nchk" digest every CHECK_EVERY
+--         seconds (who is dead, each living NPC's pose, where every tagged dropped gun lies) that the client
 --         checks its puppets against: fixes and logs a puppet standing/sitting wrong or alive when dead.
 --   Client: no AI (goon.finishUpdate = state machine + detection is skipped), movement code idled, body
 --         position/velocity/facing/animation/health applied from the host. Local deaths are blocked;
@@ -21,6 +22,7 @@ local sn = {
 	checkTimer = 0,
 	deathTries = {}, -- client: id -> digests that found this puppet alive while the host's NPC is dead
 	last = {}, -- host: id -> last sent state
+	present = {}, -- host: id -> true for every NPC in the world at the last send (removals become "nrem")
 	targets = {}, -- client: id -> latest state
 	applying = false,
 }
@@ -82,6 +84,8 @@ local function stateOf(npc)
 		hp = npc.health,
 		unc = npc.unconscious and true or false,
 		al = npc.alertnessID,
+		-- Its gun's rounds: a puppet's shots and reloads are its own, and the gun it drops keeps them (15 vs 0).
+		mg = npc.weapon and npc.weapon.mag,
 	}
 end
 
@@ -95,7 +99,8 @@ local function sendStates(full)
 			-- The full set also names the dead: a client that missed an "ndie" (loading, packet order) still
 			-- puts that NPC down instead of keeping it standing.
 			if full then
-				list[#list + 1] = { id = id, dead = true }
+				list[#list + 1] = { id = id, dead = true, x = math.floor(npc.x + 0.5), y = math.floor(npc.y + 0.5),
+					va = math.floor(npc.viewAngle or 0) }
 			end
 		elseif id then
 			local s = stateOf(npc)
@@ -123,6 +128,57 @@ local function sendStates(full)
 	if #list > 0 then
 		session.send({ t = "npcs", l = list }, false)
 	end
+
+	-- Civilians that flee leave the map: the host's world removes them, a joiner's puppets stood there for good
+	-- (87 frozen pedestrians on joiners in Industrial Front, 2026-10-08).
+	-- Only within one running world: IDs repeat across levels, and a reset or load empties the list for a moment.
+	local w = game.worldObject
+
+	if sn.presentWorld ~= w or w.isResetting or COOP.net.snapshot.loading then
+		sn.presentWorld, sn.present = w, {}
+
+		return
+	end
+
+	local present, gone = {}, {}
+
+	for _, npc in ipairs(w:getNPCs()) do
+		local id = npc.getID and npc:getID()
+
+		if id then
+			present[id] = true
+		end
+	end
+
+	for id in pairs(sn.present) do
+		if not present[id] then
+			gone[#gone + 1] = id
+			sn.last[id] = nil
+		end
+	end
+
+	sn.present = present
+
+	if #gone > 0 then
+		session.send({ t = "nrem", l = gone }, true)
+	end
+end
+
+-- A dead puppet died where its own (frozen) state put it: a goon that sat at a desk when the level started
+-- fell back onto its chair, up to 900 units from where the host's goon died, its gun with it (2026-10-08).
+local function placeCorpse(npc, x, y, va)
+	-- And its facing: a puppet's corpse lay the way its frozen puppet faced (30-170 degrees off the host's).
+	if va and npc.viewAngle and math.abs((va - npc.viewAngle + 180) % 360 - 180) > 5 then
+		COOP.log.guard("corpse facing", npc.setViewAngle, npc, va)
+	end
+
+	if x and y and ((npc.x - x) ^ 2 + (npc.y - y) ^ 2) > 16 then
+		if npc.body and not npc.body:isDestroyed() then
+			npc.body:setPosition(x, y)
+		end
+
+		COOP.log.guard("corpse spot", npc.setPos, npc, x, y)
+	end
 end
 
 session.on("npcs", function(msg)
@@ -139,8 +195,11 @@ session.on("npcs", function(msg)
 			if npc and not npc.dead and npc.die then
 				sn.applying = true
 				npc.coopHostDeath = true
+				npc.coopDeathX, npc.coopDeathY, npc.coopDeathVa = s.x, s.y, s.va
 				COOP.log.guard("npc die (resync)", npc.die, npc, nil)
 				sn.applying = false
+			elseif npc and npc.dead then
+				placeCorpse(npc, s.x, s.y, s.va) -- also follows a body the host's players carried away
 			end
 		else
 			sn.targets[s.id] = s
@@ -166,6 +225,16 @@ local function applyTargets(dt)
 			npc.body:setLinearVelocity(s.vx, s.vy)
 			npc:setTargetViewAngle(s.va)
 
+			-- Turning toward the target is the AI's job, which puppets skip: idle NPCs kept facing 30-170 degrees off
+			-- the host's for minutes (2026-10-08 log). Turned here, the short way round.
+			if npc.viewAngle and npc.setViewAngle then
+				local d = (s.va - npc.viewAngle + 180) % 360 - 180
+
+				if math.abs(d) > 0.5 then
+					npc:setViewAngle(npc.viewAngle + d * k)
+				end
+			end
+
 			-- Every frame: the puppet's own idle/walk code would otherwise put its animation back.
 			local av = npc.avatar
 
@@ -185,6 +254,10 @@ local function applyTargets(dt)
 			end
 
 			npc.health = s.hp
+
+			if s.mg and npc.weapon then
+				npc.weapon.mag = s.mg
+			end
 
 			if s.unc ~= (npc.unconscious and true or false) then
 				sn.applying = true
@@ -273,13 +346,15 @@ if goon then
 	-- check (_die -> makeFallen) and leave the puppet lying there while the host's NPC was fine. Local
 	-- damage and knockouts are ignored too; health and unconsciousness come in the host's state stream.
 	-- goon.die only queues the death; _die runs later from the world's death check. So the host's death
-	-- message marks the NPC (coopHostDeath) and _die lets exactly those through.
+	-- message marks the NPC (coopHostDeath) and _die lets exactly those through, with the setUnconscious of its
+	-- makeFallen: blocked, every joiner corpse stayed "conscious" (not prone, living physics filter, other
+	-- corpse animation, dead-fighter counters short; 19/19 goons, 2026-10-08 log).
 	for _, name in ipairs({ "_die", "takeDamage", "setUnconscious" }) do
 		local orig = goon[name]
 
 		if orig then
 			goon[name] = function(self, ...)
-				if puppets() and not sn.applying and not (name == "_die" and self.coopHostDeath) then
+				if puppets() and not sn.applying and not (name ~= "takeDamage" and self.coopHostDeath) then
 					if name == "_die" then
 						self.IN_DEATH_QUEUE = nil -- else die() ignores this NPC for good
 					end
@@ -289,6 +364,21 @@ if goon then
 
 				return orig(self, ...)
 			end
+		end
+	end
+
+	-- The death itself (queued by die) can still put the body on the puppet's own spot: back to the host's.
+	local origRealDie = goon._die
+
+	if origRealDie then
+		goon._die = function(self, ...)
+			local r = { origRealDie(self, ...) }
+
+			if puppets() and self.dead and self.coopDeathX then
+				placeCorpse(self, self.coopDeathX, self.coopDeathY, self.coopDeathVa)
+			end
+
+			return unpack(r)
 		end
 	end
 
@@ -317,7 +407,8 @@ if goon then
 		end
 
 		if session.isHost() and session.ready() then
-			session.send({ t = "ndie", id = self:getID(), att = ref(attacker) }, true)
+			session.send({ t = "ndie", id = self:getID(), att = ref(attacker), x = self.x, y = self.y, va = self.viewAngle,
+				mg = self.weapon and self.weapon.mag }, true)
 		end
 
 		return origDie(self, attacker, ...)
@@ -367,6 +458,22 @@ session.on("ntalk", function(msg)
 	end
 end)
 
+session.on("nrem", function(msg)
+	if not puppets() or game.worldObject.isResetting or COOP.net.snapshot.loading then
+		return
+	end
+
+	for _, id in ipairs(msg.l or {}) do
+		local npc = game.getObjectByID(id)
+
+		sn.targets[id] = nil
+
+		if npc and npc.remove and not P.api.isCoopPlayer(npc) then
+			COOP.log.guard("npc remove", npc.remove, npc)
+		end
+	end
+end)
+
 session.on("ndie", function(msg)
 	local npc = puppets() and game.getObjectByID(msg.id)
 
@@ -374,6 +481,12 @@ session.on("ndie", function(msg)
 		sn.targets[msg.id] = nil
 		sn.applying = true
 		npc.coopHostDeath = true
+		npc.coopDeathX, npc.coopDeathY, npc.coopDeathVa = msg.x, msg.y, msg.va
+		if msg.mg and npc.weapon then
+			npc.weapon.mag = msg.mg -- the gun it drops now
+		end
+
+		placeCorpse(npc, msg.x, msg.y, msg.va) -- before the death: the gun it drops lands here too
 		COOP.log.guard("npc die", npc.die, npc, deref(msg.att))
 		sn.applying = false
 	end
@@ -396,7 +509,16 @@ local function sendCheck()
 		end
 	end
 
-	session.send({ t = "nchk", d = dead, l = alive }, true)
+	-- Every tagged dropped gun's spot: a goon's gun drops on each machine where that machine's goon fell.
+	local guns = {}
+
+	for _, o in ipairs(game.worldObject.objects or {}) do
+		if o.class == "dropped_weapon" and o.coopWid and o._isValid ~= false then
+			guns[#guns + 1] = { w = o.coopWid, x = math.floor(o.x + 0.5), y = math.floor(o.y + 0.5) }
+		end
+	end
+
+	session.send({ t = "nchk", d = dead, l = alive, g = guns }, true)
 end
 
 local function poseText(a1, a2, lg)
@@ -498,6 +620,30 @@ session.on("nchk", function(msg)
 
 	sn.checkAlertness()
 
+	local tagged = {}
+
+	for _, o in ipairs(msg.g and game.worldObject.objects or {}) do
+		if o.coopWid and o._isValid ~= false then
+			tagged[o.coopWid] = o
+		end
+	end
+
+	for _, gun in ipairs(msg.g or {}) do
+		local o = tagged[gun.w]
+
+		if o and o.x and ((o.x - gun.x) ^ 2 + (o.y - gun.y) ^ 2) > 16 then
+			if o.body and not o.body:isDestroyed() then
+				o.body:setPosition(gun.x, gun.y)
+			end
+
+			if o.setPos then
+				COOP.log.guard("gun spot", o.setPos, o, gun.x, gun.y)
+			else
+				o.x, o.y = gun.x, gun.y
+			end
+		end
+	end
+
 	for _, h in ipairs(msg.l or {}) do
 		local npc = game.getObjectByID(h.id)
 		local av = npc and npc.avatar
@@ -545,7 +691,7 @@ end)
 
 function sn.tick(dt)
 	if not session.ready() or not game.worldObject then
-		sn.targets, sn.last, sn.deathTries = {}, {}, {}
+		sn.targets, sn.last, sn.deathTries, sn.present = {}, {}, {}, {}
 
 		return
 	end

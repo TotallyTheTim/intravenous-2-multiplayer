@@ -47,6 +47,17 @@ local function wrap(class, mobile)
 	return orig
 end
 
+-- A joiner's Steve has no debrief/inquiry ID of its own (the host starts the cutscene), so replaying the host's
+-- "begin debrief" wrote a fact keyed nil: the pick crashed halfway and the joiner's dialogue stayed open
+-- (hideout, 2026-10-08). A nil key is never a fact.
+local origFactTable = game.setPlaythroughFactTable
+
+game.setPlaythroughFactTable = function(fact, key, ...)
+	if key ~= nil then
+		return origFactTable(fact, key, ...)
+	end
+end
+
 local origPick = wrap(G.dialogue, false)
 local origMobilePick = wrap(G.dialogueMobile, true)
 

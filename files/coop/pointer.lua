@@ -293,8 +293,15 @@ local function fit(font, text, w)
 		return text
 	end
 
+	-- Whole characters: cutting a byte off a Cyrillic (any multi-byte) name left broken UTF-8, which LÖVE refuses.
 	while #text > 0 and font:getWidth(text .. "...") > w do
-		text = text:sub(1, -2)
+		local cut = #text
+
+		while cut > 1 and text:byte(cut) >= 128 and text:byte(cut) < 192 do -- a UTF-8 continuation byte
+			cut = cut - 1
+		end
+
+		text = text:sub(1, cut - 1)
 	end
 
 	return text .. "..."

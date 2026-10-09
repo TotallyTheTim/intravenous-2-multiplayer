@@ -440,8 +440,6 @@ local function bashOut(p)
 	end)
 end
 
-local peekPatched = {} -- classes whose getPeekAngle is nil-safe
-
 function playerActor.setState(self, state, ...)
 	local own = self == P[1] and self == game.playerActor and not context.inSwap() and sp.online()
 
@@ -455,31 +453,17 @@ function playerActor.setState(self, state, ...)
 		session.send({ t = "cbash" }, true)
 	end
 
-	-- A teammate bashed in a door while you started lockpicking it: the lockpick state's peek angle was read
-	-- before its door normals were set (atan2 nil, crash). Vanilla never gets there with nil normals, so a
-	-- nil-safe getPeekAngle on the class that defines it only changes this case. Patched once per class, found lazily.
-	if state and state.getPeekAngle then
-		local cls = state
+	-- Peek/lockpick states take their door's peek side on entry. The game only enters them when there is one
+	-- (getCanPeek), but a door a teammate opened, bashed or swung in between has none: onEntered died on the nil
+	-- normals and the next update crashed (player_lockpicking_enter, enterTime nil). Don't enter the state then.
+	if state and state.getPeekAngle and state.object and state.object.getPeekSide and not state.object:getPeekSide(self) then
+		COOP.log.info("no peek side for " .. tostring(state.id) .. ", not entering it")
 
-		while cls and not rawget(cls, "getPeekAngle") do
-			local mt = getmetatable(cls)
-			cls = mt and type(mt.__index) == "table" and mt.__index or nil
+		if self.state and self.state.getPeekAngle then
+			self:returnToNormal()
 		end
 
-		if cls and not peekPatched[cls] then
-			peekPatched[cls] = true
-			local origPeek = cls.getPeekAngle
-
-			cls.getPeekAngle = function(st, ...)
-				if st.xNormal == nil or st.yNormal == nil then
-					COOP.log.info("peek angle without door normals (" .. tostring(st.id) .. "), using 0")
-
-					return 0
-				end
-
-				return origPeek(st, ...)
-			end
-		end
+		return
 	end
 
 	local r = { pcall(origSetState, self, state, ...) }

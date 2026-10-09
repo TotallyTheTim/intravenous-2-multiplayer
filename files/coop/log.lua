@@ -100,25 +100,59 @@ function log.guard(where, fn, ...)
 	return a, b, c
 end
 
+-- Silent exits (no crashlog, no QUIT line) and slow long sessions: every second coop_alive_<pid>.txt is
+-- overwritten with what this instance was doing (state, last net traffic, Lua heap, graphics objects), so after a
+-- silent death it holds the last second before it, and side by side over a session it shows what grows.
+local function heartbeat(frames, worst)
+	local s = COOP.net.session
+	local p = COOP.players[1]
+	local st = G.love.graphics.getStats()
+	local counts, parts = s and s.counts or {}, {}
+
+	for t, n in pairs(counts) do
+		parts[#parts + 1] = t .. "=" .. n
+	end
+
+	table.sort(parts)
+
+	if s then
+		s.counts = {}
+	end
+
+	local text = string.format("%s frame=%d fps=%d worst_dt=%.3f lua_kb=%d tex_mb=%.0f images=%d canvases=%d fonts=%d "
+		.. "draws=%d frameFns=%d level=%s session=%s/%s P1=%s msgs: %s | last: %s",
+		G.os.date("%H:%M:%S"), frames, G.love.timer.getFPS(), worst, G.collectgarbage("count"), st.texturememory / 1048576,
+		st.images, st.canvases, st.fonts, st.drawcalls, #COOP.frameFns, tostring(game.worldObject ~= nil),
+		tostring(s and s.role), tostring(s and s.state), tostring(p and p.state and p.state.id),
+		table.concat(parts, " "), tostring(log.lines[#log.lines]))
+
+	pcall(G.love.filesystem.write, "coop_alive_" .. tostring(COOP.agent and COOP.agent.pid) .. ".txt", text)
+end
+
 -- Startup watch for games that close without a crash log (coop_boot.txt): a heartbeat every second for the first
 -- minute (how far did it get: splash, menu, level, session), and a trace of whoever asks the game to quit.
 function log.watchBoot()
-	local start, last, frames = G.love.timer.getTime(), -1, 0
+	local start, last, frames, worst = G.love.timer.getTime(), -1, 0, 0
 
-	table.insert(COOP.frameFns, function()
+	table.insert(COOP.frameFns, function(dt)
 		frames = frames + 1
+		worst = math.max(worst, dt or 0)
 
 		local t = math.floor(G.love.timer.getTime() - start)
 
-		if t > last and t <= 60 then
+		if t > last then
 			last = t
+			pcall(heartbeat, frames, worst)
+			worst = 0
 
-			local s = COOP.net.session
+			if t <= 60 then
+				local s = COOP.net.session
 
-			COOP.boot(string.format("alive frame=%d splash=%s menu=%s level=%s session=%s/%s", frames,
-				tostring(G.splash and G.splash.images ~= nil and next(G.splash.images) ~= nil),
-				tostring(G.mainMenu and G.mainMenu.active), tostring(game.worldObject ~= nil),
-				tostring(s and s.role), tostring(s and s.state)))
+				COOP.boot(string.format("alive frame=%d splash=%s menu=%s level=%s session=%s/%s", frames,
+					tostring(G.splash and G.splash.images ~= nil and next(G.splash.images) ~= nil),
+					tostring(G.mainMenu and G.mainMenu.active), tostring(game.worldObject ~= nil),
+					tostring(s and s.role), tostring(s and s.state)))
+			end
 		end
 	end)
 
@@ -197,6 +231,19 @@ log.drawCalls = 0
 
 -- love.draw runs every frame in menus and levels alike, so the mod's per-frame work (network, agent,
 -- title) hangs off it rather than off the player update.
+-- A drawing that errors between its push and pop left the push on the stack: one more every frame until LÖVE's
+-- stack limit crashed the game (a Cyrillic name broke the health bar every frame, 2026-10-08). Unwind after it.
+local function drawGuard(where, fn)
+	local g = love.graphics
+	local depth = g.getStackDepth()
+
+	log.guard(where, fn)
+
+	while g.getStackDepth() > depth do
+		g.pop()
+	end
+end
+
 function render.onFrameFinished(self, ...)
 	log.drawCalls = log.drawCalls + 1
 
@@ -207,7 +254,7 @@ function render.onFrameFinished(self, ...)
 	end
 
 	-- Player-facing screen-space drawing (teammate pointer), before the debug overlay.
-	log.guard("pointer", function()
+	drawGuard("pointer", function()
 		if COOP.pointer then
 			local g = love.graphics
 
@@ -222,7 +269,7 @@ function render.onFrameFinished(self, ...)
 	end)
 
 	if log.visible then
-		log.guard("overlay", function()
+		drawGuard("overlay", function()
 			local g = love.graphics
 
 			g.push("all")
@@ -267,7 +314,7 @@ function render.onFrameFinished(self, ...)
 
 	-- Short player-facing notices (COOP.notify): connection events etc., top of the screen.
 	if COOP.toast and love.timer.getTime() < COOP.toast.untilTime then
-		log.guard("toast", function()
+		drawGuard("toast", function()
 			local g = love.graphics
 
 			g.push("all")
@@ -289,7 +336,7 @@ function render.onFrameFinished(self, ...)
 
 	-- With the Multiplayer panel open the panel shows it instead (the banner covered the panel).
 	if COOP.banner and not (COOP.menu and COOP.menu.isOpen()) then
-		log.guard("banner", function()
+		drawGuard("banner", function()
 			local g = love.graphics
 
 			g.push("all")

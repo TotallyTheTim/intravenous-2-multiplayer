@@ -529,8 +529,18 @@ local SYSTEM_COMMANDS = {
 local function blockForSurvivor()
 	-- Online: this screen's player is down while a teammate is up (spectating). R on the death screen would reset
 	-- everyone's level mid-game, and other keys would drive the corpse.
+	-- A joiner who connected during the game over isn't in this world yet (its snapshot waits for the reset), so it
+	-- is no survivor: counting it left R doing nothing and both players waiting on each other.
 	if COOP.net.session.role and P[1] and P[1].dead and P[1] == game.playerActor then
-		return #players.alive() > 0
+		local pending = COOP.net.snapshot and COOP.net.snapshot.pending or {}
+
+		for _, p in ipairs(players.alive()) do
+			if not (p.coopNet and pending[p.coopNet]) then
+				return true
+			end
+		end
+
+		return false
 	end
 
 	return players.survivorSource() ~= nil and not game.playerActor.dead

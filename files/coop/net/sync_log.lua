@@ -7,8 +7,9 @@
 --                                                      suspicion,weapon,mag   (corpses keep their n/a entries)
 --   d<id>    = kind,angle (deg) | x/y,opened,locked
 --   e<id>    = door internals: angular speed (deg/s),moving,closing,targetRotation,bashing,doorHealth,lockBroken,
---              lastOpener,touching now,last pusher,joiner own-state hold left (ms),host lock left (ms),
---              host disagrees since (ms),host: last joiner door report from (actors: p<netId> or object ID, "+")
+--              lastOpener,touching now,last pusher,joiner: number of its report the host hasn't applied yet,
+--              moved by this machine's own player,host: last joiner report applied "p<n>:<number>"
+--              (actors: p<netId> or object ID, "+")
 --   i<key>   = class,x,y            (dropped guns keyed by their network tag "w<wid>", the rest by object ID)
 -- Other lines: "#S <date> <version> <role> p<n>" starts a session, "#W <host tick> <mapID>" a world (level, reload).
 -- A tick is 1/60 s of the host's clock since the session start (the game has no fixed tick: players move every
@@ -91,10 +92,6 @@ local function ref(a)
 	return n and ("p" .. n) or id(a)
 end
 
-local function msLeft(t, now)
-	return t and t > now and math.floor((t - now) * 1000) or nil
-end
-
 -- What the door code and the door sync (COOP.net.world) hold about a door: why it is where it is.
 local function doorInternals(o, now)
 	local sw, v = COOP.net.world, val
@@ -114,8 +111,8 @@ local function doorInternals(o, now)
 	return v(math.deg(o.body:getAngularVelocity())) .. "," .. flag(o.moving) .. "," .. flag(o.closing) .. ","
 		.. v(o.targetRotation) .. "," .. flag(o.bashing) .. "," .. v(o.doorHealth) .. "," .. flag(o.lockBroken) .. ","
 		.. v(o.lastOpener and ref(o.lastOpener) or o.lastOpenerID) .. "," .. touching .. "," .. v(sl.pusher[o]) .. ","
-		.. v(msLeft(sw.localUntil[o], now)) .. "," .. v(msLeft(sw.hostLock[o], now)) .. ","
-		.. v(sw.disagree[o] and math.floor((now - sw.disagree[o]) * 1000)) .. "," .. v(sw.lastReport[o] and ("p" .. sw.lastReport[o]))
+		.. v(sw.pending[o]) .. "," .. flag(o.coopLocalMove) .. ","
+		.. v(sw.acks[o] and ("p" .. sw.acks[o].n .. ":" .. sw.acks[o].sq))
 end
 
 local function collect()
@@ -262,7 +259,7 @@ local function start()
 end
 
 session.onState(function(state)
-	if state == "ready" and not sl.active then
+	if state == "ready" and COOP.NET_LOG and not sl.active then
 		start()
 	elseif sl.active and (state == "offline" or (state == "listening" and session.isHost())) then
 		flush()

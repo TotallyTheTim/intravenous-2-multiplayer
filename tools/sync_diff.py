@@ -19,17 +19,17 @@ FIELDS = {
     "d": ["kind", "angle/x", "y", "opened", "locked"],
     "i": ["class", "x", "y"],
     "e": ["angvel", "moving", "closing", "target", "bashing", "health", "lockBroken", "opener", "touching", "pusher",
-          "hold", "hostLock", "disagree", "report"],
+          "pending", "localMove", "ack"],
 }
-TOL = {"x": 16, "y": 16, "look": 25, "view": 25, "angle/x": 5}
+TOL = {"x": 16, "y": 16, "look": 25, "view": 25, "angle/x": 5, "health": 1}  # door health travels rounded
 # A joiner shows the host's world late (half a round trip, then 15 Hz puppet updates and smoothing): a joiner
 # value that matches what the host had up to LAG ticks earlier counts as the same.
 LAG = 24
 # A joiner's NPCs don't run AI, so their state/suspicion never follow the host's: hidden unless --all-fields.
 UNSYNCED = {"state", "sus"}
 # Door internals explain a door difference, they aren't one: shown with --all-fields, or read the files directly.
-UNSYNCED |= {"angvel", "moving", "closing", "target", "bashing", "touching", "pusher", "hold", "hostLock", "disagree",
-             "report", "opener"}
+UNSYNCED |= {"angvel", "moving", "closing", "target", "bashing", "touching", "pusher", "pending", "localMove", "ack",
+             "opener"}
 ANGLES = {"look", "view"}
 
 

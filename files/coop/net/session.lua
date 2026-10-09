@@ -422,6 +422,10 @@ local function onDisconnect(key, reason)
 end
 
 local function dispatch(msg)
+	session.counts = session.counts or {} -- per type, read and reset every second by the heartbeat (log.lua)
+	local t = tostring(msg.t)
+	session.counts[t] = (session.counts[t] or 0) + 1
+
 	for _, fn in ipairs(session.handlers[msg.t] or {}) do
 		COOP.log.guard("net " .. tostring(msg.t), fn, msg)
 	end

@@ -140,7 +140,7 @@ transport.traceUntil = 0
 local TRACED = { hello = true, welcome = true, roster = true, reject = true, ident = true }
 
 function transport.tracing()
-	return love.timer.getTime() < (transport.traceUntil or 0)
+	return COOP.NET_LOG and love.timer.getTime() < (transport.traceUntil or 0)
 end
 
 local function packetType(data)

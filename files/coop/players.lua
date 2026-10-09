@@ -974,3 +974,45 @@ events:addFunctionReceiver(players, function()
 	players.primaryActor = nil
 	players.pendingSpawn = players.anyRemoteSource()
 end, game.EVENTS.PLAYER_REMOVED)
+
+-- Slo-mo is global timescale on this machine: one player using it desyncs the other screens. No mission
+-- waits on it (USED_SLOMO is only the "never used slo-mo" achievements). Block the key and the auto
+-- kill-trigger; if it still starts (save load), turn it off the same frame.
+do
+	local origAttempt = playerActor.attemptSloMo
+	local origEnable = playerActor.sloMo.enable
+
+	function playerActor.attemptSloMo(...)
+		if COOP.net.session.ready() then
+			return
+		end
+
+		return origAttempt(...)
+	end
+
+	function playerActor.sloMo.enable(self, ...)
+		if COOP.net.session.ready() then
+			return
+		end
+
+		return origEnable(self, ...)
+	end
+end
+
+table.insert(COOP.frameFns, function()
+	if not COOP.net.session.ready() then
+		return
+	end
+
+	local sm = playerActor.sloMo
+
+	if sm and sm.active then
+		sm:disable(true)
+	end
+
+	local p = P[1]
+
+	if p and p.state and p.state.id == "player_using_inhaler" then
+		p:returnToNormal()
+	end
+end)

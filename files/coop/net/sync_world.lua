@@ -1,31 +1,25 @@
 -- World sync and online rules.
---   int   (reliable, both ways): a local player's interaction (object ID + option index), replayed on that
---         player's actor on the other side. Both worlds run the same interaction on the same object; the
---         host's world wins any race (an object already gone there is ignored).
---   doors (unreliable, host -> client): every door's state, on change plus a full set every few seconds:
---         swing doors by angle, sliding doors by position, garage/elevator doors by opened flag, plus health and
---         a shot-open lock. A joiner's own door code doesn't move its doors (NPC puppets, auto-close): it shows
---         the host's. Doors its own player moves it reports ("cdoors", numbered); it keeps those its own way
---         until the host's state carries that number back.
+--   int   (reliable, relayed): a local player's interaction (object ID + option index), replayed on that player's
+--         copy everywhere else. Every world runs the same interaction on the same object.
+--   doors / cams / boxes (unreliable, relayed): each machine streams the doors, security cameras and breaker boxes it
+--         owns (coop/net/own.lua), on change plus a full set every few seconds; everyone else shows them. A puppet
+--         door's own code (auto-close, NPC pushes, damage) doesn't run. A player pushing or using a door it doesn't
+--         own claims it and moves it right away.
 -- Online rules on the client: no level finish, no saving, no reset; the host decides and re-sends the
--- world. Losing the host returns the client to the main menu.
+-- world (session authority). Losing the host returns the client to the main menu.
 
 local sw = {
-	DOOR_RATE = 0.05, -- a joiner shows the host's doors as they come: 20 Hz keeps a swing smooth
-	-- Joiner door reports: each gets a number; the host's state carries the last number it applied per door.
-	seq = 0,
-	pending = setmetatable({}, { __mode = "k" }), -- joiner: door -> number of its latest report not yet applied
-	known = setmetatable({}, { __mode = "k" }), -- joiner: door -> last state reported or taken from the host
-	acks = setmetatable({}, { __mode = "k" }), -- host: door -> { n = joiner, sq = number } of the last report applied
-	-- Doors near a joiner are re-sent this often even unchanged (the stream is unreliable and change-only, and a
-	-- joiner's local physics can move a door the host's copy never touched); all doors every DOOR_FULL_EVERY.
+	DOOR_RATE = 0.05, -- viewers show the owner's doors as they come: 20 Hz keeps a swing smooth
+	known = setmetatable({}, { __mode = "k" }), -- puppet door -> last state applied from its owner
+	-- Owned doors near another player are re-sent this often even unchanged (the stream is unreliable and
+	-- change-only, and a viewer's local physics can nudge a puppet door); all owned doors every DOOR_FULL_EVERY.
 	DOOR_NEAR_EVERY = 0.3,
 	DOOR_NEAR_RANGE = 480,
 	nearTimer = 0,
 	DOOR_FULL_EVERY = 3,
 	timer = 0,
 	fullTimer = 0,
-	doors = nil, -- cached swing doors of the current world
+	doors = nil, -- cached doors of the current world
 	doorWorld = nil,
 	lastDoor = {},
 	CS_JOIN_DIST = 600, -- a joiner farther than this from the host when a cutscene starts is moved to the host
@@ -33,6 +27,7 @@ local sw = {
 COOP.net.world = sw
 
 local session = COOP.net.session
+local own = COOP.net.own
 local context = COOP.context
 local P = COOP.players
 local CONTROLLER = inputService.INPUT_TYPES.CONTROLLER
@@ -44,6 +39,10 @@ end
 
 local function isClient()
 	return session.isClient() and online()
+end
+
+local function puppet(obj)
+	return online() and own.isPuppet(obj)
 end
 
 -- Interactions --------------------------------------------------------------------------------------------
@@ -131,9 +130,9 @@ local function wrapDoorClass(class)
 					return orig(door, actorObj, ...)
 				end
 
+				own.claim(door) -- acting on it: ours from now on, the host confirms
 				session.send({ t = "dact", id = door:getID(), m = name }, true)
 				sw.inDact = true
-				door.coopLocalMove = true -- this player's own door action: the joiner reports it (sendLocalDoorChanges)
 				local r = { pcall(orig, door, actorObj, ...) }
 				sw.inDact = false
 
@@ -146,16 +145,19 @@ local function wrapDoorClass(class)
 		end
 	end
 
-	-- A joiner's doors are the host's. Its own door code started moves the host never made: NPC puppets
-	-- touching a door opened it (attemptMakeDoorMove) and the auto-close (startClosing) shut doors the host kept
-	-- open, 1-2.5 s open on one screen and shut on the other (2026-10-08 log). Only its own player's pushes and
-	-- door actions move a joiner's door; everything else comes in the host's stream.
+	-- A puppet door's own code doesn't move it: NPC puppets touching a door opened it (attemptMakeDoorMove) and the
+	-- auto-close (startClosing) shut doors kept open elsewhere, 1-2.5 s open on one screen and shut on the other
+	-- (2026-10-08 log). This machine's own player pushing it claims it instead.
 	local origMove, origClose = rawget(class, "attemptMakeDoorMove"), rawget(class, "startClosing")
 
 	if origMove then
 		class.attemptMakeDoorMove = function(door, ...)
-			if isClient() and not door.coopLocalMove and not sw.touchedBy(door, P[1]) then
-				return
+			if puppet(door) then
+				if not sw.touchedBy(door, P[1]) then
+					return
+				end
+
+				own.claim(door)
 			end
 
 			return origMove(door, ...)
@@ -164,7 +166,7 @@ local function wrapDoorClass(class)
 
 	if origClose then
 		class.startClosing = function(door, ...)
-			if isClient() and not door.coopLocalMove then
+			if puppet(door) then
 				return
 			end
 
@@ -172,18 +174,66 @@ local function wrapDoorClass(class)
 		end
 	end
 
-	-- Bullets and bashes hit doors on every machine, each with its own damage: a joiner's doors take the host's
-	-- (applyDoor), a lock shot open on one machine only stayed locked on the other.
+	-- Damage: the door's owner applies it (its stream carries health and a shot lock). A bullet or blast decides
+	-- like every hit (coop/net/hits.lua): the shooter's world, sent to the owner.
 	for _, name in ipairs({ "takeDoorDamage", "takeLockDamage" }) do
 		local orig = rawget(class, name)
 
 		if orig then
 			class[name] = function(door, ...)
-				if isClient() and not sw.applyingDamage then
+				if puppet(door) and not sw.applyingDamage then
 					return
 				end
 
 				return orig(door, ...)
+			end
+		end
+	end
+
+	local origBullet = rawget(class, "onHitBullet")
+
+	if origBullet and rawget(class, "takeDoorDamage") then
+		class.onHitBullet = function(door, bullet, pos, ...)
+			local att = bullet and bullet.getFirer and bullet:getFirer()
+			local what = COOP.net.hits.decide(door, nil, att)
+
+			if what == "apply" then
+				return origBullet(door, bullet, pos, ...)
+			end
+
+			-- The impact effects still play here.
+			local base = door.baseClass and door.baseClass.onHitBullet
+
+			if base then
+				COOP.log.guard("door hit effects", base, door, bullet, pos, ...)
+			end
+
+			if what == "send" and door.getID and door:getID() then
+				local lock = false
+
+				if not door.lockBroken and door.lockOffset and pos and door.body then
+					local a = door.body:getAngle()
+					local lx, ly = door.x + door.lockOffset * math.cos(a), door.y + door.lockOffset * math.sin(a)
+
+					lock = math.sqrt((lx - pos.x) ^ 2 + (ly - pos.y) ^ 2) <= (door.lockDamageDistance or 0)
+				end
+
+				session.send({ t = "hit", id = door:getID(), door = "bullet", dmg = bullet:getDamage(), lock = lock }, true)
+			end
+		end
+	end
+
+	local origBlast = rawget(class, "onHitExplosion")
+
+	if origBlast and rawget(class, "takeDoorDamage") then
+		class.onHitExplosion = function(door, blast, dmg, ...)
+			local att = blast and blast.getThrower and blast:getThrower()
+			local what = COOP.net.hits.decide(door, nil, att)
+
+			if what == "apply" then
+				return origBlast(door, blast, dmg, ...)
+			elseif what == "send" and door.getID and door:getID() then
+				session.send({ t = "hit", id = door:getID(), door = "blast", dmg = (dmg or 0) * 2 }, true)
 			end
 		end
 	end
@@ -312,8 +362,9 @@ local function sendCameras(dt)
 	local list = {}
 
 	for _, c in ipairs(securityCameras()) do
-		if c:isValid() then
-			list[#list + 1] = { c:getID(), c.curViewAng, c.turnDir, c.turnTime, c.disrupted and true or false, c.broken and true or false }
+		if c:isValid() and own.isMine(c) then
+			list[#list + 1] = { c:getID(), c.curViewAng, c.turnDir, c.turnTime, c.disrupted and true or false, c.broken and true or false,
+				own.genOf(c:getID()) }
 		end
 	end
 
@@ -322,7 +373,9 @@ local function sendCameras(dt)
 	end
 end
 
--- A camera the client breaks (its shot, its melee) is reported: the host's replay of that shot may miss.
+-- A camera breaks in its owner's world. Broken by a shot or melee decided elsewhere (coop/net/hits.lua), the owner
+-- hears it as "cambreak"; a puppet camera never breaks on its own (its owner's stream says when).
+--   cambreak (reliable, relayed): { id }
 local applyingCam = false
 
 for _, class in pairs(G.objects.registeredByID) do
@@ -330,11 +383,19 @@ for _, class in pairs(G.objects.registeredByID) do
 
 	if orig then
 		class.breakCam = function(cam, by, silent, ...)
-			if isClient() and not applyingCam and not cam.broken and cam.getID and cam:getID() then
+			if applyingCam or not online() or not (cam.getID and cam:getID()) then
+				return orig(cam, by, silent, ...)
+			end
+
+			local what = COOP.net.hits.decide(cam, nil, by)
+
+			if what == "send" and not cam.broken then
 				session.send({ t = "cambreak", id = cam:getID() }, true)
 			end
 
-			return orig(cam, by, silent, ...)
+			if what == "apply" then
+				return orig(cam, by, silent, ...)
+			end
 		end
 	end
 end
@@ -401,22 +462,26 @@ session.on("lamp", function(msg)
 end)
 
 session.on("cambreak", function(msg)
-	local c = session.isHost() and game.getObjectByID(msg.id)
+	local c = game.getObjectByID(msg.id)
 
-	if c and c.breakCam and not c.broken then
+	if c and c.breakCam and not c.broken and own.isMine(c) then
+		applyingCam = true
 		COOP.log.guard("camera broken by friend", c.breakCam, c, P.api.actorFor(msg.n)) -- noise as if their player broke it
+		applyingCam = false
 	end
 end)
 
 session.on("cams", function(msg)
-	if not isClient() then
+	if not online() then
 		return
 	end
 
 	for _, s in ipairs(msg.l) do
 		local c = game.getObjectByID(s[1])
 
-		if c and c.class == "security_camera" and c:isValid() then
+		own.sawState(s[1], msg.n, s[7])
+
+		if c and c.class == "security_camera" and c:isValid() and own.accept(s[1], msg.n, s[7]) then
 			COOP.log.guard("camera state", function()
 				-- breakCam, not setBroken: it also turns the light off. Setting only the flag made the camera
 				-- ignore this side's own hits afterwards (breakCam returns early when broken), so it never broke.
@@ -436,7 +501,7 @@ session.on("cams", function(msg)
 
 					return
 				elseif c.broken then
-					return -- broken here, the host hasn't heard yet: leave it dead
+					return -- broken here, its owner hasn't heard yet: leave it dead
 				end
 
 				c:loadCamMoveData({ curViewAng = s[2], turnDir = s[3], turnTime = s[4] })
@@ -495,11 +560,11 @@ session.on("disrupt", function(msg)
 	end
 end)
 
--- Breaker boxes: power on/off is the host's. A replayed flip could fail its angle check on the other side
--- (the copy stands a bit differently) and goons flip boxes back on only on the host, so the client's power
--- drifted. The host sends every box's state; the client follows a difference it sees twice in a row (a flip of
--- its own is still on its way to the host for the first one).
---   boxes (unreliable, host -> client, every CAM_RATE): { l = { {id, powered}, ... } }
+-- Breaker boxes: power on/off is the owner's. A replayed flip could fail its angle check on the other side
+-- (the copy stands a bit differently) and goons flip boxes back on only in their own world, so power drifted.
+-- Each owner sends its boxes' state; viewers follow a difference they see twice in a row (a flip of their own is
+-- still on its way for the first one).
+--   boxes (unreliable, relayed, every CAM_RATE): { l = { {id, powered, gen}, ... } }
 local function breakerBoxes()
 	if sw.boxWorld ~= game.worldObject then
 		sw.boxWorld, sw.boxes, sw.boxMiss = game.worldObject, {}, {}
@@ -518,8 +583,8 @@ local function sendBoxes()
 	local list = {}
 
 	for _, b in ipairs(breakerBoxes()) do
-		if b._isValid ~= false then
-			list[#list + 1] = { b:getID(), b.powered and true or false }
+		if b._isValid ~= false and own.isMine(b) then
+			list[#list + 1] = { b:getID(), b.powered and true or false, own.genOf(b:getID()) }
 		end
 	end
 
@@ -529,7 +594,7 @@ local function sendBoxes()
 end
 
 session.on("boxes", function(msg)
-	if not isClient() then
+	if not online() then
 		return
 	end
 
@@ -538,12 +603,18 @@ session.on("boxes", function(msg)
 	for _, s in ipairs(msg.l) do
 		local b = game.getObjectByID(s[1])
 
+		own.sawState(s[1], msg.n, s[3])
+
+		if not own.accept(s[1], msg.n, s[3]) then
+			b = nil
+		end
+
 		if b and b.class == "breaker_box" and not b.useless and not b.broken and (b.powered and true or false) ~= s[2] then
 			sw.boxMiss[s[1]] = (sw.boxMiss[s[1]] or 0) + 1
 
 			if sw.boxMiss[s[1]] >= 2 then
 				sw.boxMiss[s[1]] = nil
-				COOP.log.info("breaker box " .. tostring(s[1]) .. ": power " .. (s[2] and "on" or "off") .. " as on the host")
+				COOP.log.info("breaker box " .. tostring(s[1]) .. ": power " .. (s[2] and "on" or "off") .. " as its owner P" .. tostring(msg.n))
 				COOP.log.guard("breaker box power", s[2] and b.flipOn or b.flipOff, b)
 			end
 		else
@@ -652,10 +723,10 @@ end
 local function doorState(d)
 	local s = { k = doorKind(d), lk = d.locked and true or false }
 
-	-- "opened" for every kind: a door the client only saw swing (NPC or host opened it) kept opened=false,
-	-- so its door key offered "Open" on an open door and the action toggled it the wrong way on the host.
+	-- "opened" for every kind: a door a viewer only saw swing kept opened=false, so its door key offered "Open"
+	-- on an open door and the action toggled it the wrong way elsewhere.
 	s.op = d.opened and true or false
-	-- Damage is the host's (bullets hit doors on every machine, each its own amount): health and a shot lock.
+	-- Damage is the owner's: health and a shot lock.
 	s.hp = math.floor((d.doorHealth or 0) + 0.5)
 	s.lb = d.lockBroken and true or false
 
@@ -664,14 +735,6 @@ local function doorState(d)
 	elseif s.k == "slide" then
 		s.x, s.y = d.body:getPosition()
 		s.x, s.y = math.floor(s.x + 0.5), math.floor(s.y + 0.5)
-	end
-
-	-- Host: the last joiner door report applied here (network ID + its number), so that joiner knows this state
-	-- already includes its own change.
-	local ack = session.isHost() and sw.acks[d]
-
-	if ack then
-		s.an, s.as = ack.n, ack.sq
 	end
 
 	return s
@@ -691,29 +754,12 @@ local function sameDoor(a, b)
 	return a.a == b.a and a.x == b.x and a.y == b.y and a.op == b.op and a.lk == b.lk and a.hp == b.hp and a.lb == b.lb
 end
 
--- full: every door; near: also the unchanged doors close to a joiner.
-local function sendDoors(full, near)
-	local list = {}
-
-	for _, d in ipairs(allDoors()) do
-		if d._isValid ~= false and d.body and not d.body:isDestroyed() then
-			local s = doorState(d)
-			local prev = sw.lastDoor[d]
-
-			if full or not prev or not sameDoor(prev, s) or prev.as ~= s.as or (near and nearRemote(d)) then
-				sw.lastDoor[d] = s
-				s.id = d:getID()
-				list[#list + 1] = s
-			end
-		end
-	end
-
-	if #list > 0 then
-		session.send({ t = "doors", l = list }, false)
-	end
+local function validDoor(d)
+	return d and d.body and not d.body:isDestroyed() and d._isValid ~= false
 end
 
-local function applyDoor(d, s, fromHost)
+-- by: the player whose action opened it elsewhere (garage doors replay the open/close as that player).
+local function applyDoor(d, s, by)
 	if s.k == "swing" and d.setPivot then
 		local a = s.a / 100
 
@@ -735,16 +781,18 @@ local function applyDoor(d, s, fromHost)
 			d.body:setPosition(s.x, s.y)
 			d:setPos(s.x, s.y)
 		end
-	elseif s.k == "garage" and (d.opened and true or false) ~= s.op and d.interact and P.api.remotes()[1] then
-		-- Opened on the other side (by a player or an NPC); play the same open/close here.
-		local by = P.api.remotes()[1]
+	elseif s.k == "garage" and (d.opened and true or false) ~= s.op and d.interact then
+		-- Opened in its owner's world (by a player or an NPC); play the same open/close here.
+		by = by or P.api.remotes()[1] or P[1]
 
-		context.run(by, CONTROLLER, d.interact, d, by)
+		if by then
+			context.run(by, CONTROLLER, d.interact, d, by)
+		end
 	end
 
 	if s.k ~= "garage" then
 		d.opened = s.op
-		-- Following the host it isn't on its way anywhere of its own (a stale "closing" swung it back right after).
+		-- Following its owner it isn't on its way anywhere of its own (a stale "closing" swung it back right after).
 		d.closing = false
 	end
 
@@ -752,8 +800,8 @@ local function applyDoor(d, s, fromHost)
 		d:setLocked(s.lk)
 	end
 
-	-- The host's damage, through the door's own code (it breaks, splinters and drops its lock the same way).
-	if fromHost and s.hp then
+	-- The owner's damage, through the door's own code (it breaks, splinters and drops its lock the same way).
+	if s.hp then
 		sw.applyingDamage = true
 
 		if s.hp < (d.doorHealth or 0) and d.takeDoorDamage then
@@ -768,10 +816,6 @@ local function applyDoor(d, s, fromHost)
 	end
 end
 
-local function validDoor(d)
-	return d and d.body and not d.body:isDestroyed() and d._isValid ~= false
-end
-
 local function touchedBy(d, p)
 	for _, a in pairs(d.touchers or {}) do
 		if a == p then
@@ -782,93 +826,106 @@ end
 
 sw.touchedBy = touchedBy
 
--- Joiner: a door it reported is shown its own way until the host's state says it applied that report (an/as).
--- No timer: the host's stream for that door is ignored exactly until the host has caught up.
+own.register("door", {
+	list = function()
+		return game.worldObject and allDoors() or {}
+	end,
+	match = function(e)
+		return doorKind(e) ~= nil and e.body ~= nil
+	end,
+	reach = true,
+	save = doorState,
+	load = function(d, s)
+		if validDoor(d) then
+			applyDoor(d, s)
+		end
+	end,
+})
+
+own.register("camera", {
+	list = function()
+		return game.worldObject and securityCameras() or {}
+	end,
+	match = function(e)
+		return e.class == "security_camera"
+	end,
+	reach = true,
+})
+
+own.register("box", {
+	list = function()
+		return game.worldObject and breakerBoxes() or {}
+	end,
+	match = function(e)
+		return e.class == "breaker_box"
+	end,
+	reach = true,
+})
+
+-- full: every owned door; near: also the unchanged ones close to another player.
+local function sendDoors(full, near)
+	local list = {}
+
+	for _, d in ipairs(allDoors()) do
+		if validDoor(d) and own.isMine(d) then
+			local s = doorState(d)
+			local prev = sw.lastDoor[d]
+
+			s.g = own.genOf(d:getID())
+
+			if full or not prev or not sameDoor(prev, s) or prev.g ~= s.g or (near and nearRemote(d)) then
+				sw.lastDoor[d] = s
+				s.id = d:getID()
+				list[#list + 1] = s
+			end
+		else
+			sw.lastDoor[d] = nil
+		end
+	end
+
+	if #list > 0 then
+		session.send({ t = "doors", l = list }, false)
+	end
+end
+
 session.on("doors", function(msg)
-	if not isClient() then
+	if not online() then
 		return
 	end
 
-	local me = session.myId()
-
 	for _, s in ipairs(msg.l) do
 		local d = game.getObjectByID(s.id)
-		local pending = d and sw.pending[d]
 
-		if pending and s.an == me and (s.as or 0) >= pending then
-			sw.pending[d], pending = nil, nil
-		end
+		own.sawState(s.id, msg.n, s.g)
 
-		if validDoor(d) and not pending and not d.coopLocalMove then
-			applyDoor(d, s, true)
+		if validDoor(d) and own.accept(s.id, msg.n, s.g) then
+			applyDoor(d, s, P.api.actorFor(msg.n))
 			sw.known[d] = s
 		end
 	end
 end)
 
--- Doors the client's own player moves (pushes open, opens, closes, bashes, unlocks) would otherwise be reverted
--- by the host's stream, because the host's copy of that player doesn't touch them the same way. Only those are
--- reported: a door a joiner's NPC puppets bumped was sent too and moved the host's door (2026-10-08).
-local function sendLocalDoorChanges()
+-- Puppet doors: this machine's own player pushing one claims it (its push moves it right away). A puppet door's
+-- local code still flips flags it doesn't move (closing, opened=false) and the owner's stream only re-sends
+-- changes: open on one screen, "closed" on the other for up to 3 s (door_u_9, 2026-10-08). Back to the owner's
+-- last state at once.
+local function watchPuppetDoors()
 	local p = P[1]
 
-	if not p or p.dead then
-		return
-	end
-
-	local list = {}
-
 	for _, d in ipairs(allDoors()) do
-		if validDoor(d) then
-			local touching = touchedBy(d, p)
-
-			if touching then
-				d.coopLocalMove = true
-			end
-
-			if d.coopLocalMove then
-				local s, k = doorState(d), sw.known[d]
-
-				if not k or not sameDoor(k, s) then
-					sw.seq = sw.seq + 1
-					sw.known[d], sw.pending[d] = s, sw.seq
-					s.id, s.sq = d:getID(), sw.seq
-					list[#list + 1] = s
-				elseif not touching and not d.moving and not d.bashing then
-					d.coopLocalMove = nil -- came to rest and reported: the host's again
-				end
-			elseif not sw.pending[d] then
-				-- The joiner's door code still flips a door it doesn't move (closing, opened=false) and the host's
-				-- stream only re-sends changes: open on one screen, "closed" on the other for up to 3 s (door_u_9,
-				-- 2026-10-08). Back to the host's last state at once.
+		if validDoor(d) and own.isPuppet(d) then
+			if p and not p.dead and touchedBy(d, p) then
+				own.claim(d)
+			else
 				local k = sw.known[d]
 
 				if k and k.k ~= "garage" and ((d.opened and true or false) ~= k.op or (d.locked and true or false) ~= k.lk) then
-					applyDoor(d, k, false)
+					applyDoor(d, k)
 				end
 			end
 		end
 	end
-
-	if #list > 0 then
-		session.send({ t = "cdoors", l = list }, true)
-	end
 end
-
-session.on("cdoors", function(msg)
-	if not session.isHost() then
-		return
-	end
-
-	for _, s in ipairs(msg.l) do
-		local d = game.getObjectByID(s.id)
-
-		if validDoor(d) then
-			applyDoor(d, s, false)
-			sw.acks[d] = { n = msg.n, sq = s.sq }
-		end
-	end
-end)
 
 -- Client rules --------------------------------------------------------------------------------------------
 
@@ -1669,16 +1726,6 @@ function sw.tick(dt)
 	paceCutscenes()
 
 	sw.timer = sw.timer - dt
-
-	if session.isClient() then
-		if sw.timer <= 0 then
-			sw.timer = sw.DOOR_RATE
-			sendLocalDoorChanges()
-		end
-
-		return
-	end
-
 	sw.fullTimer = sw.fullTimer - dt
 	sw.nearTimer = sw.nearTimer - dt
 
@@ -1695,6 +1742,7 @@ function sw.tick(dt)
 			sw.nearTimer = sw.DOOR_NEAR_EVERY
 		end
 
+		watchPuppetDoors()
 		sendDoors(full, near)
 	end
 

@@ -172,7 +172,22 @@ session.on("hit", function(msg)
 
 	hits.applying = true
 
-	if msg.ko and target[msg.ko] then
+	if msg.door then
+		-- A door hit in the shooter's world (coop/net/sync_world.lua): the door's own damage code, as its hit would.
+		local sw = COOP.net.world
+
+		sw.applyingDamage = true
+
+		if target.takeDoorDamage then
+			COOP.log.guard("teammate door hit", target.takeDoorDamage, target, msg.dmg)
+		end
+
+		if msg.lock and target.takeLockDamage and not target.lockBroken then
+			COOP.log.guard("teammate lock hit", target.takeLockDamage, target, msg.dmg, target:getCenter())
+		end
+
+		sw.applyingDamage = false
+	elseif msg.ko and target[msg.ko] then
 		COOP.log.guard("teammate knockout", target[msg.ko], target, att)
 	elseif msg.dmg and target.takeDamage then
 		COOP.log.guard("teammate hit", target.takeDamage, target, msg.dmg, msg.k, att, att and att.weapon)

@@ -132,6 +132,37 @@ function debug.press(key)
 	G.love.keyreleased(key, key)
 end
 
+-- Aim without the real mouse (no window focus or input takeover): while set, this screen's player looks at the
+-- point or object instead of the cursor. Looking and aiming (aim line, shots) both read camera:mousePosition; this
+-- answers with the target, so a moving object stays aimed at. aimAt() with no arguments hands back to the mouse.
+-- Firing: COOP.players[1]:handleAimKey() then handleFireKey() (mp_scenarios.s_friendly_fire).
+function debug.aimAt(x, y)
+	debug.aimAtObject(x and { x = x, y = y } or nil)
+end
+
+function debug.aimAtObject(obj)
+	local p = COOP.players[1]
+
+	debug.aim = obj
+
+	if obj and p then
+		p:setLookDelta(obj.x - p.x, obj.y - p.y)
+		p:snapLookAngle()
+	end
+end
+
+local origMousePosition = camera.mousePosition
+
+function camera.mousePosition(self, floored, ...)
+	local t = debug.aim
+
+	if t then
+		return floored and math.floor(t.x) or t.x, floored and math.floor(t.y) or t.y
+	end
+
+	return origMousePosition(self, floored, ...)
+end
+
 local function pstate(p)
 	if not p then
 		return "-"

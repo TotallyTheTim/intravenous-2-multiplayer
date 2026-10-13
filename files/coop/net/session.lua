@@ -25,7 +25,7 @@ local transport = COOP.net.transport
 -- Messages about one player that other joiners need too: the host forwards them.
 local RELAY = {
 	ps = true, act = true, wep = true, climb = true, dact = true, int = true, loadout = true, wall = true, wdrop = true,
-	lamp = true, disrupt = true,
+	lamp = true, disrupt = true, zsmash = true,
 }
 
 -- Several modules may listen to one message type ("loaded": snapshot and loadout); all of them run.

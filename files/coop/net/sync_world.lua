@@ -943,6 +943,22 @@ session.onState(function(state)
 	end
 end)
 
+-- A joiner's copy is a player in a ready state, so it used to walk into the host's cutscene trigger and
+-- start a scene the host player was not standing in. Only this machine's own player can trip one.
+for _, class in pairs(G.objects.registeredByID) do
+	if type(class) == "table" and rawget(class, "class") == "cutscene_trigger" then
+		local origMatch = class.matchesFilter
+
+		class.matchesFilter = function(self, actor)
+			if actor ~= P[1] then
+				return false
+			end
+
+			return origMatch(self, actor)
+		end
+	end
+end
+
 -- Cutscenes come from the host only. A client's own trigger would fire in its copy of the world, maybe while
 -- its player is dead and the camera follows the host's avatar, and the cutscene would then take over that
 -- avatar. Instead the host revives everyone, sends that revive first, then names the cutscene; the client
@@ -959,21 +975,50 @@ do
 			return
 		end
 
-		if session.isHost() and COOP.net.dialogue then
-			COOP.net.dialogue.onCutsceneStarted()
-		end
+		-- Vent or closet: the game only queues the id. Sending now put the joiners in the scene alone, and
+		-- the host got the skip prompt later for a cutscene it was never standing in.
+		local st = game.playerActor and game.playerActor:getState()
+		local queued = st and st.CUTSCENE_BLOCKER
 
-		if session.isHost() and online() then
-			COOP.players.api.reviveAll()
-			COOP.net.players.sendHP() -- same reliable channel, so the revive arrives before the cutscene
-			local p1 = COOP.players[1]
+		if session.isHost() and not queued then
+			if COOP.net.dialogue then
+				COOP.net.dialogue.onCutsceneStarted()
+			end
 
-			session.send({ t = "cs", id = id, x = p1 and p1.x, y = p1 and p1.y }, true)
+			if online() then
+				COOP.players.api.reviveAll()
+				COOP.net.players.sendHP() -- same reliable channel, so the revive arrives before the cutscene
+				local p1 = COOP.players[1]
 
-
+				session.send({ t = "cs", id = id, x = p1 and p1.x, y = p1 and p1.y }, true)
+			end
 		end
 
 		return origCsStart(self, id, ...)
+	end
+
+	-- The joiner runs its own copy of the objectives, but its tasks can't start cutscenes (above). A task that ends
+	-- by starting this cutscene (IV1R prologue: empty_weapon -> "pistol") would stay open here while the host's
+	-- copy played the scene, and the following finish_cutscene task (which lifts the MOVE blacklist) would wait for
+	-- a cutscene that had already ended: joiner stuck. Finish such a task first, as the host's did.
+	function sw.catchUpObjectives(id)
+		local handler = G.objectiveHandler
+
+		local function walk(task)
+			if task.tasks and task.currentTask then
+				walk(task.tasks[task.currentTask])
+			elseif task.config and task.config.cutsceneFinish == id and not task:isFinished() then
+				COOP.log.info("cutscene " .. tostring(id) .. ": finishing the task that starts it (" .. tostring(task.config.id) .. ")")
+				task.completed = true
+				task.baseTask:doFinishCheck()
+			end
+		end
+
+		for _, obj in ipairs(handler and handler:getObjectives() or {}) do
+			if obj.task then
+				walk(obj.task)
+			end
+		end
 	end
 
 	-- A cutscene can arrive while the client is still loading the host's world (no playerActor yet:
@@ -1006,6 +1051,7 @@ do
 			COOP.log.guard("join host at cutscene", p.setPos, p, at.x, at.y)
 		end
 
+		COOP.log.guard("cutscene objectives", sw.catchUpObjectives, id)
 		sw.applyingCutscene = true
 		COOP.log.guard("cutscene " .. tostring(id), cstate.start, cstate, id)
 		sw.applyingCutscene = false
@@ -1102,6 +1148,7 @@ end)
 session.onPlayer(function(event, n)
 	if event == "left" then
 		sw.joinerCs[n] = nil
+		sw.loMenu[n] = nil
 	end
 end)
 
@@ -1137,6 +1184,38 @@ end
 
 function sw.anyCutscene()
 	return online() and (sw.localCs or sw.remoteCs or friendLoading()) and true or false
+end
+
+-- No team damage while anyone is in a cutscene, loading or picking a loadout, nor for FF_GRACE seconds after:
+-- target practice right after a scene (IV1R prologue) downed a teammate standing in front. Host decides damage.
+sw.FF_GRACE = 5
+sw.loMenu = {} -- host: network ID -> that joiner's new-player loadout screen is open
+sw.ffOffUntil = 0
+
+local function anyoneBusy()
+	if sw.anyCutscene() or G.loadoutSelectionMenu.loadoutMenuOpen or next(sw.loMenu) then
+		return true
+	end
+
+	for _, c in pairs(sw.joinerCs) do
+		if c.on then
+			return true
+		end
+	end
+
+	return false
+end
+
+function sw.friendlyFireOff()
+	if not online() then
+		return false
+	end
+
+	if anyoneBusy() then
+		sw.ffOffUntil = love.timer.getTime() + sw.FF_GRACE
+	end
+
+	return love.timer.getTime() < sw.ffOffUntil
 end
 
 -- Why this side waits (for the log): who is still loading, who is in which cutscene.
@@ -1388,6 +1467,7 @@ session.on("lomenu", function(msg)
 
 	if r and r ~= P[1] then
 		COOP.ai.setHidden(r, msg.on)
+		sw.loMenu[msg.n] = msg.on or nil
 	end
 end)
 
@@ -1458,6 +1538,7 @@ function sw.tick(dt)
 	openNewPlayerMenu()
 	sw.startPendingCutscene()
 	sw.applyPendingSkip()
+	sw.friendlyFireOff() -- keeps the grace timer running from the moment the last busy player is done
 
 	if session.isClient() and session.ready() and not game.worldObject then
 		COOP.banner = COOP.banner or NO_LEVEL_TEXT

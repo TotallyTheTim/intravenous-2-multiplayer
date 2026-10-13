@@ -96,6 +96,68 @@ function ai.setHidden(p, on)
 	end
 end
 
+-- Escorts (follower_idle) lock onto game.playerActor, the host. Follow the closest living player instead.
+-- The host runs the AI; joiners only show the host's NPC.
+local STICK = 64 -- world units; don't swap for someone barely closer
+
+local function closestPlayer(npc, current)
+	local best, bestD, curD
+
+	for _, p in ipairs(COOP.players.api.alive()) do
+		if not p.coopHidden and not (p.getInvisible and p:getInvisible()) then
+			local d = math.sqrt((p.x - npc.x) ^ 2 + (p.y - npc.y) ^ 2)
+
+			if p == current then
+				curD = d
+			end
+
+			if not bestD or d < bestD then
+				best, bestD = p, d
+			end
+		end
+	end
+
+	-- ponytail: stay until someone is STICK units closer, so two players side by side don't swap the
+	-- escort every frame. Drop the margin if it should be the strict nearest.
+	if current and curD and best and best ~= current and curD <= bestD + STICK then
+		return current
+	end
+
+	return best
+end
+
+local function retarget(state)
+	local npc = state.actor
+	local p = npc and closestPlayer(npc, state.target)
+
+	if p then
+		state:setTarget(p)
+	end
+end
+
+local function hookFollow(id)
+	local st = npcStates and npcStates.getData and npcStates:getData(id)
+
+	if not st or not st.update then
+		COOP.log.error(id .. " not found; escorts will follow only the host")
+
+		return
+	end
+
+	local orig = st.update
+
+	st.update = function(self, ...)
+		if COOP.net.session.isHost() then
+			COOP.log.guard("escort target", retarget, self)
+		end
+
+		return orig(self, ...)
+	end
+end
+
+hookFollow("follower_idle")
+hookFollow("follower_neutral")
+
 local origTakeDamage = playerActor.takeDamage
 
 function playerActor.takeDamage(self, ...)

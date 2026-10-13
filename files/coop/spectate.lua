@@ -3,6 +3,7 @@
 -- prompts and keys stay its own. (Before, the teammate became game.playerActor, which broke a lot.)
 --   targets: living teammates in network ID order (the same on every machine), plus the own body while it can
 --            still be revived. Left click = next (coop/players.lua). The tip only shows with someone to switch to.
+--   you go down: the camera stays on your body for DOWN_HOLD, then glides to the first living teammate.
 --   watched player dies: the camera stays on the body for DEATH_HOLD seconds (you see them die), then moves on
 --            to the next in order; when that was the last one standing (team wipe) it holds there until R.
 --   someone starts reviving you: the camera goes to your body; an interrupted revive goes back.
@@ -10,12 +11,14 @@
 
 local sp = {
 	DEATH_HOLD = 0.8,
+	DOWN_HOLD = 0.5, -- own body, then glide to a teammate
 	GLIDE_MAX = 0.6,
 	GLIDE_SPEED = 2600, -- world units per second a glide covers at most
 	GLIDE_MIN = 0.15,
 	target = nil, -- watched actor (a teammate or this screen's own body)
 	beforeRevive = nil, -- what was watched when a revive on us started
 	holdUntil = nil, -- watched player just died: switch after this time
+	downUntil = nil, -- this screen just went down: leave the body after this time
 	glide = nil, -- { fx, fy, start, dur }
 }
 COOP.spectate = sp
@@ -91,6 +94,10 @@ local function setTarget(p, why)
 		dur = math.max(sp.GLIDE_MIN, math.min(sp.GLIDE_MAX, dist / sp.GLIDE_SPEED)) } or nil
 	sp.target, sp.holdUntil = p, nil
 
+	if p ~= me() then
+		sp.downUntil = nil
+	end
+
 	if p then
 		COOP.log.info("spectating " .. (p == me() and "own body" or ("P" .. tostring(P.api.netId(p)))) .. " (" .. why .. ")")
 	end
@@ -156,7 +163,7 @@ function sp.label()
 end
 
 function sp.stop()
-	sp.target, sp.beforeRevive, sp.holdUntil, sp.glide = nil, nil, nil, nil
+	sp.target, sp.beforeRevive, sp.holdUntil, sp.downUntil, sp.glide = nil, nil, nil, nil, nil
 
 	-- The game-over state's own camera comes back for later (an offline death).
 	if sp.gameOverState then
@@ -185,19 +192,29 @@ local function enterGameOver()
 	COOP.log.info("team wipe: game over (R restarts)")
 end
 
+-- Where the camera is this frame, including a glide. The night-vision cone uses the same point.
+local function watchXY(p)
+	local x, y = p.x, p.y
+	local g = sp.glide
+
+	if g then
+		local t = (now() - g.start) / g.dur
+
+		if t < 1 then
+			t = t * t * (3 - 2 * t)
+			x, y = g.fx + (x - g.fx) * t, g.fy + (y - g.fy) * t
+		end
+	end
+
+	return x, y
+end
+
 -- Camera, vision and sound for the watched player.
 local function follow(p)
-	local x, y = p.x, p.y
+	local x, y = watchXY(p)
 
-	if sp.glide then
-		local t = (now() - sp.glide.start) / sp.glide.dur
-
-		if t >= 1 then
-			sp.glide = nil
-		else
-			t = t * t * (3 - 2 * t) -- ease in and out
-			x, y = sp.glide.fx + (x - sp.glide.fx) * t, sp.glide.fy + (y - sp.glide.fy) * t
-		end
+	if sp.glide and (now() - sp.glide.start) / sp.glide.dur >= 1 then
+		sp.glide = nil
 	end
 
 	local cx, cy = camera:centerCoordinates(x, y)
@@ -241,12 +258,24 @@ function sp.tick()
 
 	t = sp.target
 
-	-- Nothing watched yet (just went down): the first living teammate in order, else our body.
+	-- Nothing watched yet (just went down): stay on the body. The glide needs a previous target; jumping
+	-- straight to a teammate here snapped the camera.
 	if not t then
+		setTarget(me(), "down")
+		sp.downUntil = now() + sp.DOWN_HOLD
+		t = sp.target
+	end
+
+	if sp.downUntil and t == me() and not teamDown() and not (COOP.revive and COOP.revive.beingRevived())
+		and now() >= sp.downUntil then
+		sp.downUntil = nil
+
 		local list = sp.targets()
 
-		setTarget(list[1] or me(), "down")
-		t = sp.target
+		if list[1] and list[1] ~= me() then
+			setTarget(list[1], "down")
+			t = sp.target
+		end
 	end
 
 	-- The watched player left the session: on to the next at once.
@@ -283,6 +312,56 @@ function sp.tick()
 
 	if t then
 		COOP.log.guard("spectate camera", follow, t)
+	end
+end
+
+-- Night vision stays this screen's. The game refuses the toggle on a corpse (dead, input off), and the cone
+-- is cast from the body, so a downed player used to see only whatever the watched player had on. The key
+-- still reaches attemptNightvision (players.lua lets that command through while spectating).
+do
+	local function mineDown(self)
+		return self == me() and self == game.playerActor and self.dead and active()
+	end
+
+	local origAttempt = playerActor.attemptNightvision
+
+	function playerActor.attemptNightvision(self, ...)
+		if mineDown(self) then
+			return self:_attemptNightvision()
+		end
+
+		return origAttempt(self, ...)
+	end
+
+	local origToggle = playerActor._attemptNightvision
+
+	function playerActor._attemptNightvision(self, ...)
+		if mineDown(self) then
+			if self:hasCapability(playerActor.CAPABILITIES.NVG) then
+				if not self.nvgActive then
+					self:enableNVG()
+				else
+					self:disableNVG()
+				end
+			end
+
+			return
+		end
+
+		return origToggle(self, ...)
+	end
+
+	-- The cone updates from the body every frame, including while dead. Put it on the watched spot.
+	local origCast = playerActor.getNVGCastPos
+
+	function playerActor.getNVGCastPos(self, ...)
+		local t = sp.target
+
+		if mineDown(self) and self.nvgActive and t and t ~= self then
+			return watchXY(t)
+		end
+
+		return origCast(self, ...)
 	end
 end
 

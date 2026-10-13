@@ -692,6 +692,43 @@ session.on("hp", function(msg)
 	end
 end)
 
+local function zombieMap()
+	local z = COOP.native.G and COOP.native.G.ZOMBIES
+
+	return z and z.isMap and z.isMap()
+end
+
+-- A co-op player, or the grenade / bullet they threw.
+local function playerSrc(a)
+	if P.api.isCoopPlayer(a) then
+		return a
+	end
+
+	if type(a) ~= "table" then
+		return nil
+	end
+
+	if P.api.isCoopPlayer(a.owner) then
+		return a.owner
+	end
+
+	if P.api.isCoopPlayer(a.thrower) then
+		return a.thrower
+	end
+
+	local function grab(fn)
+		if type(a[fn]) ~= "function" then
+			return nil
+		end
+
+		local ok, v = pcall(a[fn], a)
+
+		return ok and P.api.isCoopPlayer(v) and v or nil
+	end
+
+	return grab("getThrower") or grab("getFirer") or grab("getOwner")
+end
+
 local origTakeDamage = playerActor.takeDamage
 
 -- An enemy that is dead or knocked out on the host hurts nobody: a bullet still in flight when its shooter died,
@@ -708,6 +745,16 @@ function playerActor.takeDamage(self, damage, damageType, attacker, ...)
 
 	if sp.online() and P.api.isCoopPlayer(self) and harmless(attacker) then
 		return
+	end
+
+	-- Zombie maps, friendly fire off (host rule), cutscenes/loadouts and the seconds after (coop/net/sync_world.lua):
+	-- no team damage. Your own grenade still hurts you.
+	if P.api.isCoopPlayer(self) and (zombieMap() or not COOP.rules.ff or COOP.net.world.friendlyFireOff()) then
+		local src = playerSrc(attacker)
+
+		if src and src ~= self then
+			return
+		end
 	end
 
 	return origTakeDamage(self, damage, damageType, attacker, ...)
@@ -1072,7 +1119,7 @@ function sp.tick(dt)
 
 		-- Keep the remote actor on the position its owner reports (only while it moves freely or crawls through a
 		-- vent: climbing and closets place the actor themselves).
-		if s and not r.dead and (FREE[r.state and r.state.id] or inVent) then
+		if s and not r.dead and not r.coopPosHold and (FREE[r.state and r.state.id] or inVent) then
 			local dx, dy = s.x - r.x, s.y - r.y
 			local d = math.sqrt(dx * dx + dy * dy)
 
@@ -1081,6 +1128,14 @@ function sp.tick(dt)
 			elseif d > 2 then
 				r:setPos(r.x + dx * sp.NUDGE, r.y + dy * sp.NUDGE)
 			end
+		end
+
+		-- After the snap: a respawn's spot wins over the "ps" that still says where the body fell.
+		-- The first health packet is the only teleport the owner gets, so this has to be the spawn.
+		if r.coopPosHold and r.coopSpawnX and love.timer.getTime() < r.coopPosHold then
+			r:setPos(r.coopSpawnX, r.coopSpawnY)
+		elseif r.coopPosHold then
+			r.coopPosHold = nil
 		end
 	end
 end

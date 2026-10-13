@@ -196,6 +196,10 @@ function outline:draw()
 	-- camera back on at the end. camera:set/unset push and pop the transform, so they stay outside our push.
 	camera:unset()
 	g.push("all")
+	-- The world pass can leave a vision stencil or a multiply blend. Either one hides the line on a
+	-- black screen (a joiner spectating through an empty cone).
+	g.setStencilTest()
+	g.setBlendMode("alpha")
 
 	for _, p in ipairs(self.list) do
 		g.setCanvas(buffer)
@@ -251,14 +255,22 @@ function pointer.tick()
 	-- second joiner death, 2026-10-07, clicking through the prologue intro). So does anyone else's cutscene or load.
 	local dh = G.dialogueHandler
 	local talking = dh and dh.currentDialogue ~= nil and not dh.currentDialogue.finished
-	local calm = inSession() and shouldDraw(1) and not COOP.net.snapshot.loading and not game.worldObject.isResetting
-		and ls and ls.REMOVED and not COOP.net.snapshot.hostWaiting and not COOP.net.world.pendingCs and not talking
-		and not COOP.net.world.anyCutscene()
+	local safe = inSession() and shouldDraw(1) and not COOP.net.snapshot.loading and not game.worldObject.isResetting
+		and ls and ls.REMOVED and not COOP.net.snapshot.hostWaiting and not COOP.net.world.pendingCs
+	local calm = safe and not talking and not COOP.net.world.anyCutscene()
 
 	calmFrames = calm and calmFrames + 1 or 0
 
+	-- Downed: keep the lines. anyCutscene() is true on a joiner whenever the host says someone is in a
+	-- scene, and false on the host for that same report, so only the joiner's outlines vanished.
+	-- A cutscene that is actually playing here still waits (shouldDraw); so does a sprite rebuild.
+	local me = COOP.players[1]
+	local down = me and me.dead and me == game.playerActor
+	local show = (down and safe) or calmFrames > pointer.CALM_FRAMES
+
 	-- Living and downed players (still revivable) get one; a bled-out body doesn't, nor anyone a cutscene drives.
-	if calmFrames > pointer.CALM_FRAMES then
+	-- The host can turn them off for everyone (COOP.rules.outlines).
+	if show and COOP.rules.outlines then
 		for _, p in ipairs(COOP.players.api.all()) do
 			local scripted = p.state and p.state.id == "player_dummy"
 
@@ -470,8 +482,14 @@ local function drawOneBar(mate, frame, below)
 	local statusFont = status and G.fonts.get(pointer.FONT)
 	local statusText = status and textObject(statusFont, status)
 	local statusH = status and statusFont:getHeight() + sh(2) or 0
-	local innerW = math.max(barW, status and statusFont:getWidth(status) or 0)
-	local boxW, boxH = innerW + pad * 2 + edge, pad + textH + sh(2) + statusH + barH + pad
+	-- Zombie maps: the score sits between the name and the HP bar, so the box grows by one line.
+	local zmod = G.ZOMBIES
+	local score = zmod and zmod.isMap and zmod.isMap() and zmod.scoreOf and tostring(zmod.scoreOf(mate))
+	local scoreFont = score and G.fonts.get(pointer.FONT)
+	local scoreObj = score and textObject(scoreFont, score)
+	local scoreH = score and scoreFont:getHeight() + sh(2) or 0
+	local innerW = math.max(barW, status and statusFont:getWidth(status) or 0, score and scoreFont:getWidth(score) or 0)
+	local boxW, boxH = innerW + pad * 2 + edge, pad + textH + sh(2) + scoreH + statusH + barH + pad
 	local bx, by = frame.x, below - sh(pointer.BAR_GAP) - boxH
 	local x, y = bx + edge + pad, by + pad
 	local frac = status and bleedFrac or math.max(0, math.min(1, (mate.health or 0) / math.max(1, mate.maxHealth or 1)))
@@ -499,6 +517,14 @@ local function drawOneBar(mate, frame, below)
 	g.draw(text, math.floor(x), math.floor(y))
 
 	local barY = y + textH + sh(2)
+
+	if score then
+		g.setColorRaw(0, 0, 0, 0.8)
+		g.draw(scoreObj, math.floor(x + 1), math.floor(barY + 1))
+		g.setColorRaw(0.9, 0.15, 0.12, 1)
+		g.draw(scoreObj, math.floor(x), math.floor(barY))
+		barY = barY + scoreH
+	end
 
 	if status then
 		g.setColorRaw(0, 0, 0, 0.8)
@@ -591,10 +617,48 @@ function pointer.drawOwnStatus()
 	end
 end
 
+-- Lives left (host rule, not infinite): one line at the bottom right, "3 lives remaining".
+function pointer.livesText(left)
+	if not left then
+		return nil
+	end
+
+	return left == 0 and "No lives left" or left == 1 and "1 life remaining" or (left .. " lives remaining")
+end
+
+assert(pointer.livesText(3) == "3 lives remaining" and pointer.livesText(1) == "1 life remaining" and not pointer.livesText(nil))
+
+function pointer.drawLives()
+	local me = COOP.players[1]
+	local text = me and pointer.livesText(select(4, COOP.revive.stateOf(me)))
+
+	if not text then
+		return
+	end
+
+	local g = love.graphics
+	local G = COOP.native.G
+	local ok, font = pcall(G.fonts.get, "pixellari24")
+
+	font = ok and font or G.fonts.get(pointer.FONT)
+
+	local t = textObject(font, text)
+	local w, h = g.getDimensions()
+	local m = math.floor(16 * h / 1080)
+	local x, y = w - font:getWidth(text) - m, h - font:getHeight() - m
+
+	g.setColorRaw(0, 0, 0, 0.8)
+	g.draw(t, x + 2, y + 2)
+	g.setColorRaw(0.85, 0.2, 0.2, 1)
+	g.draw(t, x, y)
+end
+
 function pointer.drawBar()
 	if not shouldDraw() or not COOP.net.session.role then
 		return
 	end
+
+	pointer.drawLives()
 
 	local me = game.playerActor
 	local frame = me and me.hudFrame

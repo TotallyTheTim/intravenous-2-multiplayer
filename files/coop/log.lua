@@ -225,6 +225,34 @@ function log.status()
 	return string.format("%s[%s] P1 %s | P2 %s tgt=%d ts=%.2f [%s]", pid, net, desc(p1), desc(p2), targeting, game.timescale or -1, COOP.sources[2] and COOP.sources[2].name or "no input")
 end
 
+-- Game bug: setupCursor (every resolution change) frees self.cursor, a field nothing sets, instead of the
+-- cursorIdle/cursorClick it made last time. Each change leaked two Windows cursors until the process hit its
+-- handle limit: "Cannot create cursor: CreateIconIndirect() ... Window Manager objects", a crash (often at
+-- startup in tests, two games at once). Free the old ones; if Windows still refuses, keep the system cursor.
+do
+	local origSetupCursor = render.setupCursor
+
+	function render.setupCursor(self, ...)
+		love.mouse.setCursor()
+
+		for _, k in ipairs({ "cursorIdle", "cursorClick" }) do
+			if self[k] then
+				pcall(self[k].release, self[k])
+				self[k] = nil
+			end
+		end
+
+		local ok, err = pcall(origSetupCursor, self, ...)
+
+		if not ok then
+			love.graphics.setCanvas() -- the failed copy left its cursor canvas bound
+			love.mouse.setCursor()
+			self.cursorIdle, self.cursorClick = nil, nil
+			log.error("game cursor unavailable, using the system cursor: " .. tostring(err))
+		end
+	end
+end
+
 local origFrameFinished = render.onFrameFinished
 
 log.drawCalls = 0

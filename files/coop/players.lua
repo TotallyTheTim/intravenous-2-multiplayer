@@ -519,9 +519,11 @@ end
 local origCheckKey = keyBinding.checkKey
 
 -- Not gameplay: these act on the whole game (quickload = reset to the last save), never on the survivor.
+-- Night vision is this screen's own toggle; it still works while spectating (coop/spectate.lua).
 local SYSTEM_COMMANDS = {
 	[keyBinding.COMMANDS.QUICKLOAD] = true,
 	[keyBinding.COMMANDS.QUICKSAVE] = true,
+	[keyBinding.COMMANDS.NIGHTVISION] = true,
 }
 
 -- While a teammate who took over is alive, P1's keys must not steer them. Once everyone is down (game
@@ -892,8 +894,9 @@ function playerActor._die(self, info)
 	self:setState(deadState)
 	game.gameOver = false
 
-	-- The body offers "Revive" to the teammate (coop/revive.lua).
+	-- The body offers "Revive" to the teammate (coop/revive.lua), unless that was the last life.
 	if COOP.revive then
+		COOP.revive.onDown(self)
 		COOP.revive.setBody(self, true)
 	end
 

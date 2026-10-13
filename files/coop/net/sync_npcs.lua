@@ -24,6 +24,7 @@ local sn = {
 	last = {}, -- host: id -> last sent state
 	present = {}, -- host: id -> true for every NPC in the world at the last send (removals become "nrem")
 	targets = {}, -- client: id -> latest state
+	made = {}, -- client: zombie id -> earliest time another puppet may be created (host reuses ids)
 	applying = false,
 }
 COOP.net.npcs = sn
@@ -86,7 +87,63 @@ local function stateOf(npc)
 		al = npc.alertnessID,
 		-- Its gun's rounds: a puppet's shots and reloads are its own, and the gun it drops keeps them (15 vs 0).
 		mg = npc.weapon and npc.weapon.mag,
+		-- So a joiner can create a zombie the map didn't have. Goons are already in the snapshot.
+		cl = npc.class == "zombie" and "zombie" or nil,
 	}
+end
+
+-- Host zombies spawn after the level snapshot. The joiner has no actor with that id, so the state stream
+-- had nowhere to land. One puppet per id; the 15 Hz targets move it.
+local function ensureZombie(s)
+	if game.getObjectByID(s.id) then
+		return
+	end
+
+	if not (actor.registeredByID and actor.registeredByID.zombie) then
+		return
+	end
+
+	local now = love.timer.getTime()
+
+	if sn.made[s.id] and now < sn.made[s.id] then
+		return
+	end
+
+	-- Host ids come back after a corpse fades (zombie_3 eight times in one Nuketown session). A permanent
+	-- "already made" flag left every later life invisible. Retry until this id is actually registered.
+	sn.made[s.id] = now + 0.5
+
+	local z
+	local ok, err = pcall(function()
+		z = actor.new("zombie")
+		z._waveSpawned = true
+		z:setStartPos(s.x, s.y)
+		z:setupHealth(s.hp or 38, s.hp or 38)
+		z:makeActive()
+		z:onPlacedIntoMap()
+
+		if z.setID then
+			z:setID(s.id)
+		end
+
+		local st = z.getStateObject and z:getStateObject("zombie_combat")
+
+		if st then
+			z:setState(st)
+		end
+	end)
+
+	if ok and game.getObjectByID(s.id) then
+		sn.made[s.id] = nil
+	else
+		if z and z.remove and (not z.getID or z:getID() ~= s.id) then
+			pcall(z.remove, z)
+		end
+
+		if not ok then
+			COOP.log.info("zombie puppet " .. tostring(s.id) .. ": " .. tostring(err))
+		end
+	end
 end
 
 local function sendStates(full)
@@ -94,6 +151,10 @@ local function sendStates(full)
 
 	for _, npc in ipairs(game.worldObject:getNPCs()) do
 		local id = npc.getID and npc:getID()
+
+		if npc._zombPlayerCorpse then
+			id = nil -- player body from a zombie respawn; each screen fades its own
+		end
 
 		if id and npc.dead then
 			-- The full set also names the dead: a client that missed an "ndie" (loading, packet order) still
@@ -145,7 +206,7 @@ local function sendStates(full)
 	for _, npc in ipairs(w:getNPCs()) do
 		local id = npc.getID and npc:getID()
 
-		if id then
+		if id and not npc._zombPlayerCorpse then
 			present[id] = true
 		end
 	end
@@ -203,6 +264,10 @@ session.on("npcs", function(msg)
 			end
 		else
 			sn.targets[s.id] = s
+
+			if s.cl == "zombie" then
+				ensureZombie(s)
+			end
 		end
 	end
 end)
@@ -467,6 +532,7 @@ session.on("nrem", function(msg)
 		local npc = game.getObjectByID(id)
 
 		sn.targets[id] = nil
+		sn.made[id] = nil
 
 		if npc and npc.remove and not P.api.isCoopPlayer(npc) then
 			COOP.log.guard("npc remove", npc.remove, npc)
@@ -691,7 +757,7 @@ end)
 
 function sn.tick(dt)
 	if not session.ready() or not game.worldObject then
-		sn.targets, sn.last, sn.deathTries, sn.present = {}, {}, {}, {}
+		sn.targets, sn.last, sn.deathTries, sn.present, sn.made = {}, {}, {}, {}, {}
 
 		return
 	end

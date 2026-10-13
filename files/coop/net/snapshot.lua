@@ -18,9 +18,15 @@ local snapshot = {
 	preloading = {},
 	prints = {},
 	hostPrint = nil,
-	-- Host: joiners whose reset checkpoint equals the host's (same save loaded, or saved together since).
-	-- A host reset (F9, R) then resets them in place too instead of loading a snapshot.
+	-- Host: joiners whose reset checkpoint equals the host's (they stored one and its fingerprint matched).
+	-- A host reset (F9, R, "Reset to last save") then resets them in place too instead of loading a snapshot.
+	-- An automatic checkpoint used to mark this true as soon as the host saved, while the joiner was still in
+	-- the cutscene: the two checkpoints differed, the snapshot load died inside "Loading the world", and the
+	-- host waited on that load for good.
 	checkpointOk = {},
+	checkpointFp = nil,
+	pendingCheckpoint = nil, -- client: host fingerprint to match once this world is calm enough to store
+	loadDied = nil,
 	-- Seconds after the host's own load without the joiner's fingerprint: send the snapshot after all. Counted
 	-- from the host's load end: a slow host load also delays the preload message (sent, not yet flushed).
 	PRELOAD_TIMEOUT = 30,
@@ -35,6 +41,36 @@ snapshot.JOIN_FILE = "coop_join_" .. (tostring(snapshot):match("0x(%x+)") or tos
 local session = COOP.net.session
 local G = COOP.native and COOP.native.G
 local bitser = COOP.native and COOP.native.bitser
+
+-- A saved loadout slot can name a weapon this install does not have (another player's mods, or a snapshot
+-- taken mid-menu). The game copies the id in, then crashes indexing the missing data while the loading
+-- screen still says "Loading the world". Drop those slots; the rest of the loadout stays.
+do
+	local menu = loadoutSelectionMenu
+	local origNoise = menu and menu.calculateNoiseFactor
+
+	if origNoise then
+		function menu.calculateNoiseFactor(self, ...)
+			local slots = self.loadoutSlots
+
+			if type(slots) == "table" then
+				for i, id in pairs(slots) do
+					if id and id ~= false and not weapons:getData(id) then
+						slots[i] = false
+
+						if self.loadoutWeapons then
+							self.loadoutWeapons[id] = nil
+						end
+
+						COOP.log.info("loadout: dropped unknown weapon " .. tostring(id))
+					end
+				end
+			end
+
+			return origNoise(self, ...)
+		end
+	end
+end
 
 -- world:save() doubles as the in-memory "reset to last save" checkpoint (world.reset reads what it stores)
 -- and clears the world's change-tracking lists. A snapshot must not move the host's checkpoint, so every
@@ -336,6 +372,29 @@ function snapshot.tick(dt)
 		COOP.banner = nil
 	end
 
+	-- Store the host's checkpoint once this side is out of a cutscene and not already loading. Saving during
+	-- the cutscene the host just finished wrote a different world, and the later reset did not match.
+	if session.isClient() and snapshot.pendingCheckpoint and game.worldObject and not snapshot.loading
+		and not game.worldObject.isResetting and G.loadingScreen and not G.loadingScreen:isActive()
+		and not (cutscene.state:getCutscene() or COOP.net.world.anyCutscene()) then
+		snapshot.pendingCheckpoint = nil
+		COOP.log.guard("checkpoint", game.worldObject.save, game.worldObject)
+		session.send({ t = "checkpointed", fp = snapshot.fingerprint() }, true)
+	end
+
+	-- The load coroutine died (the screen stays on the last line, "Loading the world"). Tell the host so it
+	-- stops waiting; the error dialog is already up on this side.
+	local ls = G.loadingScreen
+
+	if session.isClient() and snapshot.loading and not snapshot.loadDied and ls and ls.loadingCoroutine
+		and coroutine.status(ls.loadingCoroutine) == "dead" and not ls.finished then
+		snapshot.loadDied = true
+		snapshot.loading = false
+		COOP.log.error("load died during " .. tostring(ls:getText()))
+		session.send({ t = "loaded", fp = "failed", preload = snapshot.preloadSeq }, true)
+		COOP.notify("Loading the world failed", 6)
+	end
+
 	if snapshot.queued and not snapshot.loading then
 		local q = snapshot.queued
 
@@ -568,10 +627,14 @@ G.game.save = function(...)
 	local r = { origSave(...) }
 
 	if session.isHost() and session.ready() and game.worldObject then
+		local fp = snapshot.fingerprint()
+
+		snapshot.checkpointFp = fp
+
 		for _, n in ipairs(session.peerIds()) do
 			if not COOP.net.players.awaiting[n] then
-				snapshot.checkpointOk[n] = true
-				session.send({ t = "checkpoint" }, true, n)
+				snapshot.checkpointOk[n] = false -- true only once that joiner's stored world matches
+				session.send({ t = "checkpoint", fp = fp }, true, n)
 			end
 		end
 	end
@@ -579,11 +642,18 @@ G.game.save = function(...)
 	return unpack(r)
 end
 
-session.on("checkpoint", function()
-	local w = game.worldObject
+session.on("checkpoint", function(msg)
+	if session.isClient() then
+		snapshot.pendingCheckpoint = msg.fp or true
+	end
+end)
 
-	if session.isClient() and w and not snapshot.loading then
-		COOP.log.guard("checkpoint", w.save, w)
+session.on("checkpointed", function(msg)
+	if session.isHost() then
+		local ok = msg.fp == snapshot.checkpointFp
+
+		snapshot.checkpointOk[msg.n] = ok
+		COOP.log.info("net: player " .. tostring(msg.n) .. " checkpoint " .. (ok and "matches" or "differs"))
 	end
 end)
 
@@ -626,7 +696,7 @@ onPreload = function(msg)
 			return
 		end
 
-		snapshot.loading, snapshot.preloadSeq = love.timer.getTime(), msg.seq
+		snapshot.loading, snapshot.preloadSeq, snapshot.loadDied = love.timer.getTime(), msg.seq, nil
 		snapshot.resetting = true -- no loading screen to continue past
 		COOP.log.info("net: resetting to the last save along with the host")
 		sw.hostReset = true -- past the joiner's reset block
@@ -638,7 +708,7 @@ onPreload = function(msg)
 
 	sw.remoteCs, sw.localCs = false, false
 	sw.pendingCs, sw.pendingCsPos = nil, nil
-	snapshot.loading = love.timer.getTime()
+	snapshot.loading, snapshot.loadDied = love.timer.getTime(), nil
 	snapshot.preloadSeq = msg.seq
 
 	if msg.data then
@@ -716,6 +786,7 @@ local function onSnapshot(msg)
 	COOP.net.world.pendingCs, COOP.net.world.pendingCsPos = msg.csid, nil -- starts once this world is loaded
 	fs.write(snapshot.JOIN_FILE, msg.data)
 	snapshot.loading = love.timer.getTime()
+	snapshot.loadDied = nil
 	snapshot.preloadSeq = nil
 	snapshot.hostWaiting = false -- the host's world is running
 	COOP.log.info(string.format("net: loading host world (%d KB)", math.floor(#msg.data / 1024)))

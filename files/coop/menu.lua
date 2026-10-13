@@ -30,6 +30,10 @@ function menu.isOpen()
 end
 
 function menu.close()
+	if menu.frame then
+		menu.frame.coopBack = nil -- replaced, not closed by the player
+	end
+
 	if menu.frame and menu.frame.kill then
 		menu.frame:kill()
 	end
@@ -105,17 +109,89 @@ local function loadSettings()
 	s.name = s.name and s.name:sub(1, 24) or ""
 	s.color = s.color and s.color:match("^#%x%x%x%x%x%x$") or nil
 	s.maxPlayers = math.max(2, math.min(4, tonumber(s.maxPlayers) or 4))
+	s.ff = s.ff ~= "0"
+	s.outlines = s.outlines ~= "0"
+	s.lives = menu.livesOption(tonumber(s.lives))
 	COOP.settings = s
 end
 
 function menu.saveSettings()
 	local s = COOP.settings
-	local text = string.format("name=%s\ncolor=%s\nmaxPlayers=%d\n", (s.name or ""):gsub("[\r\n=]", ""), s.color or "", s.maxPlayers)
+	local text = string.format("name=%s\ncolor=%s\nmaxPlayers=%d\nff=%d\noutlines=%d\nlives=%d\n", (s.name or ""):gsub("[\r\n=]", ""),
+		s.color or "", s.maxPlayers, s.ff and 1 or 0, s.outlines and 1 or 0, s.lives)
 
 	COOP.log.guard("save settings", G.love.filesystem.write, menu.SETTINGS_FILE, text)
 end
 
-COOP.settings = { name = "", maxPlayers = 4 }
+COOP.settings = { name = "", maxPlayers = 4, ff = true, outlines = true, lives = -1 }
+
+-- Host rules: friendly fire, player outlines, lives per player (coop/revive.lua). Hosting or offline, they are this
+-- player's settings; a joiner plays by the host's and can't change them.
+--   rules (reliable, host -> joiners): { ff, ol, lives (-1 = infinite), max (player slots) }
+menu.LIVES = { { "Infinite", -1 }, { "5", 5 }, { "3", 3 }, { "1", 1 }, { "Dead = dead", 0 } }
+
+function menu.livesOption(n)
+	for _, o in ipairs(menu.LIVES) do
+		if o[2] == n then
+			return n
+		end
+	end
+
+	return -1
+end
+
+COOP.rules = { ff = true, outlines = true, lives = nil } -- lives: nil = infinite
+
+local function setRules(ff, ol, lives)
+	local r = COOP.rules
+
+	r.ff, r.outlines, r.lives = ff and true or false, ol and true or false, lives and lives >= 0 and lives or nil
+end
+
+local function sendRules()
+	local s = COOP.settings
+
+	if session.role == "host" then
+		session.send({ t = "rules", ff = s.ff, ol = s.outlines, lives = s.lives, max = session.maxPlayers }, true)
+	end
+end
+
+function menu.rulesChanged()
+	menu.saveSettings()
+	sendRules()
+
+	-- Lives left travel with the bleed state: send it now, after the frame that applies the new rules.
+	menu.resendBleed = true
+end
+
+session.on("rules", function(msg)
+	if session.role == "client" then
+		setRules(msg.ff, msg.ol, tonumber(msg.lives))
+		session.maxPlayers = tonumber(msg.max) or session.maxPlayers
+		COOP.log.info(string.format("host rules: friendly fire %s, outlines %s, lives %s", msg.ff and "on" or "off",
+			msg.ol and "on" or "off", tonumber(msg.lives) == -1 and "infinite" or tostring(msg.lives)))
+	end
+end)
+
+session.onPlayer(function(event)
+	if event == "joined" then
+		sendRules()
+	end
+end)
+
+-- Not a joiner (hosting, offline, or back from a session): the rules are this player's own settings.
+table.insert(COOP.frameFns, function()
+	if session.role ~= "client" then
+		local s = COOP.settings
+
+		setRules(s.ff, s.outlines, s.lives)
+
+		if menu.resendBleed then
+			menu.resendBleed = false
+			COOP.log.guard("rules: bleed state", COOP.revive.sendBleed, true)
+		end
+	end
+end)
 
 -- The save folder isn't readable yet while mods load (read returns nothing): load on the first frame.
 local function loadOnce()
@@ -304,7 +380,8 @@ table.insert(COOP.frameFns, flushIdentity)
 -- updated in place: a rebuild would take away the text box or slider you're using.
 local function sessionKey()
 	local parts = { tostring(session.role), tostring(session.state), tostring(session.maxPlayers),
-		tostring(game.worldObject ~= nil), tostring(COOP.banner) }
+		tostring(game.worldObject ~= nil), tostring(COOP.banner),
+		tostring(COOP.rules.ff), tostring(COOP.rules.outlines), tostring(COOP.rules.lives) }
 
 	for n = 1, 4 do
 		parts[#parts + 1] = session.roster[n] and "+" or "-"
@@ -327,7 +404,7 @@ gui.register("CoopMenuFrame", {
 		local r = base and base(self, ...)
 
 		if menu.frame == self and self.coopKey and self.coopKey ~= sessionKey() then
-			COOP.log.guard("menu refresh", menu.open)
+			COOP.log.guard("menu refresh", menu.open, self.coopView)
 		elseif menu.frame == self and self.coopConnect then
 			local secs = love.timer.getTime() - (session.joinStartedAt or love.timer.getTime())
 			local tries = COOP.net.transport.joinAttempts or 0
@@ -354,6 +431,17 @@ gui.register("CoopMenuFrame", {
 		end
 
 		return r
+	end,
+	-- Closing a sub-window (X, Esc) returns to the Multiplayer window.
+	kill = function(self, ...)
+		local back = self.coopBack and menu.frame == self
+
+		self.baseClass.kill(self, ...)
+
+		if back then
+			menu.frame = nil
+			COOP.log.guard("menu back", menu.open)
+		end
 	end,
 }, "Frame")
 
@@ -399,7 +487,7 @@ local function status()
 	return GREY, "Play the campaign together with up to 3 friends. Pick a name and colour, then host a game or join a friend."
 end
 
-function menu.open()
+function menu.open(view)
 	menu.close()
 
 	local s = COOP.settings
@@ -514,6 +602,62 @@ function menu.open()
 		row(34)
 		button("Cancel", 10, W - 20, function()
 			session.leave("left")
+			menu.open()
+		end)
+		row()
+		finish()
+
+		return
+	end
+
+	-- Host settings: a window of its own from the lobby's button; Back, X and Esc return to the lobby.
+	if view == "host" and session.role == "host" then
+		frame:setTitle("Host settings")
+		frame.coopView, frame.coopBack = "host", true
+
+		-- One row of choices; the picked one is underlined in gold.
+		local function choices(title, options, current, pick)
+			label(title, 10)
+
+			local x = 130
+
+			for _, o in ipairs(options) do
+				local w = o[3] or 64
+
+				button(o[1], x, w, function()
+					pick(o[2])
+					menu.rulesChanged()
+					menu.open("host")
+				end)
+
+				if o[2] == current then
+					swatch(frame, x, y + 31, w, 3, GOLD)
+				end
+
+				x = x + w + 4
+			end
+
+			row(40)
+		end
+
+		-- Fewer slots than players already in isn't offered.
+		local players = {}
+
+		for n = math.max(2, count()), 4 do
+			players[#players + 1] = { tostring(n), n }
+		end
+
+		choices("Max players", players, session.maxPlayers, function(v)
+			s.maxPlayers = v
+			session.maxPlayers = v
+		end)
+		choices("Friendly fire", { { "On", true }, { "Off", false } }, s.ff, function(v) s.ff = v end)
+		choices("Outlines", { { "On", true }, { "Off", false } }, s.outlines, function(v) s.outlines = v end)
+		choices("Lives", {
+			{ "Infinite", -1, 82 }, { "5", 5, 44 }, { "3", 3, 44 }, { "1", 1, 44 }, { "Dead = dead", 0, 108 },
+		}, s.lives, function(v) s.lives = v end)
+		paragraph("Lives: how often each player can be revived per level. Joiners get your settings right away.", GREY)
+		button("Back", 10, W - 20, function()
 			menu.open()
 		end)
 		row()
@@ -693,7 +837,9 @@ function menu.open()
 		function(t) return color.fromOklch(L, Crel * color.maxChroma(L, t * 360), t * 360) end)
 	updateStrips()
 	paragraph("Auto gives you your player slot's colour: cyan, orange, green or pink.", GREY)
+
 	divider()
+
 
 	if session.role then
 		-- Lobby: who's here -----------------------------------------------------------------------------------
@@ -721,6 +867,28 @@ function menu.open()
 
 		row(10)
 
+		if session.role == "client" then
+			-- The host's rules, read-only here ----------------------------------------------------------------
+			local r = COOP.rules
+			local lives = "Infinite"
+
+			for _, o in ipairs(menu.LIVES) do
+				if o[2] == (r.lives or -1) then
+					lives = o[1]
+				end
+			end
+
+			heading("Host rules")
+			label("Friendly fire " .. (r.ff and "on" or "off") .. "   Outlines " .. (r.outlines and "on" or "off")
+				.. "   Lives " .. lives, 10, GREY, "pixellari18")
+			row(30)
+		else
+			button("Host settings", 10, W - 20, function()
+				menu.open("host")
+			end)
+			row()
+		end
+
 		if session.role == "host" and steam.available then
 			button("Invite friends (Steam overlay)", 10, W - 20, steam.openFriendsOverlay)
 			row()
@@ -739,17 +907,6 @@ function menu.open()
 	else
 		-- Host / join ---------------------------------------------------------------------------------------------
 		heading("Play")
-		label("Max players", 10)
-
-		for n = 2, 4 do
-			button(n == s.maxPlayers and ("> " .. n .. " <") or tostring(n), 170 + (n - 2) * 102, 96, function()
-				s.maxPlayers = n
-				menu.saveSettings()
-				menu.open()
-			end)
-		end
-
-		row(45)
 
 		if steam.available then
 			button("Host game", 10, W - 20, function()

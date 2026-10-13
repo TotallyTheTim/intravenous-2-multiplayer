@@ -3,10 +3,10 @@
 -- here and shares state through the COOP global (mod files share one env table).
 
 COOP = {
-	VERSION = "0.4.26",
+	VERSION = "0.4.38",
 	WORKSHOP_ID = "3814521793",
 	DEBUG = true, -- test build: agent bridge, overlay, F6/F7/F11 helpers, localhost menu (package.py sets false)
-	NET_LOG = false, -- desync state log (coop_sync_states_p<n>.txt) + handshake TRACE lines; true to log the network again
+	NET_LOG = true, -- desync state log (coop_sync_states_p<n>.txt) + handshake TRACE lines
 	players = {},      -- slot -> playerActor; slot 1 is always the game's own player
 	sources = {},      -- slot -> input source
 	net = {},
@@ -141,3 +141,8 @@ if not COOP.native then
 end
 
 COOP.log.info("co-op " .. COOP.VERSION .. " loaded. Multiplayer is in the main menu; F8 debug overlay")
+
+-- Other mods (zombies) read the session and the player list off the game env.
+if COOP.native and COOP.native.G then
+	COOP.native.G.COOP = COOP
+end

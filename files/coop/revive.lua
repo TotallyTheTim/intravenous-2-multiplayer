@@ -6,24 +6,67 @@
 -- doesn't refill it, so going down again continues from what was left. At 0 the player has bled out: no revive,
 -- dead until the level is restarted (R, after a team wipe) or the next level. Saves keep everyone's budget and
 -- state: a quickload (F9) restores exactly that.
+-- Lives (host rule, COOP.rules.lives; nil = infinite): how many times a player can be revived per level. Going
+-- down uses one; going down with none left is final (as bled out). "Dead = dead" is 0.
+-- Revive health depends on the difficulty (REVIVE_HP): a start value and a regen cap, both from how much bleed
+-- budget was left. Max health is never touched.
 -- Host-authoritative: the host runs the revive and the budgets; a client's revive arrives as "revstart", the
 -- budgets go out as "bleed".
 
 local rv = {
 	TIME = 3,
-	BUDGET = 60, -- seconds of being down per player per level
+	BUDGET = 60, -- seconds of being down per player per level (zombie maps use 45; see budget)
 	RANGE = 64, -- reviver must stay this close to the body
 	OPTION_ID = 1, -- interaction option bit on the body (bodies carry no other options)
 	SEND_EVERY = 0.25, -- bleed state to everyone while someone is down
 	active = {}, -- host: reviver actor -> { target, t }
 	left = {}, -- host: player key -> seconds of budget left (missing = full)
-	out = {}, -- host: player key -> true once bled out
+	out = {}, -- host: player key -> true once bled out (or out of lives)
+	used = {}, -- host: player key -> lives used this level
 	saved = nil, -- host: { left, out } as of the last save (what a quickload restores)
 	view = {}, -- client: network ID -> { l = seconds left, o = bled out } as the host last sent
 	sendTimer = 0,
 	bleedTimer = 0,
 }
 COOP.revive = rv
+
+-- Difficulty id -> start (fraction of the cap; 0 = 1 HP) and cap (fraction of max health at a full bleed budget).
+-- Unknown or custom difficulties use normal.
+rv.REVIVE_HP = {
+	easy_real = { start = 0.5, cap = 1 },
+	easy = { start = 0.4, cap = 0.9 },
+	normal = { start = 0.3, cap = 0.75 },
+	["true"] = { start = 0, cap = 0.5 },
+	throwback = { start = 0, cap = 0.25 },
+}
+
+-- Health right after a revive: start HP and how much regenerates on top, in whole HP. The cap is a whole percent
+-- of max health, rounded up (throwback, 10% bleed left: 2.5% -> 3%).
+function rv.reviveHealth(maxHealth, bleedLeft, diffId)
+	local cfg = rv.REVIVE_HP[diffId] or rv.REVIVE_HP.normal
+	local pct = math.ceil(cfg.cap * math.max(0, math.min(1, bleedLeft)) * 100 - 1e-9)
+	local cap = math.max(1, math.ceil(maxHealth * pct / 100 - 1e-9))
+	local start = math.max(1, math.min(cap, math.floor(cap * cfg.start)))
+
+	return start, cap - start
+end
+
+do
+	local function hp(...) return table.concat({ rv.reviveHealth(...) }, ",") end
+
+	assert(hp(100, 0.6, "easy_real") == "30,30") -- revived at 60%: start 30%, regen to 60%
+	assert(hp(100, 1, "throwback") == "1,24") -- 1 HP, up to 25%
+	assert(hp(100, 0.1, "throwback") == "1,2") -- 1 HP, up to 3%
+	assert(hp(110, 0, "true") == "1,0")
+	assert(hp(100, 1, "custom") == "22,53")
+end
+
+-- Lives left for a player key (nil: infinite).
+local function livesLeft(key)
+	local lives = COOP.rules and COOP.rules.lives
+
+	return lives and math.max(0, lives - (rv.used[key] or 0)) or nil
+end
 
 -- Progress UI: the game's own lockpicking circle (outlinedCircleRender, same colours), drawn on the body
 -- on both screens - the reviver and the downed player both see it fill.
@@ -86,6 +129,23 @@ local function copy(t)
 	return c
 end
 
+local function bleedCap(onZombieMap)
+	return onZombieMap and 45 or 60
+end
+
+assert(bleedCap(true) == 45 and bleedCap(false) == 60)
+
+-- Zombie rounds bleed out faster. Everything else keeps BUDGET (tests cut it; a fixed 60 ignored that).
+function rv.budget()
+	local z = COOP.native.G and COOP.native.G.ZOMBIES
+
+	if z and z.isMap and z.isMap() then
+		return bleedCap(true)
+	end
+
+	return rv.BUDGET
+end
+
 -- What this screen shows for a player: down, budget fraction left, bled out.
 function rv.stateOf(p)
 	if session.isClient() then
@@ -99,12 +159,31 @@ function rv.stateOf(p)
 			down = v.d
 		end
 
-		return down, v and v.l / (v.b or rv.BUDGET) or 1, v and v.o or false -- the host's budget, not ours
+		return down, v and v.l / (v.b or rv.budget()) or 1, v and v.o or false, v and v.lv -- the host's budget, not ours
 	end
 
 	local key = keyOf(p)
+	local cap = rv.budget()
 
-	return p.dead, key and (rv.left[key] or rv.BUDGET) / rv.BUDGET or 1, key and rv.out[key] or false
+	return p.dead, key and (rv.left[key] or cap) / cap or 1, key and rv.out[key] or false, key and livesLeft(key)
+end
+
+-- Host: p just went down (players.lua, before setBody). Uses a life; none left: out for good, like bled out.
+function rv.onDown(p)
+	local key = keyOf(p)
+	local left = key and not session.isClient() and livesLeft(key)
+
+	if not left then
+		return
+	end
+
+	if left <= 0 then
+		rv.out[key] = true
+		COOP.notify(nameOf(p) .. " is out of lives", 4)
+		COOP.log.info("P" .. tostring(P.api.netId(p)) .. " down with no lives left")
+	else
+		rv.used[key] = (rv.used[key] or 0) + 1
+	end
 end
 
 local function freeze(p, on)
@@ -162,7 +241,19 @@ local function finish(reviver, ok)
 	end
 
 	if ok then
-		COOP.log.guard("teammate revive", P.api.revive, job.target, job.target.x, job.target.y)
+		local target = job.target
+		local _, bleedLeft = rv.stateOf(target)
+
+		COOP.log.guard("teammate revive", P.api.revive, target, target.x, target.y)
+		COOP.log.guard("revive health", function()
+			local start, regen = rv.reviveHealth(target.maxHealth, bleedLeft, game.difficulty and game.difficulty:getID())
+
+			target.health = start
+			target.healthRegen = regen
+			target.healthRegenTime = target.healthRegenInterval
+			events:fire(playerActor.EVENTS.HEALTH_REGEN_ADDED, target)
+			COOP.log.info(string.format("revive health: %d, regenerating %d (bleed left %d%%)", start, regen, bleedLeft * 100))
+		end)
 	end
 
 	if reviver == P[1] then
@@ -298,12 +389,16 @@ local function sendBleed(reliable)
 		local n, key = P.api.netId(p), keyOf(p)
 
 		if n and key then
-			s[n] = { l = rv.left[key] or rv.BUDGET, o = rv.out[key] or false, b = rv.BUDGET, d = p.dead and true or false }
+			local cap = rv.budget()
+
+			s[n] = { l = rv.left[key] or cap, o = rv.out[key] or false, b = cap, d = p.dead and true or false, lv = livesLeft(key) }
 		end
 	end
 
 	session.send({ t = "bleed", s = s }, reliable)
 end
+
+rv.sendBleed = sendBleed -- coop/menu.lua: lives changed
 
 session.on("bleed", function(msg)
 	if session.isClient() and type(msg.s) == "table" then
@@ -349,7 +444,9 @@ local function bleed(realDt)
 
 			-- Being revived holds the clock: a revive that started in time finishes.
 			if not job then
-				rv.left[key] = math.max(0, (rv.left[key] or rv.BUDGET) - dt)
+				local cap = rv.budget()
+
+				rv.left[key] = math.max(0, math.min(rv.left[key] or cap, cap) - dt)
 			end
 
 			downs = true
@@ -386,9 +483,26 @@ local function bleed(realDt)
 	end
 end
 
+-- Wave cleared: this player is up again with a full bleed budget (zombie rounds).
+function rv.forgive(p)
+	local key = keyOf(p)
+
+	if key then
+		rv.out[key] = nil
+		rv.used[key] = nil
+		rv.left[key] = rv.budget()
+	end
+
+	if p then
+		rv.setBody(p, false)
+	end
+
+	sendBleed(true)
+end
+
 -- Host, saving: the budgets go with the save (sync_players.lua puts this into the save file's "coop" entry).
 function rv.saveState()
-	rv.saved = { left = copy(rv.left), out = copy(rv.out) }
+	rv.saved = { left = copy(rv.left), out = copy(rv.out), used = copy(rv.used) }
 
 	return rv.saved
 end
@@ -398,13 +512,14 @@ function rv.loadState(t)
 	t = type(t) == "table" and t or {}
 	rv.left = type(t.left) == "table" and copy(t.left) or {}
 	rv.out = type(t.out) == "table" and copy(t.out) or {}
-	rv.saved = { left = copy(rv.left), out = copy(rv.out) }
+	rv.used = type(t.used) == "table" and copy(t.used) or {}
+	rv.saved = { left = copy(rv.left), out = copy(rv.out), used = copy(rv.used) }
 	sendBleed(true)
 end
 
 -- A new level (a fresh map, including a restart of this one): everyone full.
 local function refill()
-	rv.left, rv.out, rv.saved = {}, {}, nil
+	rv.left, rv.out, rv.used, rv.saved = {}, {}, {}, nil
 	sendBleed(true)
 end
 
@@ -433,7 +548,7 @@ events:addFunctionReceiver({}, function()
 		COOP.log.info("team wipe reset: everyone's bleed-out budget refilled")
 		refill()
 	elseif rv.saved then
-		rv.left, rv.out = copy(rv.saved.left), copy(rv.saved.out)
+		rv.left, rv.out, rv.used = copy(rv.saved.left), copy(rv.saved.out), copy(rv.saved.used or {})
 		sendBleed(true)
 	end
 end, game.EVENTS.RESET_STARTED)

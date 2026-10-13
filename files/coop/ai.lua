@@ -211,13 +211,14 @@ local function catch(p, by, how, remote)
 	end
 end
 
-COOP.net.session.on("caught", function(msg)
+-- Registered by coop/net/sync_npcs.lua: this module loads before the session exists.
+function ai.onCaught(msg)
 	local p = COOP.players.api.actorFor(msg.p)
 
 	if p then
 		catch(p, nil, "teammate's guard (P" .. tostring(msg.n) .. ")", true)
 	end
-end)
+end
 
 function ai.forgetAll(why)
 	if next(ai.caught) then

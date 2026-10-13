@@ -39,6 +39,7 @@ local own = {
 	waiting = {}, -- new owner: id -> time it started waiting for the hand
 	claims = {}, -- id -> time this machine claimed it
 	claimBlock = {}, -- id -> no new claim before this time (after a deny)
+	early = {}, -- id -> a hand that arrived before the "own" entry it belongs to
 	DENY_HOLD = 1,
 	epoch = nil, -- host: counts its world reloads; joiner: the host's, from "own"
 	challenger = {}, -- host: id -> { n, since }
@@ -201,6 +202,8 @@ local function startSimulating(id)
 	session.send({ t = "took", id = id, g = own.gen[id] }, true)
 end
 
+local applyHand
+
 -- An entry of the host's table, here or from the wire.
 local function applyEntry(id, n, g)
 	if own.gen[id] and g <= own.gen[id] then
@@ -239,6 +242,14 @@ local function applyEntry(id, n, g)
 	if n == me and prev ~= me then
 		if alive and not claimed then
 			own.waiting[id] = now()
+
+			local early = own.early[id]
+
+			own.early[id] = nil
+
+			if early and early.g == g then
+				applyHand(early)
+			end
 		else
 			startSimulating(id)
 		end
@@ -247,6 +258,7 @@ end
 
 local function clearTables()
 	own.owner, own.gen, own.win, own.waiting, own.claims, own.challenger, own.claimBlock = {}, {}, {}, {}, {}, {}, {}
+	own.early = {}
 end
 
 session.on("own", function(msg)
@@ -262,11 +274,9 @@ session.on("own", function(msg)
 	end
 end)
 
-session.on("hand", function(msg)
-	if msg.to ~= session.myId() or own.owner[msg.id] ~= msg.to or own.gen[msg.id] ~= msg.g or not own.waiting[msg.id] then
-		return
-	end
-
+-- The old owner sends its hand the moment the host's table names the new owner, often before that table reaches
+-- the new owner (the host itself, or relayed): kept until the matching "own" entry arrives.
+applyHand = function(msg)
 	local e = game.getObjectByID(msg.id)
 	local k = e and findKind(e)
 
@@ -275,6 +285,22 @@ session.on("hand", function(msg)
 	end
 
 	startSimulating(msg.id)
+end
+
+session.on("hand", function(msg)
+	if msg.to ~= session.myId() then
+		return
+	end
+
+	if (own.gen[msg.id] or 0) < msg.g then
+		own.early[msg.id] = msg
+
+		return
+	end
+
+	if own.owner[msg.id] == msg.to and own.gen[msg.id] == msg.g and own.waiting[msg.id] then
+		applyHand(msg)
+	end
 end)
 
 session.on("took", function(msg)

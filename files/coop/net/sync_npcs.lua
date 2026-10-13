@@ -113,6 +113,8 @@ own.register("npc", {
 
 local ref, deref = own.ref, own.deref
 
+session.on("caught", COOP.ai.onCaught) -- split detection: a player caught by a guard on another machine
+
 local function stateOf(npc)
 	local vx, vy = 0, 0
 

@@ -28,11 +28,11 @@ local RELAY = {
 	ps = true, act = true, wep = true, climb = true, dact = true, int = true, loadout = true, wall = true, wdrop = true,
 	lamp = true, disrupt = true, zsmash = true,
 	hp = true, bleed = true, bleedset = true, revstart = true, revend = true, rev = true, hit = true, hand = true,
-	took = true,
+	took = true, npcs = true, ndie = true, nfire = true, ntalk = true, nrem = true, nchk = true,
 }
 
 -- Relayed without delivery guarantee (streams that are re-sent anyway).
-local UNRELIABLE = { ps = true, rev = true }
+local UNRELIABLE = { ps = true, rev = true, npcs = true }
 
 -- Several modules may listen to one message type ("loaded": snapshot and loadout); all of them run.
 function session.on(msgType, fn)

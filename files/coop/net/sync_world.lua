@@ -1241,7 +1241,7 @@ end
 -- Cutscene pacing. Everyone plays the host's cutscene, each at their own pace (dialogue, loadout menu).
 -- Whoever is done first waits - input off, banner - until all are done, so everyone continues together
 -- and nobody wanders off while another is still talking. While a cutscene runs anywhere nobody takes
--- damage (the host decides damage), so a cutscene can't be lost or be a death trap.
+-- damage (checked wherever a hit is applied), so a cutscene can't be lost or be a death trap.
 -- Joiners report their own cutscene to the host (csstate); the host sends everyone one combined state:
 -- "someone (host or a joiner) is still in the cutscene" / "someone is still loading", so joiners wait for
 -- each other too.
@@ -1304,7 +1304,7 @@ function sw.anyCutscene()
 end
 
 -- No team damage while anyone is in a cutscene, loading or picking a loadout, nor for FF_GRACE seconds after:
--- target practice right after a scene (IV1R prologue) downed a teammate standing in front. Host decides damage.
+-- target practice right after a scene (IV1R prologue) downed a teammate standing in front. Checked where the hit is applied.
 sw.FF_GRACE = 5
 sw.loMenu = {} -- host: network ID -> that joiner's new-player loadout screen is open
 sw.ffOffUntil = 0

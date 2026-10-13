@@ -4,8 +4,10 @@
 -- would disagree. Measure: each player's attention point (where its crosshair ray meets the first wall, sent in
 -- "ps" as ax/ay) plus a body bonus (doors in reach: the body wins outright; goons close by: slight priority).
 --
---   own   (reliable, host -> all): { l = { {id, owner, gen}, ... } }, the whole table every FULL_EVERY seconds
+--   own   (reliable, host -> all): { e = epoch, l = { {id, owner, gen}, ... } }, the whole table every FULL_EVERY s.
+--         The epoch goes up whenever the host's world reloads (gens restart): a joiner on an older epoch starts over.
 --   claim (reliable, player -> host): { id }  this player acts on the entity (door push/action, carrying a body)
+--   deny  (reliable, host -> that player): { id }  claim refused (the owner is right there too): stop predicting
 --   hand  (reliable, relayed): { id, g, d }   old owner -> new owner: full state (goons: the game's own save)
 --   took  (reliable, relayed): { id, g }      new owner is simulating: the old one stops, viewers follow the new
 --
@@ -36,6 +38,9 @@ local own = {
 	win = {}, -- id -> { n, g, at } previous owner while its hand-off window is open
 	waiting = {}, -- new owner: id -> time it started waiting for the hand
 	claims = {}, -- id -> time this machine claimed it
+	claimBlock = {}, -- id -> no new claim before this time (after a deny)
+	DENY_HOLD = 1,
+	epoch = nil, -- host: counts its world reloads; joiner: the host's, from "own"
 	challenger = {}, -- host: id -> { n, since }
 	handoffs = 0, -- for the log: per minute
 	handoffTimer = 60,
@@ -161,6 +166,10 @@ function own.accept(id, n, g)
 		return n == w.n and g == w.g
 	end
 
+	if own.owner[id] == nil then
+		return n == 1 -- before the first table: the referee's world runs it
+	end
+
 	return n == own.owner[id] and (g == nil or g == own.gen[id])
 end
 
@@ -236,8 +245,17 @@ local function applyEntry(id, n, g)
 	end
 end
 
+local function clearTables()
+	own.owner, own.gen, own.win, own.waiting, own.claims, own.challenger, own.claimBlock = {}, {}, {}, {}, {}, {}, {}
+end
+
 session.on("own", function(msg)
 	if session.isClient() then
+		if msg.e ~= own.epoch then
+			clearTables()
+			own.epoch = msg.e
+		end
+
 		for _, l in ipairs(msg.l or {}) do
 			applyEntry(l[1], l[2], l[3])
 		end
@@ -291,6 +309,10 @@ function own.claim(e)
 		return -- already asked just now
 	end
 
+	if own.claimBlock[id] and now() < own.claimBlock[id] then
+		return
+	end
+
 	own.claims[id] = now()
 
 	if session.isHost() then
@@ -303,6 +325,17 @@ end
 session.on("claim", function(msg)
 	if session.isHost() then
 		grantClaim(msg.id, msg.n)
+	end
+end)
+
+local function denied(id)
+	own.claims[id] = nil
+	own.claimBlock[id] = now() + own.DENY_HOLD
+end
+
+session.on("deny", function(msg)
+	if session.isClient() then
+		denied(msg.id)
 	end
 end)
 
@@ -363,19 +396,31 @@ grantClaim = function(id, n)
 	local e = game.getObjectByID(id)
 	local cur = own.owner[id]
 
-	if not e or cur == n or own.win[id] then
+	if not e or cur == n then
 		return
 	end
+
+	local refuse = own.win[id] ~= nil -- a hand-off is still running
 
 	-- The owner standing at it too keeps it.
 	for _, c in ipairs(candidates()) do
 		if c.n == cur and math.sqrt((e.x - c.x) ^ 2 + (e.y - c.y) ^ 2) <= own.REACH then
-			return
+			refuse = true
 		end
 	end
 
+	if refuse then
+		if n == session.myId() then
+			denied(id)
+		else
+			session.send({ t = "deny", id = id }, true, n)
+		end
+
+		return
+	end
+
 	assign(id, n)
-	session.send({ t = "own", l = changes }, true)
+	session.send({ t = "own", e = own.epoch, l = changes }, true)
 	changes = {}
 end
 
@@ -441,9 +486,9 @@ local function referee(full)
 			end
 		end
 
-		session.send({ t = "own", l = l }, true)
+		session.send({ t = "own", e = own.epoch, l = l }, true)
 	elseif #changes > 0 then
-		session.send({ t = "own", l = changes }, true)
+		session.send({ t = "own", e = own.epoch, l = changes }, true)
 	end
 
 	changes = {}
@@ -507,8 +552,12 @@ end
 -- Tick ---------------------------------------------------------------------------------------------------------
 
 local function reset()
-	own.owner, own.gen, own.win, own.waiting, own.claims, own.challenger = {}, {}, {}, {}, {}, {}
+	clearTables()
 	own.fullTimer = 0
+
+	if session.isHost() then
+		own.epoch = (own.epoch or 0) + 1
+	end
 end
 
 for _, event in ipairs({ game.EVENTS.FINISHED_LOAD, game.EVENTS.RESET_FINISHED }) do
@@ -518,6 +567,10 @@ end
 session.onState(function(state)
 	if state ~= "ready" then
 		reset()
+
+		if not session.isHost() then
+			own.epoch = nil -- a joiner takes the next host's epoch, whatever it is
+		end
 	end
 end)
 

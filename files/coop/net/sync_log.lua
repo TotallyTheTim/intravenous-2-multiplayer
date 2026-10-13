@@ -7,9 +7,9 @@
 --                                                      suspicion,weapon,mag   (corpses keep their n/a entries)
 --   d<id>    = kind,angle (deg) | x/y,opened,locked
 --   e<id>    = door internals: angular speed (deg/s),moving,closing,targetRotation,bashing,doorHealth,lockBroken,
---              lastOpener,touching now,last pusher,joiner: number of its report the host hasn't applied yet,
---              moved by this machine's own player,host: last joiner report applied "p<n>:<number>"
+--              lastOpener,touching now,last pusher,simulated here,claimed by this machine
 --              (actors: p<netId> or object ID, "+")
+--   o<id>    = owner,gen,previous owner while a hand-off runs   (every entity in the ownership table, own.lua)
 --   i<key>   = class,x,y            (dropped guns keyed by their network tag "w<wid>", the rest by object ID)
 -- Other lines: "#S <date> <version> <role> p<n>" starts a session, "#W <host tick> <mapID>" a world (level, reload).
 -- A tick is 1/60 s of the host's clock since the session start (the game has no fixed tick: players move every
@@ -111,12 +111,18 @@ local function doorInternals(o, now)
 	return v(math.deg(o.body:getAngularVelocity())) .. "," .. flag(o.moving) .. "," .. flag(o.closing) .. ","
 		.. v(o.targetRotation) .. "," .. flag(o.bashing) .. "," .. v(o.doorHealth) .. "," .. flag(o.lockBroken) .. ","
 		.. v(o.lastOpener and ref(o.lastOpener) or o.lastOpenerID) .. "," .. touching .. "," .. v(sl.pusher[o]) .. ","
-		.. v(sw.pending[o]) .. "," .. flag(o.coopLocalMove) .. ","
-		.. v(sw.acks[o] and ("p" .. sw.acks[o].n .. ":" .. sw.acks[o].sq))
+		.. flag(COOP.net.own.isMine(o)) .. "," .. flag(o.getID and COOP.net.own.claims[o:getID()] ~= nil)
 end
 
 local function collect()
 	local cur, v, now = {}, val, love.timer.getTime()
+	local own = COOP.net.own
+
+	for oid, n in pairs(own.owner) do
+		local w = own.win[oid]
+
+		cur["o" .. oid] = "p" .. n .. "," .. v(own.gen[oid]) .. "," .. (w and ("p" .. w.n) or "")
+	end
 
 	for slot = 1, 4 do
 		local p = P[slot]

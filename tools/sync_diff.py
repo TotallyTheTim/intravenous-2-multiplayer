@@ -19,17 +19,20 @@ FIELDS = {
     "d": ["kind", "angle/x", "y", "opened", "locked"],
     "i": ["class", "x", "y"],
     "e": ["angvel", "moving", "closing", "target", "bashing", "health", "lockBroken", "opener", "touching", "pusher",
-          "pending", "localMove", "ack"],
+          "mine", "claimed"],
+    "o": ["owner", "gen", "win"],
 }
 TOL = {"x": 16, "y": 16, "look": 25, "view": 25, "angle/x": 5, "health": 1}  # door health travels rounded
 # A joiner shows the host's world late (half a round trip, then 15 Hz puppet updates and smoothing): a joiner
 # value that matches what the host had up to LAG ticks earlier counts as the same.
 LAG = 24
-# A joiner's NPCs don't run AI, so their state/suspicion never follow the host's: hidden unless --all-fields.
+# A puppet NPC doesn't run AI, so its state/suspicion never follow its owner's: hidden unless --all-fields.
 UNSYNCED = {"state", "sus"}
 # Door internals explain a door difference, they aren't one: shown with --all-fields, or read the files directly.
-UNSYNCED |= {"angvel", "moving", "closing", "target", "bashing", "touching", "pusher", "pending", "localMove", "ack",
+UNSYNCED |= {"angvel", "moving", "closing", "target", "bashing", "touching", "pusher", "mine", "claimed",
              "opener"}
+# The previous owner is only set while a hand-off runs, and each machine closes it at its own moment.
+UNSYNCED |= {"win"}
 ANGLES = {"look", "view"}
 
 

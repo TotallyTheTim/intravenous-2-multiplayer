@@ -945,6 +945,23 @@ local function levelStartCarries(mapID, restart)
 		return
 	end
 
+	-- The game itself only carries gear (and health) into the next level when the exit says so (multi-part
+	-- missions: extraction "save inter-level data", level_change); then game.playerInterLevelData holds the
+	-- host's. Otherwise the next level starts fresh: the hideout empty-handed, a new mission at full health.
+	-- Joiners carried theirs in regardless: guns in the hideout (shooting each other), low health in a brand new
+	-- level (Tim, 2026-10-13). Now they start like the host.
+	local carried = COOP.native.G.game.playerInterLevelData
+
+	if not (carried and next(carried)) then
+		for key in pairs(present) do
+			sp.plans[key] = {}
+		end
+
+		COOP.log.info("new level without carried gear: joiners start fresh like the host")
+
+		return
+	end
+
 	for _, r in ipairs(P.api.remotes()) do
 		local carry = r.coopNet and saveCarry(r)
 

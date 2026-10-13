@@ -231,6 +231,14 @@ function players.spawn(slot)
 			p2:removeWeapons()
 			p2:clearAmmo()
 			p2:positionOnSpawn()
+
+			-- The level's own start loadout, as the game gives its player (new campaign: the suppressed pistol and
+			-- disruptor of iv2_map0). New joiners used to start empty-handed.
+			local cfg = game.worldObject and game.worldObject:getMapConfig()
+
+			if cfg and cfg.giveLoadout then
+				cfg:giveLoadout(p2)
+			end
 		end
 
 		-- A new actor starts with every skill at level 1 (slower, noisier); P1 reads the campaign's skills.

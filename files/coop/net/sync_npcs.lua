@@ -89,6 +89,8 @@ local function stateOf(npc)
 		mg = npc.weapon and npc.weapon.mag,
 		-- So a joiner can create a zombie the map didn't have. Goons are already in the snapshot.
 		cl = npc.class == "zombie" and "zombie" or nil,
+		-- F8 overlay label: what its AI is doing (coop/ai.lua)
+		ai = COOP.ai.describe and COOP.ai.describe(npc) or nil,
 	}
 end
 
@@ -791,11 +793,8 @@ function sn.tick(dt)
 	end
 end
 
--- F8 overlay: each goon on screen labelled sit/stand with its animations; on a joiner also what the host
--- says, red where they differ.
-local function sitText(npc, a2, lg)
-	return (a2 and a2 == npc.sitIdleAnimation or lg == false) and "sit" or "stand"
-end
+-- F8 overlay: each NPC on screen labelled with what its AI is doing ("idle", "combat: fighting Tim",
+-- "alert: investigating noise from Bob"). The AI runs on the host; a joiner shows the host's label.
 
 function sn.drawDebug(g)
 	if not game.worldObject then
@@ -807,19 +806,21 @@ function sn.drawDebug(g)
 		local x, y = (npc.x - camera.x) * camera.scaleX, (npc.y - camera.y) * camera.scaleY - 40
 
 		if not npc.dead and av and av.curSectionAnim and x > 0 and y > 0 and x < love.graphics.getWidth() and y < love.graphics.getHeight() then
-			local a1, a2, lg = av.curSectionAnim[1], av.curSectionAnim[2], av.sectionStates and av.sectionStates[1] or false
-			local text = string.format("%s %s/%s", sitText(npc, a2, lg), tostring(a1), tostring(a2))
 			local host = puppets() and sn.targets[npc:getID()]
-			local differs = false
+			local text = tostring(host and host.ai or (not puppets() and COOP.ai.describe(npc)) or "?")
+			local al = host and host.al or npc.alertnessID
+			local STATES = npcAlertnessStates.STATES
+			local r, gr, b = 0.7, 1, 0.7 -- calm: green; suspicious/searching: yellow; fighting: red
 
-			if host then
-				text = text .. string.format(" | host %s %s/%s", sitText(npc, host.a2, host.lg), tostring(host.a1), tostring(host.a2))
-				differs = host.a1 ~= a1 or host.a2 ~= a2 or host.lg ~= lg
+			if al == STATES.COMBAT then
+				r, gr, b = 1, 0.4, 0.4
+			elseif al == STATES.ALERT or al == STATES.SUSPICION then
+				r, gr, b = 1, 0.9, 0.4
 			end
 
 			g.setColorRaw(0, 0, 0, 0.6)
 			g.rectangle("fill", x - 4, y - 2, g.getFont():getWidth(text) + 8, 18)
-			g.setColorRaw(differs and 1 or 0.7, differs and 0.4 or 1, differs and 0.4 or 0.7, 1)
+			g.setColorRaw(r, gr, b, 1)
 			g.print(text, x, y)
 		end
 	end

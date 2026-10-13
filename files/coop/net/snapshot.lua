@@ -563,7 +563,23 @@ local function startPreload(name, ...)
 	else
 		msg = { t = "preload", map = { n = select("#", ...), args = { ... }, difficulty = G.game.desiredDifficulty } }
 
+		-- The level's own script (campaign:setupLevel) decides who is there from the playthrough: the hideout
+		-- removes "dad" unless Gideon's house is finished. A joiner loading with its own playthrough built a
+		-- different world, and the host's cutscene then drove an NPC the joiner didn't have (crash on skip).
+		-- Send the host's progress along; the level script then decides the same on both.
+		local g = G.game
+		local okPt, pt = pcall(function() return g.playthrough and g.playthrough:save() end)
+		local okCp, cp = pcall(function() return g.campaign and g.campaign:save() end)
+
+		msg.map.pt, msg.map.cp = okPt and pt or nil, okCp and cp or nil
+
 		local ok, wire = pcall(bitser.dumps, msg) -- tables the wire can't carry: no preload, the snapshot follows
+
+		if not ok and (msg.map.pt or msg.map.cp) then
+			COOP.log.info("net: progress not sendable with the level start (" .. tostring(wire) .. ")")
+			msg.map.pt, msg.map.cp = nil, nil
+			ok, wire = pcall(bitser.dumps, msg)
+		end
 
 		if not ok then
 			COOP.log.info("net: level start not preloadable (" .. tostring(wire) .. ")")
@@ -718,6 +734,16 @@ onPreload = function(msg)
 	else
 		COOP.log.info("net: starting the host's level alongside it")
 		G.game.desiredDifficulty = msg.map.difficulty
+
+		-- The host's progress first: the level script reads it while the map loads (see the host side).
+		if msg.map.pt then
+			COOP.log.guard("host playthrough", G.game.loadPlaythrough, msg.map.pt)
+		end
+
+		if msg.map.cp then
+			COOP.log.guard("host campaign", G.game.loadCampaign, msg.map.cp)
+		end
+
 		sw.hostLoadMap = true -- past the joiner's loadMap block
 		COOP.log.guard("preload map", G.game.loadMap, unpack(msg.map.args, 1, msg.map.n))
 		sw.hostLoadMap = false

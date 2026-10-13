@@ -167,3 +167,261 @@ function playerActor.takeDamage(self, ...)
 
 	return origTakeDamage(self, ...)
 end
+
+-- Split detection (prototype; host toggle later). Vanilla guards in combat skip detection: whoever they see, they
+-- shoot. With two players, one caught player put the area in combat and the other was shot on sight without ever
+-- being noticed. Here a player is "caught" once a guard has really spotted them (its own idle/alert detection,
+-- startle, the player hurting a guard); from then on every guard treats them as vanilla does. A guard in combat that
+-- sees a player who isn't caught builds detection first (faster than a calm guard) and only then reacts, which
+-- catches that player too. Everyone is forgotten once no guard is alerted or fighting any more.
+-- Host only: the host runs the AI; joiners see the result on the puppets.
+ai.SPLIT_DETECTION = true
+ai.SPLIT_RATE = 1.25 -- detection per second up close (full in 0.8 s); falls off with distance
+ai.SPLIT_RANGE = 900 -- world units where the rate bottoms out at SPLIT_MIN_RATE
+ai.SPLIT_MIN_RATE = 0.35
+ai.SPLIT_INSTANT = 90 -- this close it's instant, as the game's own insta-detect range
+ai.caught = {} -- player actor -> true
+
+local STATES = npcAlertnessStates.STATES
+
+function ai.isCaught(p)
+	return ai.caught[p] or false
+end
+
+local function catch(p, by, how)
+	if not ai.caught[p] then
+		ai.caught[p] = true
+		local st = by and by.state
+
+		COOP.log.info(string.format("split detection: P%s caught (by %s, %s, state %s, alertness %s)", tostring(p.coopSlot),
+			tostring(by and by:getID()), how, tostring(st and st.id), tostring(by and by.alertnessID)))
+
+		-- A guard in combat should only catch through detection or damage: anything else is a path still to cover.
+		if how == "sighted" and by and by.alertnessID == STATES.COMBAT and (ai.SPLIT_DETECTION or ai.TRACE_CATCH) and COOP.net.session.isHost() then
+			COOP.log.info("split detection: combat catch outside detection: " .. (COOP.native.G.debug.traceback("", 2):gsub("\n%s*", " | ")))
+		end
+	end
+end
+
+function ai.forgetAll(why)
+	if next(ai.caught) then
+		ai.caught = {}
+		COOP.log.info("split detection: everyone forgotten (" .. why .. ")")
+	end
+end
+
+-- Detection per second for a guard in combat looking at a player who isn't caught.
+function ai.splitRate(dist)
+	local f = math.max(0, math.min(1, dist / ai.SPLIT_RANGE))
+
+	return ai.SPLIT_RATE + (ai.SPLIT_MIN_RATE - ai.SPLIT_RATE) * f
+end
+
+assert(ai.splitRate(0) == ai.SPLIT_RATE and ai.splitRate(ai.SPLIT_RANGE * 2) == ai.SPLIT_MIN_RATE)
+
+local function splitActive()
+	return ai.SPLIT_DETECTION and COOP.net.session.isHost() and #COOP.players.api.all() > 1
+end
+
+-- The game's own alertness counters (combat music etc.): updated by relayAlertness on every state change.
+local function anyoneAlerted()
+	local count = npcAlertnessStates:getStateMap()
+
+	return (count[STATES.COMBAT] or 0) > 0 or (count[STATES.ALERT] or 0) > 0
+end
+
+if goon then
+	-- Whatever path makes a guard see a player (detection success, startle, subduing noticed) ends here.
+	local origSetEnemyInSight = goon.setEnemyInSight
+
+	function goon.setEnemyInSight(self, on, target, ...)
+		if on and target and COOP.players.api.isCoopPlayer(target) then
+			catch(target, self, "sighted")
+		end
+
+		return origSetEnemyInSight(self, on, target, ...)
+	end
+
+	-- Combat's other way to spot someone: its "best enemy" (last seen, else last heard actor) is checked for sight
+	-- every frame and reacted to at once. Hearing an uncaught player (footsteps, a shot) made them the best enemy and
+	-- skipped detection. In combat an uncaught player isn't handed out: the other remembered actor if that one is
+	-- fair game, else none (the guard still goes to where the noise was).
+	local origBestEnemy = goon.getBestEnemy
+
+	local function fair(e)
+		return e and (not COOP.players.api.isCoopPlayer(e) or ai.caught[e]) and e or nil
+	end
+
+	function goon.getBestEnemy(self, ...)
+		local e = origBestEnemy(self, ...)
+
+		if e and splitActive() and self.alertnessID == STATES.COMBAT and not fair(e) then
+			return fair(self.lastVisionEnemy) or fair(self.lastHearActor)
+		end
+
+		return e
+	end
+
+	-- Hurting a guard gives the player away.
+	local origTakeDamage = goon.takeDamage
+
+	function goon.takeDamage(self, dmg, kind, attacker, ...)
+		local p = attacker and (COOP.players.api.isCoopPlayer(attacker) and attacker
+			or type(attacker) == "table" and COOP.players.api.isCoopPlayer(attacker.owner) and attacker.owner)
+
+		if p and COOP.net.session.isHost() then
+			catch(p, self, "hurt")
+		end
+
+		return origTakeDamage(self, dmg, kind, attacker, ...)
+	end
+
+	-- The last guard calming down: everyone is forgotten (the next fight starts fresh).
+	function goon.relayAlertness(self, ...)
+		local r = actor.relayAlertness(self, ...)
+
+		if next(ai.caught) and self.alertnessID ~= STATES.COMBAT and self.alertnessID ~= STATES.ALERT
+			and not anyoneAlerted() then
+			ai.forgetAll("all guards calm")
+		end
+
+		return r
+	end
+end
+
+-- Each vision check, combat picks the closest enemy in view and reacts to it (checkVisionEnemies: goon_combat
+-- inherits goon_idle's, other states base_state's). In combat a player who isn't caught doesn't count as seen:
+-- they build detection instead (instant this close) and only once caught compete for "closest", so a hidden
+-- player standing nearer never shields a caught one. Outside combat the game's own version runs unchanged.
+local function hookVision(id)
+	local st = npcStates and npcStates.getData and npcStates:getData(id)
+	local orig = st and rawget(st, "checkVisionEnemies")
+
+	if not orig then
+		COOP.log.error(id .. ".checkVisionEnemies not found; split detection misses those states")
+
+		return
+	end
+
+	st.checkVisionEnemies = function(self, ...)
+		local npc = self.actor
+
+		if not (splitActive() and npc and npc.alertnessID == STATES.COMBAT) then
+			return orig(self, ...)
+		end
+
+		if id == "goon_idle" and not npc:advanceSightCheckDelay() then
+			return false
+		end
+
+		local x, y = npc:getPos()
+
+		-- distance at which e is seen, math.huge when not: the state's own measure (light, range, walls)
+		local function seenAt(e)
+			if self._checkVisionEnemy then
+				return self:_checkVisionEnemy(e)
+			end
+
+			if not e:isDead() and self:_checkVision(e) then
+				local ex, ey = e:getPos()
+
+				return math.sqrt((ex - x) ^ 2 + (ey - y) ^ 2)
+			end
+
+			return math.huge
+		end
+
+		local best, bestD = nil, math.huge
+		local heard = npc.lastHearActor
+
+		for _, e in ipairs(npc:getEnemies()) do
+			local d = seenAt(e)
+
+			-- Vanilla's other look: the actor it heard, checked in plain line of sight every frame (combat's
+			-- insta-sight). Kept for an uncaught player, but as detection, not instant.
+			if d == math.huge and e == heard and COOP.players.api.isCoopPlayer(e) and not ai.caught[e]
+				and not e:isDead() and self:_checkVision(e) then
+				local ex, ey = e:getPos()
+
+				d = math.sqrt((ex - x) ^ 2 + (ey - y) ^ 2)
+			end
+
+			if d < math.huge and COOP.players.api.isCoopPlayer(e) and not ai.caught[e] then
+				if d <= ai.SPLIT_INSTANT or npc:increaseDetection(e, ai.splitRate(d) * npc:getSightDelta()) >= 1 then
+					catch(e, npc, "detected")
+				else
+					d = math.huge -- seen, not recognised yet
+				end
+			end
+
+			if d < bestD then
+				best, bestD = e, d
+			end
+		end
+
+		if best then
+			npc:setVisionEnemy(best)
+			npc:onRaycastHitTarget(best)
+		end
+
+		return true
+	end
+end
+
+hookVision("base_state")
+hookVision("goon_idle")
+
+events:addFunctionReceiver(ai, function()
+	ai.forgetAll("new map")
+end, game.EVENTS.MAP_LOADED)
+
+events:addFunctionReceiver(ai, function()
+	ai.forgetAll("reset")
+end, game.EVENTS.RESET_STARTED)
+
+-- F8 overlay label for an NPC (host side; joiners get it in the NPC state stream): its AI state and who it's
+-- after, e.g. "combat cover: fighting Tim, noticing Bob 50%". Detection rounds to 25% steps so the label
+-- doesn't change (and get re-sent) every frame.
+local function who(a)
+	if not a or not COOP.players.api.isCoopPlayer(a) then
+		return a and a.getID and a:getID() or nil
+	end
+
+	local n = COOP.players.api.netId(a)
+
+	return n and COOP.net.session.role and COOP.net.session.playerName(n) or ("P" .. tostring(a.coopSlot or "?"))
+end
+
+function ai.describe(npc)
+	local st = npc.state
+	local name = st and st.id and st.id:gsub("^goon_", ""):gsub("_", " ") or "?"
+	local parts = {}
+	local al = npc.alertnessID
+
+	if al == STATES.COMBAT then
+		local target = npc:getBestEnemy() -- what it's really after (an uncaught player isn't, see getBestEnemy)
+
+		if target then
+			parts[#parts + 1] = (npc.enemyInSight and "fighting " or "looking for ") .. tostring(who(target))
+		end
+	elseif al == STATES.ALERT then
+		local heard = npc.lastHearActor
+
+		parts[#parts + 1] = heard and COOP.players.api.isCoopPlayer(heard) and ("investigating noise from " .. who(heard))
+			or "searching"
+	elseif al == STATES.SUSPICION then
+		parts[#parts + 1] = "suspicious"
+	end
+
+	if npc.getDetection then
+		for _, p in ipairs(COOP.players.api.all()) do
+			local d = math.floor(npc:getDetection(p) * 4) * 25
+
+			if d > 0 and not (al == STATES.COMBAT and ai.caught[p]) then
+				parts[#parts + 1] = string.format("noticing %s %d%%", who(p), d)
+			end
+		end
+	end
+
+	return #parts > 0 and (name .. ": " .. table.concat(parts, ", ")) or name
+end

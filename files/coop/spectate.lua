@@ -3,7 +3,7 @@
 -- prompts and keys stay its own. (Before, the teammate became game.playerActor, which broke a lot.)
 --   targets: living teammates in network ID order (the same on every machine), plus the own body while it can
 --            still be revived. Left click = next (coop/players.lua). The tip only shows with someone to switch to.
---   you go down: the camera stays on your body for DOWN_HOLD, then glides to the first living teammate.
+--   you go down: the camera stays on your body (no jump away); left click moves on to a teammate.
 --   watched player dies: the camera stays on the body for DEATH_HOLD seconds (you see them die), then moves on
 --            to the next in order; when that was the last one standing (team wipe) it holds there until R.
 --   someone starts reviving you: the camera goes to your body; an interrupted revive goes back.
@@ -11,14 +11,12 @@
 
 local sp = {
 	DEATH_HOLD = 0.8,
-	DOWN_HOLD = 0.5, -- own body, then glide to a teammate
 	GLIDE_MAX = 0.6,
 	GLIDE_SPEED = 2600, -- world units per second a glide covers at most
 	GLIDE_MIN = 0.15,
 	target = nil, -- watched actor (a teammate or this screen's own body)
 	beforeRevive = nil, -- what was watched when a revive on us started
 	holdUntil = nil, -- watched player just died: switch after this time
-	downUntil = nil, -- this screen just went down: leave the body after this time
 	glide = nil, -- { fx, fy, start, dur }
 }
 COOP.spectate = sp
@@ -94,10 +92,6 @@ local function setTarget(p, why)
 		dur = math.max(sp.GLIDE_MIN, math.min(sp.GLIDE_MAX, dist / sp.GLIDE_SPEED)) } or nil
 	sp.target, sp.holdUntil = p, nil
 
-	if p ~= me() then
-		sp.downUntil = nil
-	end
-
 	if p then
 		COOP.log.info("spectating " .. (p == me() and "own body" or ("P" .. tostring(P.api.netId(p)))) .. " (" .. why .. ")")
 	end
@@ -163,7 +157,7 @@ function sp.label()
 end
 
 function sp.stop()
-	sp.target, sp.beforeRevive, sp.holdUntil, sp.downUntil, sp.glide = nil, nil, nil, nil, nil
+	sp.target, sp.beforeRevive, sp.holdUntil, sp.glide = nil, nil, nil, nil
 
 	-- The game-over state's own camera comes back for later (an offline death).
 	if sp.gameOverState then
@@ -258,24 +252,11 @@ function sp.tick()
 
 	t = sp.target
 
-	-- Nothing watched yet (just went down): stay on the body. The glide needs a previous target; jumping
-	-- straight to a teammate here snapped the camera.
+	-- Nothing watched yet (just went down): stay on the body until the player clicks on. Gliding off to a
+	-- teammate by itself after half a second felt like a jump (Tim, 2026-10-13).
 	if not t then
 		setTarget(me(), "down")
-		sp.downUntil = now() + sp.DOWN_HOLD
 		t = sp.target
-	end
-
-	if sp.downUntil and t == me() and not teamDown() and not (COOP.revive and COOP.revive.beingRevived())
-		and now() >= sp.downUntil then
-		sp.downUntil = nil
-
-		local list = sp.targets()
-
-		if list[1] and list[1] ~= me() then
-			setTarget(list[1], "down")
-			t = sp.target
-		end
 	end
 
 	-- The watched player left the session: on to the next at once.

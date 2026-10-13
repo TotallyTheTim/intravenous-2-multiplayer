@@ -1065,6 +1065,66 @@ do
 		end
 	end)
 
+	-- Skipping runs every unfinished action's skip, without the "is my actor here" check a normal start has
+	-- (actor_base.getCanStart). An action whose NPC this machine doesn't have crashed the skip (joiner, hideout
+	-- arrival, set_look_angle: "attempt to index field 'actor'", 2026-10-13). Look the actor up again; still
+	-- missing, that one action is skipped silently and logged.
+	local actorBase = G.cutscenePart and G.cutscenePart.registeredActionsByID.actor_base
+
+	if actorBase and actorBase._skip then
+		local origActionSkip = actorBase._skip
+
+		actorBase._skip = function(action, ...)
+			if not action.actor and (action.player or action.actorID) then
+				COOP.log.guard("cutscene actor lookup", action.setupActor, action)
+			end
+
+			if not action.actor and (action.player or action.actorID) then
+				COOP.log.info(string.format("cutscene skip: %s has no actor here (%s), skipped", tostring(action.id),
+					tostring(action.actorID or "player")))
+				action:removeEventHandler()
+
+				return
+			end
+
+			return origActionSkip(action, ...)
+		end
+	else
+		COOP.log.error("cutscene actor_base action not found; skip crash guard off")
+	end
+
+	-- Walking actions animate their actor every frame (getAvatar():getCurAnim). An actor removed mid-cutscene has
+	-- no avatar: a joiner crashed in the iv2_prologue_3 intro right as the teammates spawned (2026-10-13, 0.4.40,
+	-- 4 players). Look "the player" up again; still gone, that walk ends instead of crashing.
+	local function avatarGone(a)
+		return a and (not a.getAvatar or not a:getAvatar())
+	end
+
+	for _, id in ipairs({ "walk_action", "multi_walk_action" }) do
+		local cls = G.cutscenePart and G.cutscenePart.registeredActionsByID[id]
+		local origUpdate = cls and rawget(cls, "update")
+
+		if origUpdate then
+			cls.update = function(action, ...)
+				if avatarGone(action.actor) and action.player then
+					action:setActor(game.playerActor)
+				end
+
+				if avatarGone(action.actor) then
+					COOP.log.info(string.format("cutscene %s: actor %s has no avatar here, walk ended", id,
+						tostring(action.actorID or "player")))
+					action.finished = true
+
+					return false
+				end
+
+				return origUpdate(action, ...)
+			end
+		else
+			COOP.log.error("cutscene " .. id .. " not found; walk crash guard off")
+		end
+	end
+
 	-- The host skipping (holding Escape) skips the cutscene for everyone. A joiner that is at a part that
 	-- can't be skipped yet (loadout menu) skips as soon as it can (sw.tick).
 	--   csskip (reliable, host -> joiners): { id = cutscene config ID }
@@ -1209,6 +1269,14 @@ end
 function sw.friendlyFireOff()
 	if not online() then
 		return false
+	end
+
+	-- Hub levels (the safehouse: iv2_hideout, iv1_hideout2) don't track kills and start everyone unarmed in the
+	-- game; no team damage there at all, punches included.
+	local cfg = game.worldObject and game.worldObject:getMapConfig()
+
+	if cfg and cfg.trackKills == false then
+		return true
 	end
 
 	if anyoneBusy() then
@@ -1407,6 +1475,18 @@ events:addFunctionReceiver(sw, function()
 
 		COOP.log.guard("loadout save", p.saveInterLevelData, p, carry)
 		session.send({ t = "loadout", data = carry, pick = true }, true)
+
+		-- Joiner: restarting the mission restores this machine's player from its own levelStartData, which the
+		-- game took when the level loaded, before the loadout screen. The pick goes in there too, so a restart
+		-- gives it back instead of the earlier gear (Tim, 2026-10-13).
+		local lsd = session.isClient() and G.game.levelStartData
+
+		if lsd and lsd.mapID == (game.worldObject and game.worldObject:getMapID()) then
+			local own = {}
+
+			COOP.log.guard("loadout into level start", p.saveInterLevelData, p, own)
+			lsd.playerData = own
+		end
 	end
 end, G.loadoutSelectionMenu.EVENTS.MENU_CLOSED)
 
@@ -1428,6 +1508,14 @@ session.on("loadout", function(msg)
 
 	if msg.pick then
 		sw.pickedIn = game.worldObject
+
+		-- Host: what this joiner picked is its level start loadout. The one taken when the level began was from
+		-- before the loadout screen, so restarting the mission handed back the old gear (Tim, 2026-10-13).
+		local sp = COOP.net.players
+
+		if session.isHost() and msg.n and msg.data and sp.startCarry then
+			sp.startCarry[sp.carryKey(msg.n)] = msg.data
+		end
 	end
 
 	if r and not r.dead and msg.data then

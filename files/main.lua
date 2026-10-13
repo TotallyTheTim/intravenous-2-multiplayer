@@ -106,7 +106,7 @@ end
 
 for _, module in ipairs({ "coop/log", "coop/context", "coop/input", "coop/players", "coop/ai", "coop/camera",
 	"coop/debug", "coop/net/steam", "coop/net/transport", "coop/net/session", "coop/net/own", "coop/net/snapshot",
-	"coop/net/sync_players", "coop/net/sync_npcs", "coop/net/sync_world", "coop/net/sync_dialogue", "coop/net/sync_log", "coop/revive", "coop/spectate",
+	"coop/net/sync_players", "coop/net/sync_npcs", "coop/net/sync_world", "coop/net/hits", "coop/net/sync_dialogue", "coop/net/sync_log", "coop/revive", "coop/spectate",
 	"coop/pointer", "coop/menu", "coop/agent" }) do
 	COOP.boot("loading " .. module)
 	require(module)

@@ -4,8 +4,8 @@
 --       plus a position correction so the remote can't drift.
 --   act (reliable): discrete actions (fire, aim, reload, melee, sprint, weapon select, prone), replayed on the
 --       remote actor through the same playerActor methods the game's input calls.
---   hp  (reliable, host -> client): health/death. The host is the only authority on damage; the client
---       ignores damage its local simulation computes for either player.
+--   hp  (reliable, relayed): this machine's own player's health/death. Each player owns itself: its copies
+--       elsewhere only lose health or die through this (hits on a copy go to its owner, coop/net/hits.lua).
 
 local sp = {
 	RATE = 1 / 30,
@@ -29,7 +29,7 @@ local sp = {
 	START_WINDOW = 10, -- level seconds after a new level's start in which a joiner's start loadout is taken
 	carries = {}, -- joiner: every player's loadout from the last snapshot (network ID -> carry)
 	awaiting = {}, -- host: joiners that haven't loaded the world they were sent yet (network ID -> true)
-	applying = false, -- true while applying host-authoritative damage/death on the client
+	applying = false, -- true while applying a teammate's own health/death to its copy here
 }
 COOP.net.players = sp
 
@@ -622,22 +622,13 @@ session.on("act", function(msg)
 	end
 end)
 
--- Host-authoritative health. Host slot 1 is the client's slot 2 and vice versa.
+-- Health: each machine sends its own player's.
 local function hpOf(p)
 	return p and { hp = p.health, max = p.maxHealth, dead = p.dead and true or false, x = p.x, y = p.y } or nil
 end
 
--- Every player's health, keyed by network ID (host's own player included).
 local function sendHP()
-	local l = { [session.myId()] = hpOf(P[1]) }
-
-	for _, r in ipairs(P.api.remotes()) do
-		if r.coopNet then
-			l[r.coopNet] = hpOf(r)
-		end
-	end
-
-	session.send({ t = "hp", l = l }, true)
+	session.send({ t = "hp", l = { [session.myId()] = hpOf(P[1]) } }, true)
 end
 
 sp.sendHP = sendHP
@@ -660,17 +651,10 @@ local function applyHP(p, h)
 		local old = p.health
 
 		p.health = h.hp
-
-		-- Hits are the host's (local damage is ignored here): this screen's own player gets the hit flash and
-		-- the health bar's loss animation from the host's number.
-		if p == P[1] and h.hp < old then
-			playerActor.hurtEffectState:addIntensity(old - h.hp)
-		end
-
 		events:fire(playerActor.EVENTS.HEALTH_CHANGED, p, h.hp - old, old)
 	end
 
-	-- The host's max health is the real one (armor and skills are its call too).
+	-- Its own max health (armor, skills).
 	if h.max and not p.dead then
 		p.maxHealth = h.max
 	end
@@ -679,15 +663,18 @@ local function applyHP(p, h)
 end
 
 session.on("hp", function(msg)
-	if session.isClient() and msg.l then
-		local allDown = true
+	for n, h in pairs(msg.l or {}) do
+		local p = P.api.actorFor(n)
 
-		for n, h in pairs(msg.l) do
-			applyHP(P.api.actorFor(n), h)
-			allDown = allDown and h.dead
+		if p ~= P[1] then
+			applyHP(p, h)
 		end
+	end
 
-		-- The client's own death screen offers R, but resets are the host's call.
+	-- A joiner's own death screen offers R, but resets are the host's call (session).
+	if session.isClient() then
+		local allDown = #P.api.alive() == 0
+
 		if allDown then
 			COOP.banner = "Everyone is down - waiting for the host to press R"
 		elseif COOP.banner == "Everyone is down - waiting for the host to press R" then
@@ -743,10 +730,6 @@ local function harmless(attacker)
 end
 
 function playerActor.takeDamage(self, damage, damageType, attacker, ...)
-	if session.isClient() and sp.online() and P.api.isCoopPlayer(self) and not sp.applying then
-		return
-	end
-
 	if sp.online() and P.api.isCoopPlayer(self) and harmless(attacker) then
 		return
 	end
@@ -764,13 +747,16 @@ function playerActor.takeDamage(self, damage, damageType, attacker, ...)
 	return origTakeDamage(self, damage, damageType, attacker, ...)
 end
 
--- Health only drops through the host on a joiner: setHealth is a second way in, next to takeDamage (a joiner saw
--- itself down and bleeding out while the host had it standing). Healing (regen, medkits) stays local.
+-- A teammate's copy only loses health or dies through that teammate's own "hp": setHealth is a second way in, next
+-- to takeDamage (a copy shown down and bleeding out while its owner stood). Healing (regen, medkits) stays local.
+local function copyOf(p)
+	return sp.online() and p ~= P[1] and P.api.isCoopPlayer(p) and not sp.applying
+end
+
 local origSetHealth = playerActor.setHealth
 
 function playerActor.setHealth(self, hp, ...)
-	if session.isClient() and sp.online() and P.api.isCoopPlayer(self) and not sp.applying
-		and type(hp) == "number" and hp < (self.health or 0) then
+	if copyOf(self) and type(hp) == "number" and hp < (self.health or 0) then
 		return
 	end
 
@@ -780,7 +766,7 @@ end
 local origDie = playerActor._die
 
 function playerActor._die(self, ...)
-	if session.isClient() and sp.online() and P.api.isCoopPlayer(self) and not sp.applying then
+	if copyOf(self) then
 		return
 	end
 
@@ -1113,13 +1099,11 @@ function sp.tick(dt)
 		takeStartCarries()
 	end
 
-	if session.isHost() then
-		sp.hpTimer = sp.hpTimer - dt
+	sp.hpTimer = sp.hpTimer - dt
 
-		if sp.hpTimer <= 0 then
-			sp.hpTimer = sp.HP_RATE
-			sendHP()
-		end
+	if sp.hpTimer <= 0 then
+		sp.hpTimer = sp.HP_RATE
+		sendHP()
 	end
 
 	for _, r in ipairs(P.api.remotes()) do

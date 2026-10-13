@@ -22,11 +22,17 @@ COOP.net.session = session
 
 local transport = COOP.net.transport
 
--- Messages about one player that other joiners need too: the host forwards them.
+-- Messages other joiners need too: the host forwards them. Player messages, and everything an entity's owner
+-- sends (coop/net/own.lua: a joiner's entities reach the other joiners through the host).
 local RELAY = {
 	ps = true, act = true, wep = true, climb = true, dact = true, int = true, loadout = true, wall = true, wdrop = true,
 	lamp = true, disrupt = true, zsmash = true,
+	hp = true, bleed = true, bleedset = true, revstart = true, revend = true, rev = true, hit = true, hand = true,
+	took = true,
 }
+
+-- Relayed without delivery guarantee (streams that are re-sent anyway).
+local UNRELIABLE = { ps = true, rev = true }
 
 -- Several modules may listen to one message type ("loaded": snapshot and loadout); all of them run.
 function session.on(msgType, fn)
@@ -451,7 +457,7 @@ local function onMessage(msg, key)
 		if RELAY[msg.t] then
 			for other, e in pairs(session.roster) do
 				if other ~= n and e.key then
-					transport.send(msg, msg.t ~= "ps", e.key)
+					transport.send(msg, not UNRELIABLE[msg.t], e.key)
 				end
 			end
 		end

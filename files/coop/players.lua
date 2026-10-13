@@ -836,20 +836,16 @@ function players.revive(p, x, y)
 	COOP.log.info("P" .. tostring(p.coopSlot or 1) .. " revived")
 end
 
--- Dead players come back next to a living one (cutscene starts, level end). Host/offline only; the client
--- follows the host's health messages.
+-- Dead players come back next to a living one (cutscene starts, level end). Online each machine revives only its
+-- own player (players own themselves); the copies follow that player's "hp".
 function players.reviveAll()
-	if COOP.net.session.isClient() then
-		return
-	end
-
 	local alive = players.alive()[1]
 
 	if not alive then
 		return
 	end
 
-	for _, p in ipairs(players.all()) do
+	for _, p in ipairs(COOP.net.session.ready() and { P[1] } or players.all()) do
 		if p.dead then
 			local x, y = p:adjustSpawnPosition(alive.x + players.SPAWN_OFFSET, alive.y)
 

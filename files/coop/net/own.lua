@@ -59,6 +59,41 @@ local function idOf(e)
 	return e and e.getID and e:getID() or nil
 end
 
+-- Actor <-> wire reference: players by network ID ("p<n>", each machine's own player is its slot 1), everything
+-- else by object ID (the join snapshot gives every machine the same IDs).
+function own.ref(a)
+	if type(a) ~= "table" then
+		return nil
+	end
+
+	local n = P.api.isCoopPlayer(a) and P.api.netId(a)
+
+	if n then
+		return "p" .. n
+	end
+
+	return a.getID and a:getID() or nil
+end
+
+function own.deref(r)
+	local n = type(r) == "string" and r:match("^p(%d+)$")
+
+	if n then
+		return P.api.actorFor(tonumber(n))
+	end
+
+	return r and game.getObjectByID(r) or nil
+end
+
+-- Players simulate themselves; everything else by ownership.
+function own.simulatesHere(a)
+	if P.api.isCoopPlayer(a) then
+		return not online() or a == P[1]
+	end
+
+	return own.isMine(a)
+end
+
 function own.register(name, kind)
 	if not own.kinds[name] then
 		own.order[#own.order + 1] = name

@@ -285,7 +285,7 @@ function debug.probe(tag)
 		"loads=" .. debug.loads,
 		"wep=" .. debug.weapons(),
 		"menu=" ..tostring(G.mainMenu:getIngameMenuCreated() and true or false),
-		"reviving=" .. tostring(next(COOP.revive.active) ~= nil or COOP.revive.clientReviving == true),
+		"reviving=" .. tostring(next(COOP.revive.active) ~= nil or COOP.revive.reviving == true),
 		"errs=" .. COOP.log.errors,
 	}
 

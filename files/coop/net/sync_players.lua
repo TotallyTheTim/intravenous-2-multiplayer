@@ -107,6 +107,7 @@ local function sendState()
 	end
 
 	local mx, my = moveAxes(p)
+	local ax, ay = COOP.net.own.attention(p)
 
 	session.send({
 		t = "ps",
@@ -116,6 +117,8 @@ local function sendState()
 		my = my,
 		look = p.targetLookAngRad or p:getViewAngleRad(),
 		ad = math.floor(p:getAimData():getMouseDistance()),
+		ax = ax, -- attention point: the host's ownership referee (coop/net/own.lua)
+		ay = ay,
 		st = p.state and p.state.id,
 		vi = p.state and p.state.id == "player_vent" and p.state.targetIndex or nil, -- tile along the vent shaft
 	}, false)
@@ -515,6 +518,7 @@ end)
 
 session.on("ps", function(msg)
 	if not sp.awaiting[msg.n] then
+		msg.at = love.timer.getTime()
 		sp.states[msg.n] = msg
 	end
 end)

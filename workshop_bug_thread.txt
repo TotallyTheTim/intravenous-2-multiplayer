@@ -1,0 +1,38 @@
+TITLE: [BUG REPORTS] Post bugs & crashes here (read first)
+
+[h1]Bug reports[/h1]
+Thanks for helping! One reply per bug, please. Use the template below so I can reproduce it.
+
+[h2]Before posting[/h2]
+[list]
+[*]Is everyone on the [b]same mod version[/b]? (Restart the game after a Workshop update.)
+[*]Are [b]other mods disabled[/b]? Mod support isn't there yet.
+[*]Check the [b]Known issues[/b] below: no need to report those again.
+[/list]
+
+[h2]Template (copy this)[/h2]
+[code]
+Mod version:
+Host or joiner:
+Players in session:
+Level / where:
+What happened:
+What you expected:
+Steps to make it happen again (if you know):
+Crash? (yes/no):
+[/code]
+
+[h2]Attach these[/h2]
+[olist]
+[*][b]Crash log[/b] (if the game crashed): open [b]%APPDATA%\intravenous2\crashlogs[/b] (paste that into Win+R) and paste the contents of the newest file. It's short.
+[*][b]Co-op log[/b]: [b]%APPDATA%\intravenous2\coop_log.txt[/b]. It's too long for Steam, so upload it to [url=https://pastebin.com]pastebin.com[/url] or [url=https://gist.github.com]gist.github.com[/url] and post the link. Logs from [b]both[/b] host and joiner help most. Restarted the game since the bug? Send [b]coop_log_prev.txt[/b] (same folder) instead, if it's there.
+[*][b]F8 overlay[/b] screenshot if it was a connection/sync problem.
+[*][b]Sync log[/b] if something looked different on two screens (an enemy, door or dropped gun in another spot): [b]coop_sync_states_p1.txt[/b] from the host and [b]coop_sync_states_p2.txt[/b] (p3, p4) from the joiner, same folder. Upload them like the co-op log.
+[/olist]
+
+[h2]Known issues[/h2]
+[list]
+[*]Friends only show in the Join list if their Steam status is Online and they show as "In-Game: Intravenous 2".
+[*]Gamepad players can't switch spectate target.
+[/list]
+[i]Last updated: v0.5.0[/i]

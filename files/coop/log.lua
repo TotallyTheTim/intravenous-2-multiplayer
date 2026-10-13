@@ -336,6 +336,10 @@ function render.onFrameFinished(self, ...)
 				COOP.net.npcs.drawDebug(g)
 			end
 
+			if COOP.net.own then
+				COOP.net.own.drawDebug(g)
+			end
+
 			g.pop()
 		end)
 	end

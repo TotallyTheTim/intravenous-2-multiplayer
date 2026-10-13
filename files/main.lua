@@ -1,9 +1,9 @@
--- Intravenous 2 online co-op (Steam friends, host-authoritative).
+-- Intravenous 2 online co-op (Steam friends; each entity simulated by its nearest player, coop/net/own.lua).
 -- The mod env re-executes a file on every require (no cache), so each module is required exactly once
 -- here and shares state through the COOP global (mod files share one env table).
 
 COOP = {
-	VERSION = "0.4.43",
+	VERSION = "0.5.0",
 	WORKSHOP_ID = "3814521793",
 	DEBUG = true, -- test build: agent bridge, overlay, F6/F7/F11 helpers, localhost menu (package.py sets false)
 	NET_LOG = true, -- desync state log (coop_sync_states_p<n>.txt) + handshake TRACE lines
@@ -105,7 +105,7 @@ do
 end
 
 for _, module in ipairs({ "coop/log", "coop/context", "coop/input", "coop/players", "coop/ai", "coop/camera",
-	"coop/debug", "coop/net/steam", "coop/net/transport", "coop/net/session", "coop/net/snapshot",
+	"coop/debug", "coop/net/steam", "coop/net/transport", "coop/net/session", "coop/net/own", "coop/net/snapshot",
 	"coop/net/sync_players", "coop/net/sync_npcs", "coop/net/sync_world", "coop/net/sync_dialogue", "coop/net/sync_log", "coop/revive", "coop/spectate",
 	"coop/pointer", "coop/menu", "coop/agent" }) do
 	COOP.boot("loading " .. module)
@@ -118,6 +118,7 @@ COOP.log.watchBoot()
 table.insert(COOP.frameFns, COOP.log.tick)
 table.insert(COOP.frameFns, COOP.net.session.tick)
 table.insert(COOP.frameFns, COOP.net.snapshot.tick)
+table.insert(COOP.frameFns, COOP.net.own.tick)
 table.insert(COOP.frameFns, COOP.net.players.tick)
 table.insert(COOP.frameFns, COOP.net.npcs.tick)
 table.insert(COOP.frameFns, COOP.net.world.tick)

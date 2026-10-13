@@ -124,6 +124,14 @@ local function wrapDoorClass(class)
 
 		if orig then
 			class[name] = function(door, actorObj, ...)
+				-- An NPC this machine runs, at a door another machine owns (goon.openDoor / bashDoor): the door's owner
+				-- performs it with its puppet of that NPC. Here it still runs (the goon walks on, collision with the door
+				-- off); the door itself moves in the owner's stream.
+				if not sw.inDact and online() and type(actorObj) == "table" and actorObj.NPC and not P.api.isCoopPlayer(actorObj)
+					and door.getID and door:getID() and own.isMine(actorObj) and own.isPuppet(door) then
+					session.send({ t = "dact", id = door:getID(), m = name, npc = own.ref(actorObj) }, true)
+				end
+
 				-- sw.inDact: a subclass override calling its base class sends once.
 				if sw.inDact or sw.sendingInt or context.inSwap() or actorObj ~= P[1] or actorObj ~= game.playerActor
 					or not online() or not (door.getID and door:getID()) then
@@ -190,6 +198,26 @@ local function wrapDoorClass(class)
 		end
 	end
 
+	-- A door shot or bashed to pieces is removed from its owner's world and stops streaming: viewers kept a whole
+	-- door there (and its owner the gap). The owner's break is sent as "dbreak" and played everywhere.
+	--   dbreak (reliable, relayed): { id }
+	local origBreak = rawget(class, "onBreak")
+
+	if origBreak then
+		class.onBreak = function(door, ...)
+			if puppet(door) and not sw.applyingDamage and not sw.applyingBreak then
+				return
+			end
+
+			-- Also a teammate's hit applied here (hits.lua runs it under applyingDamage): ours, so ours to announce.
+			if online() and not sw.applyingBreak and own.isMine(door) and door.getID and door:getID() then
+				session.send({ t = "dbreak", id = door:getID() }, true)
+			end
+
+			return origBreak(door, ...)
+		end
+	end
+
 	local origBullet = rawget(class, "onHitBullet")
 
 	if origBullet and rawget(class, "takeDoorDamage") then
@@ -246,8 +274,22 @@ for _, class in pairs(G.objects.registeredByID) do
 end
 
 session.on("dact", function(msg)
-	local r = P.api.actorFor(msg.n)
 	local door = game.getObjectByID(msg.id)
+
+	-- An NPC's door action from its owner's machine: only the door's owner performs it.
+	if msg.npc then
+		local npc = own.deref(msg.npc)
+
+		if npc and not npc.dead and door and door[msg.m] and own.isMine(door) then
+			sw.inDact = true
+			COOP.log.guard("npc door action " .. tostring(msg.m), door[msg.m], door, npc)
+			sw.inDact = false
+		end
+
+		return
+	end
+
+	local r = P.api.actorFor(msg.n)
 
 	if not r or r.dead or not door or not door[msg.m] then
 		return
@@ -887,6 +929,16 @@ local function sendDoors(full, near)
 		session.send({ t = "doors", l = list }, false)
 	end
 end
+
+session.on("dbreak", function(msg)
+	local d = game.getObjectByID(msg.id)
+
+	if d and d.onBreak and d._isValid ~= false then
+		sw.applyingBreak = true
+		COOP.log.guard("door broken by its owner", d.onBreak, d)
+		sw.applyingBreak = false
+	end
+end)
 
 session.on("doors", function(msg)
 	if not online() then

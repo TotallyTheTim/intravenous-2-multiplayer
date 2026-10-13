@@ -29,7 +29,7 @@ local RELAY = {
 	lamp = true, disrupt = true, zsmash = true,
 	hp = true, bleed = true, bleedset = true, revstart = true, revend = true, rev = true, hit = true, hand = true,
 	took = true, npcs = true, ndie = true, nfire = true, ntalk = true, nrem = true, nchk = true,
-	doors = true, cams = true, boxes = true, cambreak = true, caught = true, lomenu = true,
+	doors = true, cams = true, boxes = true, cambreak = true, caught = true, lomenu = true, dbreak = true,
 }
 
 -- Relayed without delivery guarantee (streams that are re-sent anyway).

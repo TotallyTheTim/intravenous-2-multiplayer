@@ -85,7 +85,7 @@ function ai.countTargeting(p)
 end
 
 -- A new player choosing a loadout mid-level (coop/net/sync_world.lua) is hidden: enemies can't see or hurt it,
--- teammates still see it. Set on the host, which runs the enemies and decides damage.
+-- teammates still see it. Set on every machine: each runs the enemies it owns.
 function ai.setHidden(p, on)
 	p.coopHidden = on or nil
 
@@ -96,8 +96,8 @@ function ai.setHidden(p, on)
 	end
 end
 
--- Escorts (follower_idle) lock onto game.playerActor, the host. Follow the closest living player instead.
--- The host runs the AI; joiners only show the host's NPC.
+-- Escorts (follower_idle) lock onto game.playerActor, this screen's player. Follow the closest living player
+-- instead. Only the escort's owner runs its AI (coop/net/own.lua); everyone else shows it.
 local STICK = 64 -- world units; don't swap for someone barely closer
 
 local function closestPlayer(npc, current)
@@ -147,7 +147,7 @@ local function hookFollow(id)
 	local orig = st.update
 
 	st.update = function(self, ...)
-		if COOP.net.session.isHost() then
+		if self.actor and COOP.net.own.isMine(self.actor) then
 			COOP.log.guard("escort target", retarget, self)
 		end
 
@@ -174,7 +174,10 @@ end
 -- startle, the player hurting a guard); from then on every guard treats them as vanilla does. A guard in combat that
 -- sees a player who isn't caught builds detection first (faster than a calm guard) and only then reacts, which
 -- catches that player too. Everyone is forgotten once no guard is alerted or fighting any more.
--- Host only: the host runs the AI; joiners see the result on the puppets.
+-- Per guard: only its owner's world runs its AI (coop/net/own.lua). Who is caught is shared: a catch anywhere is
+-- sent to everyone ("caught"); each machine forgets everyone once no guard it shows is alerted or fighting (the
+-- owners' streams carry every guard's alertness).
+--   caught (reliable, relayed): { p = network ID }
 ai.SPLIT_DETECTION = true
 ai.SPLIT_RATE = 1.25 -- detection per second up close (full in 0.8 s); falls off with distance
 ai.SPLIT_RANGE = 900 -- world units where the rate bottoms out at SPLIT_MIN_RATE
@@ -188,20 +191,33 @@ function ai.isCaught(p)
 	return ai.caught[p] or false
 end
 
-local function catch(p, by, how)
+local function catch(p, by, how, remote)
 	if not ai.caught[p] then
 		ai.caught[p] = true
+
+		if not remote and COOP.net.session.ready() and COOP.players.api.netId(p) then
+			COOP.net.session.send({ t = "caught", p = COOP.players.api.netId(p) }, true)
+		end
+
 		local st = by and by.state
 
 		COOP.log.info(string.format("split detection: P%s caught (by %s, %s, state %s, alertness %s)", tostring(p.coopSlot),
 			tostring(by and by:getID()), how, tostring(st and st.id), tostring(by and by.alertnessID)))
 
 		-- A guard in combat should only catch through detection or damage: anything else is a path still to cover.
-		if how == "sighted" and by and by.alertnessID == STATES.COMBAT and (ai.SPLIT_DETECTION or ai.TRACE_CATCH) and COOP.net.session.isHost() then
+		if how == "sighted" and by and by.alertnessID == STATES.COMBAT and (ai.SPLIT_DETECTION or ai.TRACE_CATCH) and not remote then
 			COOP.log.info("split detection: combat catch outside detection: " .. (COOP.native.G.debug.traceback("", 2):gsub("\n%s*", " | ")))
 		end
 	end
 end
+
+COOP.net.session.on("caught", function(msg)
+	local p = COOP.players.api.actorFor(msg.p)
+
+	if p then
+		catch(p, nil, "teammate's guard (P" .. tostring(msg.n) .. ")", true)
+	end
+end)
 
 function ai.forgetAll(why)
 	if next(ai.caught) then
@@ -219,8 +235,8 @@ end
 
 assert(ai.splitRate(0) == ai.SPLIT_RATE and ai.splitRate(ai.SPLIT_RANGE * 2) == ai.SPLIT_MIN_RATE)
 
-local function splitActive()
-	return ai.SPLIT_DETECTION and COOP.net.session.isHost() and #COOP.players.api.all() > 1
+local function splitActive(npc)
+	return ai.SPLIT_DETECTION and #COOP.players.api.all() > 1 and COOP.net.own.isMine(npc)
 end
 
 -- The game's own alertness counters (combat music etc.): updated by relayAlertness on every state change.
@@ -255,7 +271,7 @@ if goon then
 	function goon.getBestEnemy(self, ...)
 		local e = origBestEnemy(self, ...)
 
-		if e and splitActive() and self.alertnessID == STATES.COMBAT and not fair(e) then
+		if e and splitActive(self) and self.alertnessID == STATES.COMBAT and not fair(e) then
 			return fair(self.lastVisionEnemy) or fair(self.lastHearActor)
 		end
 
@@ -269,8 +285,8 @@ if goon then
 		local p = attacker and (COOP.players.api.isCoopPlayer(attacker) and attacker
 			or type(attacker) == "table" and COOP.players.api.isCoopPlayer(attacker.owner) and attacker.owner)
 
-		if p and COOP.net.session.isHost() then
-			catch(p, self, "hurt")
+		if p then
+			catch(p, self, "hurt") -- only reached where the hit is applied: the guard's owner (coop/net/hits.lua)
 		end
 
 		return origTakeDamage(self, dmg, kind, attacker, ...)
@@ -306,7 +322,7 @@ local function hookVision(id)
 	st.checkVisionEnemies = function(self, ...)
 		local npc = self.actor
 
-		if not (splitActive() and npc and npc.alertnessID == STATES.COMBAT) then
+		if not (npc and splitActive(npc) and npc.alertnessID == STATES.COMBAT) then
 			return orig(self, ...)
 		end
 
@@ -379,7 +395,7 @@ events:addFunctionReceiver(ai, function()
 	ai.forgetAll("reset")
 end, game.EVENTS.RESET_STARTED)
 
--- F8 overlay label for an NPC (host side; joiners get it in the NPC state stream): its AI state and who it's
+-- F8 overlay label for an NPC (its owner's side; everyone else gets it in the NPC state stream): its AI state and who it's
 -- after, e.g. "combat cover: fighting Tim, noticing Bob 50%". Detection rounds to 25% steps so the label
 -- doesn't change (and get re-sent) every frame.
 local function who(a)

@@ -1587,7 +1587,7 @@ end)
 
 -- A new player arriving while the others run custom loadouts gets the loadout screen (the host decides:
 -- coop/net/snapshot.lua). While it is open that player is hidden from enemies and can't be hurt.
---   lomenu (reliable, joiner -> host): { on }
+--   lomenu (reliable, relayed): { on }
 local function openNewPlayerMenu()
 	local sp = COOP.net.players
 	local snap = COOP.net.snapshot
@@ -1608,7 +1608,7 @@ local function openNewPlayerMenu()
 end
 
 session.on("lomenu", function(msg)
-	local r = session.isHost() and P.api.actorFor(msg.n)
+	local r = P.api.actorFor(msg.n)
 
 	if r and r ~= P[1] then
 		COOP.ai.setHidden(r, msg.on)

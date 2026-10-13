@@ -490,7 +490,9 @@ if goon then
 
 		if orig then
 			goon[name] = function(self, ...)
-				if puppet(self) and not sn.applying and not self.coopNetDeath then
+				-- Not while the game loads it (a save's corpses lie unconscious) nor for a corpse (prone either way).
+				if puppet(self) and not sn.applying and not self.coopNetDeath and not self.loading and not self.dead
+					and not COOP.net.snapshot.loading then
 					if name == "_die" then
 						self.IN_DEATH_QUEUE = nil -- else die() ignores this NPC for good
 					end

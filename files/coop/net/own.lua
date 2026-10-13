@@ -21,6 +21,10 @@ local own = {
 	FULL_EVERY = 5,
 	-- Tuning knobs (world units; weapons.PIXEL_TO_MS = 30.5 per meter)
 	REACH = 46, -- a door etc. this close to a body is that player's, score 0
+	-- Doors, cameras, boxes only change owner for a body this close (by body distance); farther away the current owner
+	-- keeps them. An untouched door simulates nothing, and attention-point sweeps handed idle doors around for nothing
+	-- (1411 door hand-offs in a 4-minute stress run, 163 of them within a second of the last).
+	OBJECT_NEAR = 138,
 	GOON_NEAR = 61, -- a goon this close to a body gets the body bonus
 	GOON_BODY_FACTOR = 0.75,
 	SWITCH_MARGIN = 0.7, -- a challenger must score under 70% of the owner's...
@@ -209,6 +213,7 @@ end
 local function startSimulating(id, why)
 	ev("took %s g%s (%s)", tostring(id), tostring(own.gen[id]), why or "fresh")
 	own.waiting[id] = nil
+	own.win[id] = nil -- our own view of the hand-off: done
 	session.send({ t = "took", id = id, g = own.gen[id] }, true)
 end
 
@@ -389,7 +394,7 @@ local function candidates()
 	local sp = COOP.net.players
 	local me = P[1]
 
-	if me and not me.dead and me == game.playerActor then
+	if me and not me.dead and me == game.playerActor and not sp.paused then
 		local ax, ay = own.attention(me)
 
 		list[#list + 1] = { n = session.myId(), x = me.x, y = me.y, ax = ax, ay = ay }
@@ -399,7 +404,8 @@ local function candidates()
 		local s = sp.states[n]
 		local a = P.api.actorFor(n)
 
-		if s and a and not a.dead and not sp.awaiting[n] and s.at and now() - s.at < own.SILENT then
+		-- fz: that player's world is paused (menu, loadout screen): whatever it owned would stand still for everyone.
+		if s and a and not a.dead and not s.fz and not sp.awaiting[n] and s.at and now() - s.at < own.SILENT then
 			list[#list + 1] = { n = n, x = s.x, y = s.y, ax = s.ax, ay = s.ay }
 		end
 	end
@@ -411,8 +417,8 @@ end
 function own.score(kind, e, c)
 	local db = math.sqrt((e.x - c.x) ^ 2 + (e.y - c.y) ^ 2)
 
-	if kind.reach and db <= own.REACH then
-		return 0
+	if kind.reach then
+		return db <= own.REACH and 0 or db <= own.OBJECT_NEAR and db or math.huge
 	end
 
 	local s = c.ax and math.sqrt((e.x - c.ax) ^ 2 + (e.y - c.ay) ^ 2) or db

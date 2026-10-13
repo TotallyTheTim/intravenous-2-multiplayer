@@ -109,6 +109,13 @@ local function sendState()
 	local mx, my = moveAxes(p)
 	local ax, ay = COOP.net.own.attention(p)
 
+	-- Our world isn't running (pause menu, loadout screen, waiting for a teammate): the level clock stood still since
+	-- the last state. The ownership referee hands what we own to someone whose world runs (coop/net/own.lua).
+	local lt = game.levelTime
+
+	sp.paused = lt ~= nil and lt == sp.lastLevelTime
+	sp.lastLevelTime = lt
+
 	session.send({
 		t = "ps",
 		x = p.x,
@@ -119,6 +126,7 @@ local function sendState()
 		ad = math.floor(p:getAimData():getMouseDistance()),
 		ax = ax, -- attention point: the host's ownership referee (coop/net/own.lua)
 		ay = ay,
+		fz = sp.paused or nil,
 		st = p.state and p.state.id,
 		vi = p.state and p.state.id == "player_vent" and p.state.targetIndex or nil, -- tile along the vent shaft
 	}, false)

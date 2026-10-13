@@ -61,6 +61,15 @@ local function online()
 	return session.ready() and game.worldObject ~= nil
 end
 
+-- Ownership events into the desync log (coop_sync_states_p<n>.txt, "#E" lines).
+local function ev(fmt, ...)
+	local sl = COOP.net.syncLog
+
+	if sl and sl.event then
+		sl.event(string.format(fmt, ...))
+	end
+end
+
 local function idOf(e)
 	return e and e.getID and e:getID() or nil
 end
@@ -197,7 +206,8 @@ local function closeWindow(id)
 	own.win[id] = nil
 end
 
-local function startSimulating(id)
+local function startSimulating(id, why)
+	ev("took %s g%s (%s)", tostring(id), tostring(own.gen[id]), why or "fresh")
 	own.waiting[id] = nil
 	session.send({ t = "took", id = id, g = own.gen[id] }, true)
 end
@@ -220,6 +230,7 @@ local function applyEntry(id, n, g)
 	local claimed = own.claims[id] and now() - own.claims[id] < own.CLAIM_TIME
 
 	own.claims[id] = nil -- lost: the owner's stream puts it back
+	ev("own %s P%s->P%s g%d%s", tostring(id), tostring(prev), tostring(n), g, claimed and " claimed" or "")
 
 	local alive = prev and prev ~= n and session.roster[prev] ~= nil
 
@@ -237,6 +248,7 @@ local function applyEntry(id, n, g)
 		local data = k and k.save and COOP.log.guard("hand save " .. tostring(id), k.save, e)
 
 		session.send({ t = "hand", id = id, g = g, to = n, d = data }, true)
+		ev("hand-out %s g%d to P%s%s", tostring(id), g, tostring(n), data and "" or " (no state)")
 	end
 
 	if n == me and prev ~= me then
@@ -251,7 +263,7 @@ local function applyEntry(id, n, g)
 				applyHand(early)
 			end
 		else
-			startSimulating(id)
+			startSimulating(id, claimed and "claimed" or "no previous owner")
 		end
 	end
 end
@@ -277,6 +289,7 @@ end)
 -- The old owner sends its hand the moment the host's table names the new owner, often before that table reaches
 -- the new owner (the host itself, or relayed): kept until the matching "own" entry arrives.
 applyHand = function(msg)
+	ev("hand-in %s g%s from P%s", tostring(msg.id), tostring(msg.g), tostring(msg.n))
 	local e = game.getObjectByID(msg.id)
 	local k = e and findKind(e)
 
@@ -284,7 +297,7 @@ applyHand = function(msg)
 		COOP.log.guard("hand load " .. tostring(msg.id), k.load, e, msg.d)
 	end
 
-	startSimulating(msg.id)
+	startSimulating(msg.id, "hand")
 end
 
 session.on("hand", function(msg)
@@ -305,6 +318,7 @@ end)
 
 session.on("took", function(msg)
 	if own.owner[msg.id] == msg.n and own.gen[msg.id] == msg.g then
+		ev("took-in %s g%s from P%s", tostring(msg.id), tostring(msg.g), tostring(msg.n))
 		closeWindow(msg.id)
 	end
 end)
@@ -340,6 +354,7 @@ function own.claim(e)
 	end
 
 	own.claims[id] = now()
+	ev("claim %s (owner P%s)", tostring(id), tostring(own.owner[id]))
 
 	if session.isHost() then
 		grantClaim(id, session.myId())
@@ -355,6 +370,7 @@ session.on("claim", function(msg)
 end)
 
 local function denied(id)
+	ev("denied %s", tostring(id))
 	own.claims[id] = nil
 	own.claimBlock[id] = now() + own.DENY_HOLD
 end
@@ -621,12 +637,13 @@ function own.tick(dt)
 	for id, since in pairs(own.waiting) do
 		if t - since > own.HAND_WAIT then
 			COOP.log.info("own: no hand for " .. tostring(id) .. ", starting from our copy")
-			startSimulating(id)
+			startSimulating(id, "no hand")
 		end
 	end
 
 	for id, w in pairs(own.win) do
 		if t - w.at > own.WINDOW_MAX then
+			ev("window timeout %s (P%s never heard took)", tostring(id), tostring(w.n))
 			closeWindow(id)
 		end
 	end

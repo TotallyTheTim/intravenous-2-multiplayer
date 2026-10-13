@@ -11,7 +11,9 @@
 --              (actors: p<netId> or object ID, "+")
 --   o<id>    = owner,gen,previous owner while a hand-off runs   (every entity in the ownership table, own.lua)
 --   i<key>   = class,x,y            (dropped guns keyed by their network tag "w<wid>", the rest by object ID)
--- Other lines: "#S <date> <version> <role> p<n>" starts a session, "#W <host tick> <mapID>" a world (level, reload).
+-- Other lines: "#S <date> <version> <role> p<n>" starts a session, "#W <host tick> <mapID>" a world (level, reload),
+-- "#E <host tick> <local ms> <text>" an ownership event as it happens (coop/net/own.lua: own, hand, took, claim,
+-- deny, timeouts), between the samples.
 -- A tick is 1/60 s of the host's clock since the session start (the game has no fixed tick: players move every
 -- frame at any frame rate, NPCs think at 30 Hz). The host sends its tick ("tk") with every sample; a joiner
 -- counts on from the last one it got, so both machines sample on the same tick numbers.
@@ -279,6 +281,25 @@ session.on("tk", function(msg)
 	end
 end)
 
+-- The host's tick now, or nil before a joiner has heard one.
+local function hostTickNow()
+	local now = love.timer.getTime()
+
+	if session.isHost() then
+		return math.floor((now - sl.started) * sl.TICK)
+	elseif sl.hostTick then
+		return sl.hostTick + math.floor((now - sl.hostTickAt) * sl.TICK)
+	end
+end
+
+function sl.event(text)
+	local tick = sl.active and hostTickNow()
+
+	if tick then
+		write(string.format("#E %d %d %s", tick, math.floor((love.timer.getTime() - sl.started) * 1000), text))
+	end
+end
+
 function sl.update(dt)
 	if not sl.active then
 		return
@@ -290,13 +311,9 @@ function sl.update(dt)
 		flush()
 	end
 
-	local now, tick = love.timer.getTime(), nil
+	local tick = hostTickNow()
 
-	if session.isHost() then
-		tick = math.floor((now - sl.started) * sl.TICK)
-	elseif sl.hostTick then
-		tick = sl.hostTick + math.floor((now - sl.hostTickAt) * sl.TICK)
-	else
+	if not tick then
 		return -- no host tick yet: nothing to stamp lines with
 	end
 

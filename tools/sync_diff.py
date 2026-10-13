@@ -1,6 +1,7 @@
 """Compare two coop_sync_states_p<n>.txt files (host + a joiner) and report where their worlds disagree.
 
     python tools/sync_diff.py host.txt joiner.txt [--session -1] [--shift 0] [--min 4] [--limit 60]
+    python tools/sync_diff.py host.txt joiner.txt --events [door_u_92]   ownership timeline of both, merged
     python tools/sync_diff.py --selftest
 
 Lines are matched by host tick (see files/coop/net/sync_log.lua for the format). A joiner sees the host's
@@ -43,13 +44,16 @@ def parse(path):
         for line in f:
             line = line.rstrip("\n")
             if line.startswith("#S "):
-                sessions.append({"head": line[3:], "ticks": {}, "worlds": []})
+                sessions.append({"head": line[3:], "ticks": {}, "worlds": [], "events": []})
                 state = {}
             elif line.startswith("#W ") and sessions:
                 _, tick, world = line.split(" ", 2)
                 sessions[-1]["worlds"].append((int(tick), world))
                 state = {}
-            elif sessions and line:
+            elif line.startswith("#E ") and sessions:
+                _, tick, _ms, text = line.split(" ", 3)
+                sessions[-1]["events"].append((int(tick), text))
+            elif sessions and line and not line.startswith("#"):
                 tick, _ms, _rtt, kind, toks = line.split(";", 4)
                 if kind == "K":
                     state = {}
@@ -138,12 +142,30 @@ def report(host_path, joiner_path, session=-1, shift=0, min_len=4, limit=60, ste
     eps = episodes(compare(h, j, shift, all_fields, lag, step), step, min_len)
     if not eps:
         print("no lasting desync")
+    evs = merged_events(h, j, shift)
     for start, end, key, field, first, last, n in eps[:limit]:
         span = f"t={start}..{end} ({(end - start) / 60:.1f}s)"
         print(f"{span:24} {key:24} {field:9} {first}" + (f"  ->  {last}" if last != first else ""))
+        # The ownership event that came last before this desync started, if any (hand-offs are the usual suspect).
+        before = [e for e in evs if e[0] <= start + step and key[1:] and (" " + key[1:] + " ") in (" " + e[2] + " ")]
+        if before:
+            t, who, text = before[-1]
+            print(f"{'':24}   last ownership event {(start - t) / 60:.2f}s before: {who} {text}")
     if len(eps) > limit:
         print(f"... {len(eps) - limit} more (--limit)")
     return eps
+
+
+def merged_events(h, j, shift=0):
+    """[(host tick, "host"|"joiner", text)] of both sessions, in tick order."""
+    return sorted([(t, "host", x) for t, x in h["events"]] + [(t - shift, "joiner", x) for t, x in j["events"]])
+
+
+def events(host_path, joiner_path, session=-1, shift=0, match=None):
+    h, j = parse(host_path)[session], parse(joiner_path)[session]
+    for t, who, text in merged_events(h, j, shift):
+        if not match or match in text:
+            print(f"t={t:<8} {t / 60:8.2f}s  {who:6} {text}")
 
 
 def selftest():
@@ -153,7 +175,7 @@ def selftest():
     host = "\n".join([
         "#S 2026-10-08 0.4.21 host p1", "#W 0 map",
         "0;0;;K;p1=0,0,0 ngoon_1=100,100,90 agoon_1=85,1,idle,,,,,0,0,mp5,30 dd_1=w,0,,0,0",
-        "8;133;;.;p1=10,0,0", "16;266;;.;p1=20,0,0", "24;400;;.;p1=30,0,0 agoon_1=0,3,dead,,,,,1,0,mp5,30",
+        "8;133;;.;p1=10,0,0", "#E 12 200 own d_1 P1->P2 g2", "16;266;;.;p1=20,0,0", "24;400;;.;p1=30,0,0 agoon_1=0,3,dead,,,,,1,0,mp5,30",
         "32;533;;.;p1=40,0,0", "40;666;;.;p1=50,0,0", "48;800;;.;", "56;933;;.;", "64;1066;;.;",
     ]) + "\n"
     joiner = "\n".join([
@@ -173,6 +195,7 @@ def selftest():
     assert found[("agoon_1", "dead")][0] == 48, "goon dead on host only, once past the lag window"
     assert all(e[0] >= 16 for e in eps), "nothing before the door"
     assert len(parse(hp)[0]["ticks"][40]) == 4, "deltas carry the whole state"
+    assert parse(hp)[0]["events"] == [(12, "own d_1 P1->P2 g2")], "ownership events are kept"
     print("selftest ok")
 
 
@@ -186,10 +209,14 @@ if __name__ == "__main__":
     ap.add_argument("--limit", type=int, default=60)
     ap.add_argument("--lag", type=int, default=LAG, help="ticks the joiner may trail the host (0 = exact tick)")
     ap.add_argument("--all-fields", action="store_true", help="also compare NPC AI state and suspicion")
+    ap.add_argument("--events", nargs="?", const="", default=None, metavar="ID",
+                    help="print both players' ownership events merged by tick (optionally only those naming ID)")
     ap.add_argument("--selftest", action="store_true")
     a = ap.parse_args()
     if a.selftest:
         selftest()
+    elif a.host and a.joiner and a.events is not None:
+        events(a.host, a.joiner, a.session, a.shift, a.events or None)
     elif a.host and a.joiner:
         report(a.host, a.joiner, a.session, a.shift, a.min, a.limit, all_fields=a.all_fields, lag=a.lag)
     else:

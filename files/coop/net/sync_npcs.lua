@@ -128,6 +128,12 @@ own.register("npc", {
 
 local ref, deref = own.ref, own.deref
 
+-- The goon a dropped item's tag belongs to: "npc:<id>" (its gun) or "key:<id>:<kind>" (its keycard / keychain).
+local function tagGoon(wid)
+	return wid:match("^npc:(.+)$") or wid:match("^key:(.+):[^:]+$")
+end
+
+
 session.on("caught", COOP.ai.onCaught) -- split detection: a player caught by a guard on another machine
 
 local function stateOf(npc)
@@ -461,10 +467,12 @@ local function applyTargets(dt)
 					if s.unc then
 						npc:handleKnockoutAnimation()
 
-						-- Every knockout drops the goon's gun (_choke); same here, same network tag.
+						-- Every knockout drops the goon's gun and its keycard/keychain (_choke); same here, same tags.
 						if npc.weapon then
 							npc:dropWeapon()
 						end
+
+						npc:dropInventory()
 					end
 
 					npc.avatar:setSectionState(playerAvatar.SECTIONS.LEGS, not s.unc)
@@ -708,6 +716,41 @@ if goon then
 		end
 	end)
 
+	-- A goon's keycard / keychain: the same tag on every machine ("key:<goon>:<kind>"), so a pickup goes by tag (the
+	-- object IDs count up per machine: a keycard picked up on one screen stayed on the other, 36 s seen).
+	local origDropKey = goon.attemptDropInventoryKey
+
+	if origDropKey then
+		local objects = COOP.native.G.objects
+
+		function goon.attemptDropInventoryKey(self, kind, keyId, ...)
+			local before = objects.create
+			local made
+
+			objects.create = function(class, ...)
+				local o = before(class, ...)
+
+				made = made or o
+
+				return o
+			end
+
+			local ok, r = pcall(origDropKey, self, kind, keyId, ...)
+
+			objects.create = before
+
+			if not ok then
+				error(r, 0)
+			end
+
+			if r and made and self.getID and self:getID() then
+				made.coopWid = "key:" .. self:getID() .. ":" .. tostring(kind)
+			end
+
+			return r
+		end
+	end
+
 	local origFire = goon.fireWeapon
 
 	function goon.fireWeapon(self, target, ...)
@@ -804,7 +847,9 @@ local function sendCheck()
 	local guns = {}
 
 	for _, o in ipairs(game.worldObject.objects or {}) do
-		if o.class == "dropped_weapon" and o.coopWid and mine[o.coopWid] and o._isValid ~= false then
+		local goonOf = o.coopWid and tagGoon(o.coopWid)
+
+		if goonOf and mine["npc:" .. goonOf] and o._isValid ~= false then
 			guns[#guns + 1] = { w = o.coopWid, x = math.floor(o.x + 0.5), y = math.floor(o.y + 0.5) }
 		end
 	end
@@ -931,10 +976,14 @@ session.on("nchk", function(msg)
 		for _, gun in ipairs(msg.g) do
 			listed[gun.w] = true
 
-			local npcId = gun.w:match("^npc:(.+)$")
+			local npcId = tagGoon(gun.w)
 			local npc = npcId and not tagged[gun.w] and game.getObjectByID(npcId)
 
-			if npc and npc.weapon then
+			if npc and gun.w:find("^key:") and (npc.keycard or npc.keychain) then
+				sn.applying = true
+				COOP.log.guard("npc keys as its owner dropped them", npc.dropInventory, npc)
+				sn.applying = false
+			elseif npc and npc.weapon and gun.w:find("^npc:") then
 				sn.applying = true
 				COOP.log.guard("npc gun as its owner dropped it", npc.dropWeapon, npc)
 				sn.applying = false
@@ -944,7 +993,7 @@ session.on("nchk", function(msg)
 		sn.extraGuns = sn.extraGuns or {}
 
 		for wid, o in pairs(tagged) do
-			local npcId = wid:match("^npc:(.+)$")
+			local npcId = tagGoon(wid)
 
 			if npcId and not listed[wid] and own.owner[npcId] == msg.n then
 				sn.extraGuns[wid] = (sn.extraGuns[wid] or 0) + 1

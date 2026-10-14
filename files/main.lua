@@ -3,7 +3,7 @@
 -- here and shares state through the COOP global (mod files share one env table).
 
 COOP = {
-	VERSION = "0.5.2",
+	VERSION = "0.5.3",
 	WORKSHOP_ID = "3814521793",
 	DEBUG = true, -- test build: agent bridge, overlay, F6/F7/F11 helpers, localhost menu (package.py sets false)
 	NET_LOG = true, -- desync state log (coop_sync_states_p<n>.txt) + handshake TRACE lines

@@ -366,7 +366,8 @@ session.on("int", function(msg)
 	-- joiner did it (softlock). Fired as this machine's own player, outside the swap: whoever does it, the
 	-- story moves on everywhere. ponytail: also cancels this player's reload, like its own interaction would.
 	-- Not for gun pickups: no objective is one, and the game's receivers index the gun the pickup just took.
-	if done and game.playerActor and not msg.wid and not tostring(msg.id):find("^dropped_weapon") then
+	-- Tagged keycards still count (a story can wait on one); tagged guns and knives don't.
+	if done and game.playerActor and obj.class ~= "dropped_weapon" and obj.class ~= "throwing_knife" then
 		events:fire(objectSelector.EVENTS.OBJECT_INTERACTED, obj, game.playerActor)
 	end
 end)

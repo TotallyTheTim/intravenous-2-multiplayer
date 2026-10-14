@@ -288,25 +288,26 @@ do
 		return o
 	end
 
-	local droppedClass = objects.getClassData("dropped_weapon")
+	-- Tags survive saves, so a joiner loading the host's world knows them too: guns, goons' keys, thrown knives.
+	for _, name in ipairs({ "dropped_weapon", "keycard", "keychain", "throwing_knife" }) do
+		local cls = objects.getClassData(name)
+		local origSave, origLoad = cls and cls.save, cls and cls.load
 
-	-- Tags survive saves, so a joiner loading the host's world knows them too.
-	if droppedClass then
-		local origSave, origLoad = droppedClass.save, droppedClass.load
+		if origSave and origLoad then
+			cls.save = function(self, ...)
+				local data = origSave(self, ...)
 
-		droppedClass.save = function(self, ...)
-			local data = origSave(self, ...)
+				if data then
+					data.coopWid = self.coopWid
+				end
 
-			if data then
-				data.coopWid = self.coopWid
+				return data
 			end
 
-			return data
-		end
-
-		droppedClass.load = function(self, data, ...)
-			self.coopWid = data and data.coopWid
-			return origLoad(self, data, ...)
+			cls.load = function(self, data, ...)
+				self.coopWid = data and data.coopWid
+				return origLoad(self, data, ...)
+			end
 		end
 	end
 end

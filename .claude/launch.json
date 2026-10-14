@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "trailer-preview",
+      "runtimeExecutable": "npx",
+      "runtimeArgs": ["--yes", "hyperframes@0.8.114", "preview", "../iv2-coop-trailer", "--port", "3017", "--no-open", "--foreground"],
+      "port": 3017
+    }
+  ]
+}

@@ -294,7 +294,7 @@ end
 local function nameOf(p)
 	local n = COOP.players.api.netId(p)
 
-	return n and COOP.net.session.playerName(n) or "Friend"
+	return n and COOP.net.session.playerName(n) or COOP.T("Friend")
 end
 
 -- Health bar ---------------------------------------------------------------------------------------------------
@@ -327,20 +327,7 @@ end
 -- it has its own box glyphs, so a font fallback never kicks in. Names with non-ASCII characters use the
 -- game's Roboto (Cyrillic and more) at the same height instead.
 function pointer.barFont(text)
-	local G = COOP.native.G
-	local pixel = G.fonts.get(pointer.FONT)
-
-	if not text:find("[^%w%s%p]") then -- any non-ASCII byte
-		return pixel
-	end
-
-	if pointer.wideFont == nil then
-		local ok, f = pcall(G.love.graphics.newFont, "fonts/RobotoCondensed-Regular.ttf", math.floor(pixel:getHeight() * 0.85))
-
-		pointer.wideFont = ok and f or false
-	end
-
-	return pointer.wideFont or pixel
+	return COOP.wideFont(COOP.native.G.fonts.get(pointer.FONT), text)
 end
 
 -- Text objects carry their own font: love.graphics.setFont is wrapped by the game with a "last font" cache
@@ -416,10 +403,10 @@ local function bleedStatus(p)
 	end
 
 	if out then
-		return "DEAD - back next level", 0, true
+		return COOP.T("DEAD - back next level"), 0, true
 	end
 
-	return string.format("BLEEDING OUT - %d%%", math.ceil(frac * 100)), frac, false
+	return COOP.T("BLEEDING OUT - %d%%", math.ceil(frac * 100)), frac, false
 end
 
 pointer.statusOf = bleedStatus -- tests: what this screen shows for a player (nil: nothing)
@@ -479,7 +466,7 @@ local function drawOneBar(mate, frame, below)
 	local text = textObject(font, name)
 	local textH = font:getHeight()
 	local status, bleedFrac, out = bleedStatus(mate)
-	local statusFont = status and G.fonts.get(pointer.FONT)
+	local statusFont = status and pointer.barFont(status)
 	local statusText = status and textObject(statusFont, status)
 	local statusH = status and statusFont:getHeight() + sh(2) or 0
 	-- Zombie maps: the score sits between the name and the HP bar, so the box grows by one line.
@@ -587,6 +574,8 @@ function pointer.drawOwnStatus()
 
 	-- one centred line with a drop shadow
 	local function line(f, text, r, gr, b)
+		f = COOP.wideFont(f, text)
+
 		local t = textObject(f, text)
 		local x = math.floor((w - f:getWidth(text)) / 2)
 
@@ -609,11 +598,11 @@ function pointer.drawOwnStatus()
 
 	-- Spectating (coop/spectate.lua): whom, and how to switch - only when there is someone to switch to.
 	if watching then
-		line(font, "Spectating " .. watching, 0.82, 0.78, 0.68)
+		line(font, COOP.T("Spectating %s", watching), 0.82, 0.78, 0.68)
 	end
 
 	if tip then
-		line(small, "[Left click] next player", 0.6, 0.6, 0.6)
+		line(small, COOP.T("[Left click] next player"), 0.6, 0.6, 0.6)
 	end
 end
 
@@ -623,10 +612,10 @@ function pointer.livesText(left)
 		return nil
 	end
 
-	return left == 0 and "No lives left" or left == 1 and "1 life remaining" or (left .. " lives remaining")
+	return left == 0 and COOP.T("No lives left") or left == 1 and COOP.T("1 life remaining") or COOP.T("%d lives remaining", left)
 end
 
-assert(pointer.livesText(3) == "3 lives remaining" and pointer.livesText(1) == "1 life remaining" and not pointer.livesText(nil))
+assert(pointer.livesText(3) == COOP.T("%d lives remaining", 3) and pointer.livesText(1) == COOP.T("1 life remaining") and not pointer.livesText(nil))
 
 function pointer.drawLives()
 	local me = COOP.players[1]
@@ -641,6 +630,8 @@ function pointer.drawLives()
 	local ok, font = pcall(G.fonts.get, "pixellari24")
 
 	font = ok and font or G.fonts.get(pointer.FONT)
+
+	font = COOP.wideFont(font, text)
 
 	local t = textObject(font, text)
 	local w, h = g.getDimensions()

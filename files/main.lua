@@ -3,7 +3,7 @@
 -- here and shares state through the COOP global (mod files share one env table).
 
 COOP = {
-	VERSION = "0.4.44",
+	VERSION = "0.4.45",
 	WORKSHOP_ID = "3814521793",
 	DEBUG = true, -- test build: agent bridge, overlay, F6/F7/F11 helpers, localhost menu (package.py sets false)
 	NET_LOG = true, -- desync state log (coop_sync_states_p<n>.txt) + handshake TRACE lines
@@ -104,7 +104,7 @@ do
 	end
 end
 
-for _, module in ipairs({ "coop/log", "coop/context", "coop/input", "coop/players", "coop/ai", "coop/camera",
+for _, module in ipairs({ "coop/log", "coop/i18n", "coop/context", "coop/input", "coop/players", "coop/ai", "coop/camera",
 	"coop/debug", "coop/net/steam", "coop/net/transport", "coop/net/session", "coop/net/snapshot",
 	"coop/net/sync_players", "coop/net/sync_npcs", "coop/net/sync_world", "coop/net/sync_dialogue", "coop/net/sync_log", "coop/revive", "coop/spectate",
 	"coop/pointer", "coop/menu", "coop/agent" }) do

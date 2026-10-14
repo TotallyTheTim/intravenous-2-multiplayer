@@ -153,7 +153,7 @@ function sp.label()
 
 	local n = P.api.netId(t)
 
-	return n and session.playerName(n) or "a teammate"
+	return n and session.playerName(n) or COOP.T("a teammate")
 end
 
 function sp.stop()

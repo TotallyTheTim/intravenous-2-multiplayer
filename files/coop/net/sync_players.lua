@@ -99,6 +99,36 @@ end
 
 local sendWeapon, reconcile, FREE
 
+-- The owner's ammo for the gun in hand: { weapon ID, rounds loaded, reserve of its type }.
+local function ammoOf(p)
+	local w = p.weapon
+
+	if not w or not w.getID then
+		return nil
+	end
+
+	return w:getID(), w.mag, w.ammoType and p.ammo and p.ammo[w.ammoType]
+end
+
+-- A copy holds its owner's ammo. Each screen's copy spent its own rounds and could run dry (or fail a replayed
+-- reload) while its owner still had ammo: it stopped shooting on that screen, and goons fell over from bullets
+-- nobody saw fire (playtest 2026-10-14). Only for the same gun: mid-switch the numbers belong to the other one.
+local function takeAmmo(r, wid, mag, reserve)
+	local w = r and r.weapon
+
+	if not (w and wid and w.getID and w:getID() == wid) then
+		return
+	end
+
+	if mag and w.mag ~= mag then
+		w.mag = mag
+	end
+
+	if reserve and w.ammoType and r.ammo and r.ammo[w.ammoType] ~= nil and r.ammo[w.ammoType] ~= reserve and r.setAmmo then
+		COOP.log.guard("copy reserve ammo", r.setAmmo, r, w.ammoType, reserve)
+	end
+end
+
 local function sendState()
 	local p = P[1]
 
@@ -108,6 +138,7 @@ local function sendState()
 
 	local mx, my = moveAxes(p)
 	local ax, ay = COOP.net.own.attention(p)
+	local wid, mag, reserve = ammoOf(p)
 
 	-- Our world isn't running (pause menu, loadout screen, waiting for a teammate): the level clock stood still since
 	-- the last state. The ownership referee hands what we own to someone whose world runs (coop/net/own.lua).
@@ -127,6 +158,9 @@ local function sendState()
 		ax = ax, -- attention point: the host's ownership referee (coop/net/own.lua)
 		ay = ay,
 		fz = sp.paused or nil,
+		wid = wid, -- ammo of the gun in hand (takeAmmo)
+		mg = mag,
+		rs = reserve,
 		st = p.state and p.state.id,
 		vi = p.state and p.state.id == "player_vent" and p.state.targetIndex or nil, -- tile along the vent shaft
 	}, false)
@@ -544,7 +578,11 @@ for _, name in ipairs(ACTIONS) do
 			if self == P[1] and self == game.playerActor and not context.inSwap() and sp.online() then
 				-- Exact aim and spot ride along so a replayed shot leaves where it left here, not where the
 				-- last 30 Hz state put it.
-				session.send({ t = "act", a = name, arg = (...), look = self.targetLookAngRad, x = self.x, y = self.y }, true)
+				local wid, mag, reserve = ammoOf(self)
+
+				-- And the ammo as it was before the action: the copy fires (or reloads) from the same count.
+				session.send({ t = "act", a = name, arg = (...), look = self.targetLookAngRad, x = self.x, y = self.y,
+					wid = wid, mg = mag, rs = reserve }, true)
 			end
 
 			return orig(self, ...)
@@ -627,6 +665,8 @@ session.on("act", function(msg)
 		if msg.x and ((r.x - msg.x) ^ 2 + (r.y - msg.y) ^ 2) > 16 then
 			r:setPos(msg.x, msg.y)
 		end
+
+		takeAmmo(r, msg.wid, msg.mg, msg.rs)
 
 		context.run(r, KEYBOARD, function()
 			playerActor[msg.a](r, msg.arg)
@@ -1123,6 +1163,7 @@ function sp.tick(dt)
 
 		if s and not r.dead then
 			reconcile(r, s, dt)
+			takeAmmo(r, s.wid, s.mg, s.rs)
 		end
 
 		-- In a vent the game moves a player tile by tile along the shaft (state.targetIndex), driven by its own

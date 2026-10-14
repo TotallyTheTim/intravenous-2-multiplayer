@@ -115,7 +115,7 @@ end
 local function nameOf(p)
 	local n = P.api.netId(p)
 
-	return n and session.role and session.playerName(n) or "your teammate"
+	return n and session.role and session.playerName(n) or COOP.T("your teammate")
 end
 
 local function copy(t)
@@ -184,7 +184,7 @@ function rv.onDown(p)
 
 	if left <= 0 then
 		rv.me.out = true
-		COOP.notify("You are out of lives", 4)
+		COOP.notify(COOP.T("%s is out of lives", nameOf(p)), 4)
 		COOP.log.info("down with no lives left")
 	else
 		rv.me.used = (rv.me.used or 0) + 1
@@ -213,7 +213,7 @@ local function canRevive(body, reviver)
 end
 
 local function done(ok, target)
-	COOP.notify(ok and ("Revived " .. nameOf(target)) or "Revive interrupted", 3)
+	COOP.notify(ok and COOP.T("Revived %s", nameOf(target)) or "Revive interrupted", 3)
 end
 
 -- Bleed state ----------------------------------------------------------------------------------------------
@@ -335,7 +335,7 @@ local function optionFor(p)
 	return {
 		id = rv.OPTION_ID,
 		getText = function()
-			return "Revive " .. nameOf(p)
+			return COOP.T("Revive %s", nameOf(p))
 		end,
 		interact = interact,
 		actionCheck = function(body, reviver)
@@ -442,7 +442,7 @@ local function bleed(realDt)
 		if (rv.me.left or 1) <= 0 then
 			rv.me.out = true
 			rv.setBody(p, false)
-			COOP.notify("You bled out", 4)
+			COOP.notify(COOP.T("%s bled out", nameOf(p)), 4)
 			COOP.log.info("bled out")
 			sendBleed(true)
 		end

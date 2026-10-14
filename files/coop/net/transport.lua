@@ -317,7 +317,7 @@ local function clientSyn(dt, now, onDisconnect)
 	if now - St.joinStart > transport.STEAM_JOIN_GIVE_UP then
 		COOP.log.error("steam: no answer from " .. target.name .. " after " .. transport.STEAM_JOIN_GIVE_UP .. " s | " .. state)
 		St.role = nil
-		onDisconnect("host", "no answer from " .. target.name .. " - is the host in Multiplayer > Host game with the same mod version?")
+		onDisconnect("host", COOP.T("no answer from %s - is the host in Multiplayer > Host game with the same mod version?", target.name))
 
 		return false
 	end

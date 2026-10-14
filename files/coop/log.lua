@@ -72,7 +72,7 @@ local function push(prefix, msg)
 end
 
 function COOP.notify(text, seconds)
-	COOP.toast = { text = tostring(text), untilTime = love.timer.getTime() + (seconds or 4) }
+	COOP.toast = { text = COOP.T(text), untilTime = love.timer.getTime() + (seconds or 4) }
 	log.info(text)
 end
 
@@ -354,7 +354,7 @@ function render.onFrameFinished(self, ...)
 			g.setCanvas()
 			g.setShader()
 			log.toastFont = log.toastFont or g.newFont(20)
-			g.setFont(log.toastFont)
+			g.setFont(COOP.wideFont(log.toastFont, COOP.toast.text))
 
 			local w = love.graphics.getDimensions()
 
@@ -376,14 +376,17 @@ function render.onFrameFinished(self, ...)
 			g.setCanvas()
 			g.setShader()
 			log.bannerFont = log.bannerFont or g.newFont(28)
-			g.setFont(log.bannerFont)
+
+			local text = COOP.T(COOP.banner)
+
+			g.setFont(COOP.wideFont(log.bannerFont, text))
 
 			local w, h = love.graphics.getDimensions()
 
 			g.setColorRaw(0, 0, 0, 0.6)
 			g.rectangle("fill", 0, h * 0.4 - 10, w, 54)
 			g.setColorRaw(1, 1, 1, 1)
-			g.printf(COOP.banner, 0, h * 0.4, w, "center")
+			g.printf(text, 0, h * 0.4, w, "center")
 			g.pop()
 		end)
 	end

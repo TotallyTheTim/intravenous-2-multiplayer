@@ -97,7 +97,7 @@ end
 -- Connecting has no toast: the Multiplayer panel shows it (loader + Cancel).
 local NOTICES = {
 	offline = function(reason)
-		return reason and reason ~= "left" and ("Disconnected: " .. reason) or nil
+		return reason and reason ~= "left" and COOP.T("Disconnected: %s", COOP.T(reason)) or nil
 	end,
 }
 
@@ -302,8 +302,12 @@ local function joinedCount()
 	return c
 end
 
-local function refuse(key, reason)
-	transport.send({ t = "reject", reason = reason, n = 1 }, true, key)
+-- reason: an English template and its values; the joiner shows it in its own language (rk/ra), older versions
+-- read the English `reason`.
+local function refuse(key, fmt, ...)
+	local reason = fmt:format(...)
+
+	transport.send({ t = "reject", reason = reason, rk = fmt, ra = { ... }, n = 1 }, true, key)
 	transport.drop(key)
 	COOP.log.info("net: refused a joiner: " .. reason)
 end
@@ -331,7 +335,7 @@ end
 -- Host: a connected peer introduces itself.
 local function onHello(msg, key)
 	if msg.v ~= COOP.VERSION then
-		refuse(key, "version mismatch: host " .. COOP.VERSION .. ", you " .. tostring(msg.v))
+		refuse(key, "version mismatch: host %s, you %s", COOP.VERSION, tostring(msg.v))
 
 		return
 	end
@@ -341,7 +345,7 @@ local function onHello(msg, key)
 	end
 
 	if joinedCount() >= session.maxPlayers then
-		refuse(key, "session full (" .. session.maxPlayers .. " players)")
+		refuse(key, "session full (%d players)", session.maxPlayers)
 
 		return
 	end
@@ -361,7 +365,7 @@ local function onHello(msg, key)
 	session.roster[n], session.keyToId[key] = entry, n
 	transport.send({ t = "welcome", v = COOP.VERSION, id = n, roster = rosterForWire(), max = session.maxPlayers, n = 1 }, true, key)
 	session.send({ t = "roster", roster = rosterForWire() }, true)
-	COOP.notify(name .. " joined", 5)
+	COOP.notify(COOP.T("%s joined", name), 5)
 
 	if session.state ~= "ready" then
 		setState("ready", name .. " joined")
@@ -382,7 +386,7 @@ local function applyRoster(list)
 	for n, e in pairs(session.roster) do
 		if not old[n] and n ~= session.myId() then
 			if session.state == "ready" then
-				COOP.notify(e.name .. " joined", 5)
+				COOP.notify(COOP.T("%s joined", e.name), 5)
 			end
 
 			firePlayer("joined", n, e)
@@ -391,7 +395,7 @@ local function applyRoster(list)
 
 	for n, e in pairs(old) do
 		if not session.roster[n] and n ~= session.myId() then
-			COOP.notify(e.name .. " left the game", 5)
+			COOP.notify(COOP.T("%s left the game", e.name), 5)
 			firePlayer("left", n, e)
 		end
 	end
@@ -426,7 +430,9 @@ end)
 
 session.on("reject", function(msg)
 	COOP.log.error("net: rejected: " .. tostring(msg.reason))
-	COOP.notify("Can't join: " .. tostring(msg.reason), 6)
+	local reason = type(msg.rk) == "string" and type(msg.ra) == "table" and COOP.T(msg.rk, unpack(msg.ra)) or tostring(msg.reason)
+
+	COOP.notify(COOP.T("Can't join: %s", reason), 6)
 	session.leave("rejected")
 end)
 
@@ -464,7 +470,7 @@ local function onDisconnect(key, reason)
 		local entry = session.roster[n]
 
 		session.roster[n] = nil
-		COOP.notify(entry.name .. " left the game", 5)
+		COOP.notify(COOP.T("%s left the game", entry.name), 5)
 		session.send({ t = "roster", roster = rosterForWire() }, true)
 		firePlayer("left", n, entry)
 	end

@@ -7,6 +7,7 @@ COOP.menu = menu
 local G = COOP.native and COOP.native.G
 local mainMenu = G and G.mainMenu
 local session = COOP.net.session
+local T = COOP.T
 
 gui.register("CoopMultiplayerButton", {
 	onClick = function(self, x, y, key)
@@ -51,7 +52,7 @@ function menu.dialog(title, actions)
 	frame:setAlphaTarget(1)
 	frame:setSize(320, 40 + 35 * #actions)
 	frame:setFont("pixellari24")
-	frame:setTitle(title)
+	frame:setTitle(T(title))
 	frame:addDepth(1000)
 
 	local y = _S(35)
@@ -62,7 +63,7 @@ function menu.dialog(title, actions)
 		b:setPos(_S(5), y)
 		b:setSize(frame.rawW - 10, 30)
 		b:setFont("pixellari22")
-		b:setText(a[1])
+		b:setText(T(a[1]))
 		b.coopAction = a[2]
 		y = y + b.h + _S(5)
 	end
@@ -78,7 +79,7 @@ function menu.openJoinFriend()
 	local actions = {}
 
 	for _, f in ipairs(steam.friendsInGame()) do
-		actions[#actions + 1] = { "Join " .. f.name, function()
+		actions[#actions + 1] = { T("Join %s", f.name), function()
 			session.join("steam", f.key, f.name)
 			menu.open() -- back to the panel: "Connecting to ..." and the lobby once in
 		end }
@@ -391,7 +392,7 @@ local function sessionKey()
 end
 
 local function rowText(n, e)
-	return e.name .. (n == 1 and "  (host)" or "") .. (n == session.myId() and "  (you)" or "")
+	return e.name .. (n == 1 and T("  (host)") or "") .. (n == session.myId() and T("  (you)") or "")
 end
 
 local function rowColor(e)
@@ -408,8 +409,8 @@ gui.register("CoopMenuFrame", {
 		elseif menu.frame == self and self.coopConnect then
 			local secs = love.timer.getTime() - (session.joinStartedAt or love.timer.getTime())
 			local tries = COOP.net.transport.joinAttempts or 0
-			local text = string.format("Waiting for an answer%-3s  %d s%s", string.rep(".", math.floor(secs * 2) % 4),
-				secs, tries > 1 and string.format(", attempt %d", tries) or "")
+			local text = T("Waiting for an answer%-3s  %d s%s", string.rep(".", math.floor(secs * 2) % 4),
+				secs, tries > 1 and T(", attempt %d", tries) or "")
 
 			if text ~= self.coopConnectText then
 				self.coopConnectText = text
@@ -464,27 +465,27 @@ end
 -- What the panel says at the top: where you are and what to do next.
 local function status()
 	local inLevel = game.worldObject ~= nil
-	local host = session.roster[1] and session.roster[1].name or session.joinLabel or "the host"
+	local host = session.roster[1] and session.roster[1].name or session.joinLabel or T("the host")
 
 	if session.role == "host" then
 		if count() <= 1 then
-			return GOLD, "Hosting - waiting for friends. Invite them below, or they pick you under Join friend."
+			return GOLD, T("Hosting - waiting for friends. Invite them below, or they pick you under Join friend.")
 		elseif inLevel then
-			return GREEN, "In game - friends who join now come straight to you."
+			return GREEN, T("In game - friends who join now come straight to you.")
 		end
 
-		return GREEN, "Your friends are in! Close this window and load a save or start a level - everyone joins you there."
+		return GREEN, T("Your friends are in! Close this window and load a save or start a level - everyone joins you there.")
 	elseif session.role == "client" then
 		if inLevel then
-			return GREEN, "In game with " .. host .. "."
+			return GREEN, T("In game with %s.", host)
 		end
 
-		return GREEN, "Connected! Waiting for " .. host .. " to load a level. You can change your name and colour meanwhile."
+		return GREEN, T("Connected! Waiting for %s to load a level. You can change your name and colour meanwhile.", host)
 	elseif session.state == "offline" and session.stateReason and session.stateReason ~= "left" then
-		return RED, "Couldn't connect: " .. tostring(session.stateReason)
+		return RED, T("Couldn't connect: %s", T(session.stateReason))
 	end
 
-	return GREY, "Play the campaign together with up to 3 friends. Pick a name and colour, then host a game or join a friend."
+	return GREY, T("Play the campaign together with up to 3 friends. Pick a name and colour, then host a game or join a friend.")
 end
 
 function menu.open(view)
@@ -496,7 +497,7 @@ function menu.open(view)
 	frame:setAnimated(false)
 	frame:setAlphaTarget(1)
 	frame:setFont("pixellari24")
-	frame:setTitle("Multiplayer")
+	frame:setTitle(T("Multiplayer"))
 	frame:addDepth(1000)
 
 	local y = 35
@@ -505,7 +506,7 @@ function menu.open(view)
 		local l = gui.create("Label", frame)
 
 		l:setFont(font or "pixellari22")
-		l:setText(text)
+		l:setText(T(text))
 		l:setPos(_S(x), _S(y + 4))
 
 		if hex then
@@ -519,6 +520,8 @@ function menu.open(view)
 	local function paragraph(text, hex)
 		local probe = gui.create("Label", frame)
 		local line = ""
+
+		text = T(text)
 
 		probe:setFont("pixellari18")
 
@@ -567,7 +570,7 @@ function menu.open(view)
 		b:setPos(_S(x), _S(y))
 		b:setSize(w, 30)
 		b:setFont("pixellari22")
-		b:setText(text)
+		b:setText(T(text))
 		b.coopAction = fn
 
 		return b
@@ -583,7 +586,7 @@ function menu.open(view)
 	end
 
 	local function heading(text)
-		label(text:upper(), 10, GREY, "pixellari18")
+		label(T(text):upper(), 10, GREY, "pixellari18")
 		y = y + 26
 	end
 
@@ -597,7 +600,7 @@ function menu.open(view)
 
 	-- Joining: a loader and Cancel until the host answers; the lobby replaces it by itself (the state changes).
 	if session.role == "client" and session.state ~= "ready" then
-		paragraph("Attempting to connect to " .. tostring(session.joinLabel or "the host"), GOLD)
+		paragraph(T("Attempting to connect to %s", tostring(session.joinLabel or T("the host"))), GOLD)
 		frame.coopConnect = label("", 10, GREY, "pixellari18")
 		row(34)
 		button("Cancel", 10, W - 20, function()
@@ -612,17 +615,31 @@ function menu.open(view)
 
 	-- Host settings: a window of its own from the lobby's button; Back, X and Esc return to the lobby.
 	if view == "host" and session.role == "host" then
-		frame:setTitle("Host settings")
+		frame:setTitle(T("Host settings"))
 		frame.coopView, frame.coopBack = "host", true
 
 		-- One row of choices; the picked one is underlined in gold.
 		local function choices(title, options, current, pick)
 			label(title, 10)
 
-			local x = 130
+			-- Wide enough for the translated text; a row that then runs past the panel starts further left.
+			local ws, total = {}, -4
+			local probe = gui.create("Label", frame)
 
-			for _, o in ipairs(options) do
-				local w = o[3] or 64
+			probe:setFont("pixellari22")
+
+			for i, o in ipairs(options) do
+				probe:setText(T(o[1]))
+				ws[i] = math.max(o[3] or 64, math.ceil((probe:getTextDimensions()) * W / _S(W)) + 16)
+				total = total + ws[i] + 4
+			end
+
+			probe:kill()
+
+			local x = math.min(130, W - 10 - total)
+
+			for i, o in ipairs(options) do
+				local w = ws[i]
 
 				button(o[1], x, w, function()
 					pick(o[2])
@@ -674,7 +691,7 @@ function menu.open(view)
 	-- You: name and colour --------------------------------------------------------------------------------
 	heading("You")
 
-	local steamName = steam.available and steam.myName() or "Player"
+	local steamName = steam.available and steam.myName() or T("Player")
 
 	label("Name", 10)
 	local name = gui.create("CoopTextBox", frame)
@@ -772,7 +789,7 @@ function menu.open(view)
 	hexBox:setSize(110, 30)
 	hexBox:setFont("pixellari22")
 	hexBox:setMaxText(7)
-	hexBox:setGhostText("auto")
+	hexBox:setGhostText(T("auto"))
 	hexBox:setText(s.color or "")
 	hexBox.coopChanged = function(t)
 		-- Taken once it's a full #rrggbb, or empty (auto); half-typed, the last good colour stays.
@@ -843,7 +860,7 @@ function menu.open(view)
 
 	if session.role then
 		-- Lobby: who's here -----------------------------------------------------------------------------------
-		heading(string.format("Lobby  %d/%d", count(), session.maxPlayers))
+		heading(T("Lobby  %d/%d", count(), session.maxPlayers))
 
 		frame.coopRows = {}
 
@@ -879,8 +896,8 @@ function menu.open(view)
 			end
 
 			heading("Host rules")
-			label("Friendly fire " .. (r.ff and "on" or "off") .. "   Outlines " .. (r.outlines and "on" or "off")
-				.. "   Lives " .. lives, 10, GREY, "pixellari18")
+			label(T("Friendly fire %s   Outlines %s   Lives %s", T(r.ff and "on" or "off"), T(r.outlines and "on" or "off"), T(lives)),
+				10, GREY, "pixellari18")
 			row(30)
 		else
 			button("Host settings", 10, W - 20, function()
@@ -943,7 +960,7 @@ local function createButton(self, cfg, parent)
 
 	b:setSize(self.buttonWidth, self.buttonHeight)
 	b:setFont("pixellari22")
-	b:setText("Multiplayer")
+	b:setText(T("Multiplayer"))
 	b:addDepth(50)
 	table.insert(self.menuElements, { b, cfg[2] })
 end

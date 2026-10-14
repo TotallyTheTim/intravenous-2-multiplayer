@@ -341,7 +341,7 @@ function playerActor.addKey(self, id, ...)
 		local n = players.netId(self)
 		local name = n == COOP.net.session.myId() and COOP.net.session.myIdentity().name or COOP.net.session.playerName(n)
 
-		COOP.notify(name .. " picked up a key", 3)
+		COOP.notify(COOP.T("%s picked up a key", name), 3)
 	end
 
 	return unpack(r)

@@ -364,13 +364,17 @@ local function applyTargets(dt)
 		if npc and own.isMine(npc) then
 			sn.targets[id] = nil -- ours now: its own code runs it
 		elseif npc and not npc.dead and npc.body and not npc.body:isDestroyed() then
+			-- From the body's own position, not npc.x: the game copies the body into x only when the NPC updates (a few
+			-- frames apart), so easing from x put the body back where it was frames ago every frame, undoing its
+			-- velocity. Puppets trailed 20+ units behind a goon running 66 u/s (redo_lag.py).
+			local bx, by = npc.body:getPosition()
 			local lead = math.min(sn.LEAD_MAX, (now - (s.at or now)) + half)
-			local dx, dy = s.x + s.vx * lead - npc.x, s.y + s.vy * lead - npc.y
+			local dx, dy = s.x + s.vx * lead - bx, s.y + s.vy * lead - by
 
 			if dx * dx + dy * dy > sn.SNAP_DIST * sn.SNAP_DIST then
 				npc.body:setPosition(s.x, s.y)
 			else
-				npc.body:setPosition(npc.x + dx * k, npc.y + dy * k)
+				npc.body:setPosition(bx + dx * k, by + dy * k)
 			end
 
 			npc.body:setLinearVelocity(s.vx, s.vy)

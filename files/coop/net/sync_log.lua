@@ -7,7 +7,7 @@
 --                                                      suspicion,weapon,mag   (corpses keep their n/a entries)
 --   d<id>    = kind,angle (deg) | x/y,opened,locked
 --   e<id>    = door internals: angular speed (deg/s),moving,closing,targetRotation,bashing,doorHealth,lockBroken,
---              lastOpener,touching now,last pusher,simulated here,claimed by this machine
+--              lastOpener,touching now,last pusher,simulated here,claimed by this machine,x,y
 --              (actors: p<netId> or object ID, "+")
 --   o<id>    = owner,gen,previous owner while a hand-off runs   (every entity in the ownership table, own.lua)
 --   i<key>   = class,x,y            (dropped guns keyed by their network tag "w<wid>", the rest by object ID)
@@ -113,7 +113,8 @@ local function doorInternals(o, now)
 	return v(math.deg(o.body:getAngularVelocity())) .. "," .. flag(o.moving) .. "," .. flag(o.closing) .. ","
 		.. v(o.targetRotation) .. "," .. flag(o.bashing) .. "," .. v(o.doorHealth) .. "," .. flag(o.lockBroken) .. ","
 		.. v(o.lastOpener and ref(o.lastOpener) or o.lastOpenerID) .. "," .. touching .. "," .. v(sl.pusher[o]) .. ","
-		.. flag(COOP.net.own.isMine(o)) .. "," .. flag(o.getID and COOP.net.own.claims[o:getID()] ~= nil)
+		.. flag(COOP.net.own.isMine(o)) .. "," .. flag(o.getID and COOP.net.own.claims[o:getID()] ~= nil) .. ","
+		.. v(o.x) .. "," .. v(o.y)
 end
 
 local function collect()

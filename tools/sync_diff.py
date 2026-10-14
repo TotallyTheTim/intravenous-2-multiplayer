@@ -20,7 +20,7 @@ FIELDS = {
     "d": ["kind", "angle/x", "y", "opened", "locked"],
     "i": ["class", "x", "y"],
     "e": ["angvel", "moving", "closing", "target", "bashing", "health", "lockBroken", "opener", "touching", "pusher",
-          "mine", "claimed"],
+          "mine", "claimed", "dx", "dy"],
     "o": ["owner", "gen", "win"],
 }
 TOL = {"x": 16, "y": 16, "look": 25, "view": 25, "angle/x": 5, "health": 1}  # door health travels rounded
@@ -30,7 +30,7 @@ LAG = 24
 # A puppet NPC doesn't run AI, so its state/suspicion never follow its owner's: hidden unless --all-fields.
 UNSYNCED = {"state", "sus"}
 # Door internals explain a door difference, they aren't one: shown with --all-fields, or read the files directly.
-UNSYNCED |= {"angvel", "moving", "closing", "target", "bashing", "touching", "pusher", "mine", "claimed",
+UNSYNCED |= {"angvel", "moving", "closing", "target", "bashing", "touching", "pusher", "mine", "claimed", "dx", "dy",
              "opener"}
 # The previous owner is only set while a hand-off runs, and each machine closes it at its own moment.
 UNSYNCED |= {"win"}
@@ -60,7 +60,7 @@ def parse(path):
                 for tok in toks.split():
                     if tok.startswith("-"):
                         state.pop(tok[1:], None)
-                    else:
+                    elif "=" in tok:  # a value with a space in it splits into a stray token: skipped
                         k, v = tok.split("=", 1)
                         state[k] = v.split(",")
                 sessions[-1]["ticks"][int(tick)] = dict(state)

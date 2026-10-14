@@ -391,6 +391,16 @@ local function applyTargets(dt)
 			local dx, dy = s.x + s.vx * lead - bx, s.y + s.vy * lead - by
 
 			if dx * dx + dy * dy > sn.SNAP_DIST * sn.SNAP_DIST then
+				-- Into the desync log: playtest 3 had goons on the host walking off on their own and snapping back to their
+				-- owner's spot; how old the owner's state was and how far it was tells stale stream from local movement.
+				local sl = COOP.net.syncLog
+
+				if sl and sl.event and now - (npc.coopSnapLogged or 0) > 1 then
+					npc.coopSnapLogged = now
+					sl.event(string.format("snap %s %d,%d -> %d,%d age=%.2f v=%d,%d state=%s", id, bx, by, s.x, s.y,
+						now - (s.at or now), s.vx or 0, s.vy or 0, tostring(npc.state and npc.state.id)))
+				end
+
 				bx, by = s.x, s.y
 			else
 				bx, by = bx + dx * k, by + dy * k
@@ -585,6 +595,20 @@ if goon then
 		end
 	end
 
+	-- What one life of a goon left on it (where the network said it died, its pose, a pending gun drop) goes when the game
+	-- reloads it: a mission reset reloads actors in place and kept those fields, and the next death, even one in the
+	-- owner's own world, put the corpse on the previous life's death spot (470 units away, playtest 3: 31 resets).
+	local origReset = goon.reset
+
+	if origReset then
+		function goon.reset(self, ...)
+			self.coopNetDeath, self.coopDeathX, self.coopDeathY, self.coopDeathVa = nil, nil, nil, nil
+			self.coopPosed, self.coopNoGunSince = nil, nil
+
+			return origReset(self, ...)
+		end
+	end
+
 	-- The death itself (queued by die) can still put the body on the puppet's own spot: back to the owner's.
 	local origRealDie = goon._die
 
@@ -592,7 +616,7 @@ if goon then
 		goon._die = function(self, ...)
 			local r = { origRealDie(self, ...) }
 
-			if self.dead and self.coopDeathX then
+			if self.dead and self.coopNetDeath and self.coopDeathX then
 				placeCorpse(self, self.coopDeathX, self.coopDeathY, self.coopDeathVa)
 			end
 
@@ -762,6 +786,42 @@ if goon then
 	end
 else
 	COOP.log.error("goon class not found; NPC sync off")
+end
+
+-- A radio carrier killed or knocked out alerts the other goons with its killer as the sound's source. A death that came
+-- from another machine can arrive without a killer (nil attacker reference), and the alert state then crashed reading
+-- the source's ID (host crash, playtest 3: alert.lua onHearSound, 'emitter' nil). No killer: the nearest living player
+-- stands in; nobody alive, no alert.
+do
+	local rc = COOP.native.G.radioController
+
+	for _, name in ipairs({ "onRadioCarrierKilled", "onRadioCarrierUnconscious" }) do
+		local orig = rc and rc[name]
+
+		if orig then
+			rc[name] = function(self, carrier, killer, ...)
+				if killer == nil and carrier and carrier.x then
+					local best, bd
+
+					for _, p in ipairs(P.api.alive()) do
+						local d = (p.x - carrier.x) ^ 2 + (p.y - carrier.y) ^ 2
+
+						if not bd or d < bd then
+							best, bd = p, d
+						end
+					end
+
+					if not best then
+						return
+					end
+
+					killer = best
+				end
+
+				return orig(self, carrier, killer, ...)
+			end
+		end
+	end
 end
 
 -- NPC speech (barks, swears, alerts): the owner's lines, not the puppets' own.

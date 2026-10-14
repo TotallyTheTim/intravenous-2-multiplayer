@@ -124,6 +124,21 @@ local function wrapDoorClass(class)
 
 		if orig then
 			class[name] = function(door, actorObj, ...)
+				-- Every goon door action into the desync log ("#E npcdoor"), at most once per 2 s per goon and door: a goon
+				-- stuck at a door for ages (playtest 3) shows up as the same pair over and over.
+				if type(actorObj) == "table" and actorObj.NPC and door.getID and door:getID() and actorObj.getID and online() then
+					sw.npcDoorLog = sw.npcDoorLog or {}
+					local key = actorObj:getID() .. ">" .. door:getID()
+					local now = love.timer.getTime()
+
+					if now - (sw.npcDoorLog[key] or 0) > 2 and COOP.net.syncLog and COOP.net.syncLog.event then
+						sw.npcDoorLog[key] = now
+						COOP.net.syncLog.event(string.format("npcdoor %s %s %s goonMine=%s doorOwner=P%s opened=%s touchers=%d",
+							actorObj:getID(), door:getID(), name, tostring(own.isMine(actorObj)), tostring(own.owner[door:getID()]),
+							tostring(door.opened), #(door.touchers or {})))
+					end
+				end
+
 				-- An NPC this machine runs, at a door another machine owns (goon.openDoor / bashDoor): the door's owner
 				-- performs it with its puppet of that NPC. Here it still runs (the goon walks on, collision with the door
 				-- off); the door itself moves in the owner's stream.

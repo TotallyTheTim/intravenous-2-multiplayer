@@ -44,6 +44,8 @@ local own = {
 	claims = {}, -- id -> time this machine claimed it
 	claimBlock = {}, -- id -> no new claim before this time (after a deny)
 	early = {}, -- id -> a hand that arrived before the "own" entry it belongs to
+	prev = {}, -- id -> { n, untilT } the owner before the last hand-off, still heard on deaths for TERMINAL_GRACE
+	TERMINAL_GRACE = 2,
 	DENY_HOLD = 1,
 	epoch = nil, -- host: counts its world reloads; joiner: the host's, from "own"
 	challenger = {}, -- host: id -> { n, since }
@@ -198,9 +200,10 @@ end
 
 -- Terminal events (a death, a removal) from either owner of an open window.
 function own.acceptTerminal(id, n)
-	local w = own.win[id]
+	local w, p = own.win[id], own.prev[id]
 
 	return n == own.owner[id] or (w and n == w.n) or (own.owner[id] == nil and n == 1)
+		or (p ~= nil and p.n == n and now() < p.untilT)
 end
 
 -- Ownership changes ----------------------------------------------------------------------------------------
@@ -215,14 +218,25 @@ local function findKind(e)
 	end
 end
 
+-- The old owner can still kill or remove an entity it ran until the hand-off ended; that must count after the window
+-- closed too (a goon killed by the old owner stayed up on the new owner's screen, playtest 2026-10-14).
+local function rememberPrev(id)
+	local w = own.win[id]
+
+	if w then
+		own.prev[id] = { n = w.n, untilT = now() + own.TERMINAL_GRACE }
+	end
+end
+
 local function closeWindow(id)
+	rememberPrev(id)
 	own.win[id] = nil
 end
 
 local function startSimulating(id, why)
 	ev("took %s g%s (%s)", tostring(id), tostring(own.gen[id]), why or "fresh")
 	own.waiting[id] = nil
-	own.win[id] = nil -- our own view of the hand-off: done
+	closeWindow(id) -- our own view of the hand-off: done
 	session.send({ t = "took", id = id, g = own.gen[id] }, true)
 end
 
@@ -284,7 +298,7 @@ end
 
 local function clearTables()
 	own.owner, own.gen, own.win, own.waiting, own.claims, own.challenger, own.claimBlock = {}, {}, {}, {}, {}, {}, {}
-	own.early = {}
+	own.early, own.prev = {}, {}
 end
 
 session.on("own", function(msg)

@@ -22,6 +22,8 @@ local sn = {
 	-- A puppet aims where its owner's NPC is now, not where the packet says it was: position + velocity * (packet age +
 	-- half the round trip), at most LEAD_MAX seconds ahead. Without it moving goons trailed 16-20 units for seconds.
 	LEAD_MAX = 0.25,
+	NO_GUN_FOR = 0.5,
+	CORPSE_SLACK = 24, -- units a corpse may lie off its owner's spot before the stream moves it
 	timer = 0,
 	fullTimer = 0,
 	checkTimer = 0,
@@ -218,12 +220,8 @@ local function sendStates(full)
 				-- The full set also names the dead (and where the body lies: carried, kicked): a viewer that missed an
 				-- "ndie" still puts that NPC down instead of keeping it standing.
 				if full then
-					local av = npc.avatar
-					local anim = av and av.curSectionAnim or {}
-
-					-- And how the body lies: each machine plays its own death animation (316 vs 318: another corpse pose).
 					list[#list + 1] = { id = id, g = g, dead = true, x = math.floor(npc.x + 0.5), y = math.floor(npc.y + 0.5),
-						va = math.floor(npc.viewAngle or 0), a1 = anim[1], a2 = anim[2] }
+						va = math.floor(npc.viewAngle or 0) }
 				end
 			else
 				local s = stateOf(npc)
@@ -292,13 +290,13 @@ end
 
 -- A dead puppet died where its own (frozen) state put it: a goon that sat at a desk when the level started
 -- fell back onto its chair, up to 900 units from where the real one died, its gun with it (2026-10-08).
-local function placeCorpse(npc, x, y, va)
+local function placeCorpse(npc, x, y, va, slack)
 	-- And its facing: a puppet's corpse lay the way its frozen puppet faced (30-170 degrees off).
 	if va and npc.viewAngle and math.abs((va - npc.viewAngle + 180) % 360 - 180) > 5 then
 		COOP.log.guard("corpse facing", npc.setViewAngle, npc, va)
 	end
 
-	if x and y and ((npc.x - x) ^ 2 + (npc.y - y) ^ 2) > 16 then
+	if x and y and ((npc.x - x) ^ 2 + (npc.y - y) ^ 2) > (slack or 4) ^ 2 then
 		if npc.body and not npc.body:isDestroyed() then
 			npc.body:setPosition(x, y)
 		end
@@ -343,15 +341,10 @@ session.on("npcs", function(msg)
 			if not npc.dead and npc.die then
 				dieHere(npc, s.x, s.y, s.va)
 			elseif npc.dead and own.accept(s.id, msg.n, s.g) then
-				placeCorpse(npc, s.x, s.y, s.va) -- also follows a body its owner carried away
-
-				local av = npc.avatar
-
-				for i, a in ipairs({ s.a1 or false, s.a2 or false }) do
-					if a and av and av.curSectionAnim and av.curSectionAnim[i] ~= a then
-						COOP.log.guard("corpse pose", av.setAnimation, av, a, i)
-					end
-				end
+				-- Also follows a body its owner carried away. Not its pose: re-setting a corpse's animation replayed the
+				-- fall every 2 s (corpses "falling in a loop", playtest 2026-10-14). Small pushes (walking over it, a
+				-- copy dragging it a step behind) aren't snapped back.
+				placeCorpse(npc, s.x, s.y, s.va, sn.CORPSE_SLACK)
 			end
 		elseif not s.dead and own.accept(s.id, msg.n, s.g) then
 			s.at = love.timer.getTime()
@@ -417,10 +410,19 @@ local function applyTargets(dt)
 				npc.weapon.mag = s.mg
 			end
 
+			-- Only once the owner has reported no gun for NO_GUN_FOR seconds: a hand-off reload briefly has none while it
+			-- reloads the weapon, and a puppet that dropped on that kept no gun for good (14.7 s seen, playtest).
 			if s.wp == false and npc.weapon and not s.unc then
-				sn.applying = true
-				COOP.log.guard("npc gun dropped by its owner", npc.dropWeapon, npc)
-				sn.applying = false
+				npc.coopNoGunSince = npc.coopNoGunSince or now
+
+				if now - npc.coopNoGunSince >= sn.NO_GUN_FOR then
+					npc.coopNoGunSince = nil
+					sn.applying = true
+					COOP.log.guard("npc gun dropped by its owner", npc.dropWeapon, npc)
+					sn.applying = false
+				end
+			else
+				npc.coopNoGunSince = nil
 			end
 
 			if s.unc ~= (npc.unconscious and true or false) then

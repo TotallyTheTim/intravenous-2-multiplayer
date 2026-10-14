@@ -852,6 +852,15 @@ local function applyDoor(d, s, by)
 
 		if s.lb and not d.lockBroken and d.breakLock then
 			COOP.log.guard("door lock", d.breakLock, d)
+		elseif s.lb == false and d.lockBroken then
+			-- Whole again where its owner has it whole: a restart left joiners' doors unlocked with a broken lock while
+			-- the level starts them locked (playtest 2026-10-14). Same lock health back, then the owner's lock state.
+			d.lockBroken = false
+			d.lockHealth = math.max(d.lockHealth or 0, 100) -- every door starts at 100 (door.lua init)
+
+			if d.setLocked then
+				d:setLocked(s.lk)
+			end
 		end
 
 		sw.applyingDamage = false

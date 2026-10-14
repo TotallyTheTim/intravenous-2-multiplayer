@@ -259,14 +259,23 @@ end
 -- Object IDs and classes of the loaded world, players left out (each machine spawns its own co-op players).
 -- Equal on two machines = the same world came out of the same save.
 function snapshot.fingerprint()
-	local list = {}
+	local list, seen = {}, {}
+	local w = game.worldObject
 
-	for _, o in ipairs(game.worldObject and game.worldObject.objects or {}) do
-		local id = o.getID and o:getID()
+	-- NPCs too (they aren't in the objects list), dead or knocked out: a joiner that stored its checkpoint after the
+	-- VIP died (it waited for its cutscene to end) "matched" the host's, and every reset brought the VIP back alive
+	-- for the host and dead for the joiner (playtest 2026-10-14, bob).
+	for _, list_ in ipairs({ w and w.objects or {}, w and w:getNPCs() or {} }) do
+		for _, o in ipairs(list_) do
+			local id = o.getID and o:getID()
 
-		if id and not COOP.players.api.isCoopPlayer(o) and o.class ~= "player" then
-			-- Runtime objects (lamp flashes, casings, dropped guns) count up per machine: compare the counts only.
-			list[#list + 1] = tostring(o.class) .. ":" .. tostring(id):gsub("_runtime_%d+$", "_runtime") .. (o.dead and "+" or "")
+			if id and not seen[id] and not COOP.players.api.isCoopPlayer(o) and o.class ~= "player" then
+				seen[id] = true
+				-- Runtime objects (lamp flashes, casings, dropped guns) count up per machine: compare the counts only.
+				-- Doors' locks too: a reset in place kept a joiner's broken locks.
+				list[#list + 1] = tostring(o.class) .. ":" .. tostring(id):gsub("_runtime_%d+$", "_runtime")
+					.. (o.dead and "+" or o.unconscious and "~" or "") .. (o.locked and "L" or "") .. (o.lockBroken and "B" or "")
+			end
 		end
 	end
 

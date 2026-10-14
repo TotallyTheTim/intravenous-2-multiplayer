@@ -35,6 +35,48 @@ local RELAY = {
 -- Relayed without delivery guarantee (streams that are re-sent anyway).
 local UNRELIABLE = { ps = true, rev = true, npcs = true, doors = true, cams = true, boxes = true }
 
+-- A display name as valid UTF-8 of at most maxBytes: cut at a character boundary, broken sequences dropped. A name cut
+-- by bytes ("da, я подходж" + half a "и") is invalid UTF-8, and LÖVE's text drawing then errors every frame.
+function session.cleanName(s, maxBytes)
+	if type(s) ~= "string" then
+		return ""
+	end
+
+	local out, i, n = {}, 1, #s
+	local len = 0
+
+	while i <= n do
+		local c = s:byte(i)
+		local size = c < 0x80 and 1 or (c >= 0xC2 and c <= 0xDF) and 2 or (c >= 0xE0 and c <= 0xEF) and 3
+			or (c >= 0xF0 and c <= 0xF4) and 4 or 0
+		local ok = size > 0 and i + size - 1 <= n
+
+		for k = 1, size - 1 do
+			local cc = ok and s:byte(i + k)
+
+			ok = ok and cc >= 0x80 and cc <= 0xBF
+		end
+
+		if ok and c >= 0x20 and c ~= 0x7F then
+			if len + size > maxBytes then
+				break
+			end
+
+			out[#out + 1] = s:sub(i, i + size - 1)
+			len = len + size
+		end
+
+		i = i + (ok and size or 1)
+	end
+
+	return table.concat(out)
+end
+
+
+assert(session.cleanName("da, \209\143 \208\191\208", 96) == "da, \209\143 \208\191", "a half character at the end goes")
+assert(session.cleanName("\208\191\208\190", 3) == "\208\191", "the cut never splits a character")
+assert(session.cleanName("Tim", 24) == "Tim" and session.cleanName(nil, 24) == "")
+
 -- Several modules may listen to one message type ("loaded": snapshot and loadout); all of them run.
 function session.on(msgType, fn)
 	local list = session.handlers[msgType] or {}
@@ -136,7 +178,7 @@ function session.myIdentity()
 	local name = s.name and s.name:match("^%s*(.-)%s*$") or ""
 
 	return {
-		name = name ~= "" and name or steamName,
+		name = session.cleanName(name ~= "" and name or steamName, 96),
 		color = s.color, -- nil: the default colour for whatever ID we get
 	}
 end
@@ -158,7 +200,7 @@ function session.updateIdentity()
 	local me = session.myIdentity()
 
 	if session.isHost() and session.roster[1] then
-		session.roster[1].name = me.name:sub(1, 32)
+		session.roster[1].name = session.cleanName(me.name, 96)
 		session.roster[1].color = me.color or session.DEFAULT_COLORS[1]
 		session.send({ t = "roster", roster = rosterForWire() }, true)
 	elseif session.isClient() and session.myAssignedId then
@@ -310,7 +352,9 @@ local function onHello(msg, key)
 		n = n + 1
 	end
 
-	local name = type(msg.name) == "string" and msg.name:sub(1, 32) or ("Player " .. n)
+	local name = session.cleanName(msg.name, 96)
+
+	name = name ~= "" and name or ("Player " .. n)
 	local color = type(msg.color) == "string" and msg.color:match("^#%x%x%x%x%x%x$") or session.DEFAULT_COLORS[n]
 	local entry = { n = n, name = name, color = color, key = key, sid = playerKey(msg, name, n) }
 
@@ -332,7 +376,7 @@ local function applyRoster(list)
 	session.roster = {}
 
 	for _, e in ipairs(list or {}) do
-		session.roster[e.n] = { n = e.n, name = e.name, color = e.color }
+		session.roster[e.n] = { n = e.n, name = session.cleanName(e.name, 96), color = e.color }
 	end
 
 	for n, e in pairs(session.roster) do
@@ -366,7 +410,9 @@ session.on("ident", function(msg)
 	local e = session.isHost() and msg.n ~= 1 and session.roster[msg.n]
 
 	if e then
-		e.name = type(msg.name) == "string" and msg.name ~= "" and msg.name:sub(1, 32) or e.name
+		local name = session.cleanName(msg.name, 96)
+
+		e.name = name ~= "" and name or e.name
 		e.color = type(msg.color) == "string" and msg.color:match("^#%x%x%x%x%x%x$") or session.DEFAULT_COLORS[msg.n]
 		session.send({ t = "roster", roster = rosterForWire() }, true)
 	end

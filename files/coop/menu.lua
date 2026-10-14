@@ -106,7 +106,7 @@ local function loadSettings()
 		end
 	end
 
-	s.name = s.name and s.name:sub(1, 24) or ""
+	s.name = COOP.net.session.cleanName(s.name, 96) -- the box allows 24 characters, up to 4 bytes each
 	s.color = s.color and s.color:match("^#%x%x%x%x%x%x$") or nil
 	s.maxPlayers = math.max(2, math.min(4, tonumber(s.maxPlayers) or 4))
 	s.ff = s.ff ~= "0"

@@ -74,6 +74,15 @@ local function ev(fmt, ...)
 	end
 end
 
+-- A world being loaded, reset or replaced: no raycasts, no refereeing, no puppet moves until it's done (two silent
+-- exits happened right at a load-alongside; the per-frame netcode stays out of a world being torn down).
+function own.loading()
+	local ls = COOP.native.G.loadingScreen
+
+	return COOP.net.snapshot.loading or (ls and ls:isActive()) or (game.worldObject and game.worldObject.isResetting)
+		or false
+end
+
 local function idOf(e)
 	return e and e.getID and e:getID() or nil
 end
@@ -417,7 +426,8 @@ end
 function own.score(kind, e, c)
 	local db = math.sqrt((e.x - c.x) ^ 2 + (e.y - c.y) ^ 2)
 
-	if kind.reach then
+	-- Corpses too: nobody near, nothing to simulate (carrying one claims it).
+	if kind.reach or e.dead then
 		return db <= own.REACH and 0 or db <= own.OBJECT_NEAR and db or math.huge
 	end
 
@@ -486,6 +496,33 @@ local function referee(full)
 
 	local t = now()
 
+	-- Bodies being carried or dragged: by whom (that player's state, its copy here included).
+	local carrier = {}
+
+	for _, c in ipairs(cands) do
+		local a = P.api.actorFor(c.n)
+		local st = a and a.state
+		local body = st and st.getBody and st:getBody()
+
+		if body then
+			carrier[body] = c.n
+		end
+	end
+
+	-- Living NPCs and whose they are: a door next to a goon goes to the goon's owner, so the goon opens it in its own
+	-- world instead of asking another machine (the door moved a round trip late and the goon walked through it).
+	local movers = {}
+
+	for _, npc in ipairs(own.kinds.npc and own.kinds.npc.list() or {}) do
+		local o = npc.getID and own.owner[npc:getID()]
+
+		if o and byN[o] and not npc.dead and not npc.unconscious and npc.x then
+			movers[#movers + 1] = { npc.x, npc.y, o }
+		end
+	end
+
+	local near2 = own.OBJECT_NEAR ^ 2
+
 	for _, name in ipairs(own.order) do
 		local kind = own.kinds[name]
 
@@ -495,9 +532,29 @@ local function referee(full)
 			if id and e.x and not own.win[id] then
 				local cur = own.owner[id]
 				local best, bestS, curS
+				local scores = {}
 
 				for _, c in ipairs(cands) do
-					local s = own.score(kind, e, c)
+					scores[c.n] = own.score(kind, e, c)
+				end
+
+				if carrier[e] then
+					for n in pairs(scores) do
+						scores[n] = n == carrier[e] and 0 or math.huge
+					end
+				elseif kind.reach and name == "door" then
+					for _, mv in ipairs(movers) do
+						local d2 = (mv[1] - e.x) ^ 2 + (mv[2] - e.y) ^ 2
+
+						-- A player's body at the door (0) still beats any goon.
+						if d2 <= near2 and math.sqrt(d2) < scores[mv[3]] then
+							scores[mv[3]] = math.max(1, math.sqrt(d2))
+						end
+					end
+				end
+
+				for _, c in ipairs(cands) do
+					local s = scores[c.n]
 
 					if not bestS or s < bestS then
 						best, bestS = c.n, s
@@ -559,7 +616,7 @@ local band = (bit or COOP.native.G.bit).band
 function own.attention(p)
 	local aim = p.getAimData and p:getAimData()
 
-	if not (aim and p.physics) then
+	if not (aim and p.physics) or own.loading() then
 		return nil
 	end
 
@@ -666,7 +723,7 @@ function own.tick(dt)
 		own.handoffs = 0
 	end
 
-	if not session.isHost() then
+	if not session.isHost() or own.loading() then
 		return
 	end
 

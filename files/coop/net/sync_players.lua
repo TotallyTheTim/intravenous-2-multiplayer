@@ -388,6 +388,10 @@ end
 -- and the copy is corrected when it has disagreed for a moment, through the game's own transitions.
 FREE = { player_main_state = true, player_prone = true }
 
+-- States a player walks around in: its copy keeps to the reported position there too. Carrying or dragging a body
+-- wasn't in it, so a copy carrying a body drifted from its owner for good (the body with it).
+local FOLLOW = { player_main_state = true, player_prone = true, player_carrying_body = true, player_grabbing_body = true }
+
 reconcile = function(r, s, dt)
 	local mine, theirs = r.state and r.state.id, s.st
 
@@ -1132,7 +1136,7 @@ function sp.tick(dt)
 
 		-- Keep the remote actor on the position its owner reports (only while it moves freely or crawls through a
 		-- vent: climbing and closets place the actor themselves).
-		if s and not r.dead and not r.coopPosHold and (FREE[r.state and r.state.id] or inVent) then
+		if s and not r.dead and not r.coopPosHold and (FOLLOW[r.state and r.state.id] or inVent) then
 			local dx, dy = s.x - r.x, s.y - r.y
 			local d = math.sqrt(dx * dx + dy * dy)
 

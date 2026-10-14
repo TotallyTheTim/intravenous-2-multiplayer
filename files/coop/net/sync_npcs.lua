@@ -18,7 +18,10 @@ local sn = {
 	CHECK_EVERY = 3,
 	DEATH_TRIES = 4, -- then leave it: a puppet that can't die logs once per try, not forever
 	SNAP_DIST = 96,
-	LERP = 15, -- per second
+	LERP = 20, -- per second
+	-- A puppet aims where its owner's NPC is now, not where the packet says it was: position + velocity * (packet age +
+	-- half the round trip), at most LEAD_MAX seconds ahead. Without it moving goons trailed 16-20 units for seconds.
+	LEAD_MAX = 0.25,
 	timer = 0,
 	fullTimer = 0,
 	checkTimer = 0,
@@ -138,6 +141,8 @@ local function stateOf(npc)
 		al = npc.alertnessID,
 		-- Its gun's rounds: a puppet's shots and reloads are its own, and the gun it drops keeps them (15 vs 0).
 		mg = npc.weapon and npc.weapon.mag,
+		-- Still holding a gun at all: a trip or a disarm drops it in the owner's world only.
+		wp = npc.weapon ~= nil,
 		-- So another machine can create a zombie its map didn't have. Goons are already in the snapshot.
 		cl = npc.class == "zombie" and "zombie" or nil,
 		-- F8 overlay label: what its AI is doing (coop/ai.lua)
@@ -213,8 +218,12 @@ local function sendStates(full)
 				-- The full set also names the dead (and where the body lies: carried, kicked): a viewer that missed an
 				-- "ndie" still puts that NPC down instead of keeping it standing.
 				if full then
+					local av = npc.avatar
+					local anim = av and av.curSectionAnim or {}
+
+					-- And how the body lies: each machine plays its own death animation (316 vs 318: another corpse pose).
 					list[#list + 1] = { id = id, g = g, dead = true, x = math.floor(npc.x + 0.5), y = math.floor(npc.y + 0.5),
-						va = math.floor(npc.viewAngle or 0) }
+						va = math.floor(npc.viewAngle or 0), a1 = anim[1], a2 = anim[2] }
 				end
 			else
 				local s = stateOf(npc)
@@ -335,8 +344,17 @@ session.on("npcs", function(msg)
 				dieHere(npc, s.x, s.y, s.va)
 			elseif npc.dead and own.accept(s.id, msg.n, s.g) then
 				placeCorpse(npc, s.x, s.y, s.va) -- also follows a body its owner carried away
+
+				local av = npc.avatar
+
+				for i, a in ipairs({ s.a1 or false, s.a2 or false }) do
+					if a and av and av.curSectionAnim and av.curSectionAnim[i] ~= a then
+						COOP.log.guard("corpse pose", av.setAnimation, av, a, i)
+					end
+				end
 			end
 		elseif not s.dead and own.accept(s.id, msg.n, s.g) then
+			s.at = love.timer.getTime()
 			sn.targets[s.id] = s
 		end
 	end
@@ -344,6 +362,8 @@ end)
 
 local function applyTargets(dt)
 	local k = math.min(1, dt * sn.LERP)
+	local now = love.timer.getTime()
+	local half = (COOP.net.transport.rtt() or 0) / 2000
 
 	for id, s in pairs(sn.targets) do
 		local npc = game.getObjectByID(id)
@@ -351,7 +371,8 @@ local function applyTargets(dt)
 		if npc and own.isMine(npc) then
 			sn.targets[id] = nil -- ours now: its own code runs it
 		elseif npc and not npc.dead and npc.body and not npc.body:isDestroyed() then
-			local dx, dy = s.x - npc.x, s.y - npc.y
+			local lead = math.min(sn.LEAD_MAX, (now - (s.at or now)) + half)
+			local dx, dy = s.x + s.vx * lead - npc.x, s.y + s.vy * lead - npc.y
 
 			if dx * dx + dy * dy > sn.SNAP_DIST * sn.SNAP_DIST then
 				npc.body:setPosition(s.x, s.y)
@@ -396,6 +417,12 @@ local function applyTargets(dt)
 				npc.weapon.mag = s.mg
 			end
 
+			if s.wp == false and npc.weapon and not s.unc then
+				sn.applying = true
+				COOP.log.guard("npc gun dropped by its owner", npc.dropWeapon, npc)
+				sn.applying = false
+			end
+
 			if s.unc ~= (npc.unconscious and true or false) then
 				sn.applying = true
 				COOP.log.guard("npc unconscious", npc.setUnconscious, npc, s.unc)
@@ -403,6 +430,7 @@ local function applyTargets(dt)
 
 				-- setUnconscious is only flags and physics; the downed pose comes from the knockout itself
 				-- (choke, melee, kick), which runs in the owner's world only. Without it the goon kept standing here.
+				sn.applying = true
 				COOP.log.guard("npc knockout pose", function()
 					if s.unc then
 						npc:handleKnockoutAnimation()
@@ -415,6 +443,7 @@ local function applyTargets(dt)
 
 					npc.avatar:setSectionState(playerAvatar.SECTIONS.LEGS, not s.unc)
 				end)
+				sn.applying = false
 
 				-- The body's Carry / Finish off: a knockout puts the goon in its choked state, which makes the body
 				-- interactable (INTERACT). A puppet never ran that, so viewers got no option on a knocked-out goon
@@ -498,6 +527,23 @@ if goon then
 					end
 
 					return
+				end
+
+				return orig(self, ...)
+			end
+		end
+	end
+
+	-- A puppet doesn't react to local physics on its own: a door swung into it or a kick tripped it here only (stuck in
+	-- the trip animation over the owner's for 20 s) and the trip dropped its gun here only (a floor gun one screen had).
+	-- Its owner's trips and drops arrive in the stream; kicks go to the owner (coop/net/hits.lua).
+	for _, name in ipairs({ "goToTripped", "dropWeapon" }) do
+		local orig = goon[name]
+
+		if orig then
+			goon[name] = function(self, ...)
+				if puppet(self) and not sn.applying and not self.coopNetDeath then
+					return nil
 				end
 
 				return orig(self, ...)
@@ -832,6 +878,20 @@ function sn.tick(dt)
 	if not online() then
 		sn.targets, sn.last, sn.deathTries, sn.present, sn.made = {}, {}, {}, {}, {}
 
+		return
+	end
+
+	-- Carrying or dragging a body: this machine's player takes it over at once, or the owner's stream pulled the carried
+	-- body back to where the owner's copy had it. (The interaction option holds goon.carryBody itself: hooking it
+	-- caught nothing.)
+	local st = P[1] and P[1].state
+	local carried = st and st.getBody and st:getBody()
+
+	if carried and own.isPuppet(carried) then
+		own.claim(carried)
+	end
+
+	if own.loading() then
 		return
 	end
 

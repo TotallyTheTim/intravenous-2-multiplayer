@@ -138,7 +138,7 @@ end
 local goon = actor.registeredByID and actor.registeredByID.goon
 
 if goon then
-	for _, name in ipairs({ "choke", "knockUnconscious", "onHitTaserMinePocket" }) do
+	for _, name in ipairs({ "choke", "knockUnconscious", "onHitTaserMinePocket", "onKicked" }) do
 		local orig = rawget(goon, name)
 
 		if orig then
@@ -147,7 +147,14 @@ if goon then
 				local what = hits.decide(self, nil, att)
 
 				if what == "send" then
-					send(self, 0, nil, att, name == "choke" and "choke" or "knockUnconscious")
+					-- A kick goes whole (damage and the trip), with its damage and type.
+					local ko = name == "onHitTaserMinePocket" and "knockUnconscious" or name
+					local id = own.ref(self)
+
+					if id then
+						session.send({ t = "hit", id = id, dmg = 0, att = own.ref(source(att)), ko = ko,
+							a = name == "onKicked" and { (...), (select(2, ...)) } or nil }, true)
+					end
 				end
 
 				if what == "apply" then
@@ -188,7 +195,7 @@ session.on("hit", function(msg)
 
 		sw.applyingDamage = false
 	elseif msg.ko and target[msg.ko] then
-		COOP.log.guard("teammate knockout", target[msg.ko], target, att)
+		COOP.log.guard("teammate knockout", target[msg.ko], target, att, unpack(msg.a or {}))
 	elseif msg.dmg and target.takeDamage then
 		COOP.log.guard("teammate hit", target.takeDamage, target, msg.dmg, msg.k, att, att and att.weapon)
 	end

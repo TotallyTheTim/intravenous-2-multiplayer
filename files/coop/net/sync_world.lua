@@ -1794,8 +1794,10 @@ function sw.tick(dt)
 			sw.nearTimer = sw.DOOR_NEAR_EVERY
 		end
 
-		watchPuppetDoors()
-		sendDoors(full, near)
+		if not own.loading() then
+			watchPuppetDoors()
+			sendDoors(full, near)
+		end
 	end
 
 	sendCameras(dt)

@@ -6,7 +6,7 @@
 local RU = {
 	-- Multiplayer panel
 	["Multiplayer"] = "Мультиплеер",
-	["Join %s"] = "Присоединиться: %s",
+	["Join %s"] = "Играть с %s",
 	["No friends in Intravenous 2 right now"] = "Сейчас нет друзей в Intravenous 2",
 	["Refresh"] = "Обновить",
 	["Join friend"] = "Присоединиться к другу",
@@ -56,7 +56,7 @@ local RU = {
 	["Lobby  %d/%d"] = "ЛОББИ  %d/%d",
 	["open slot"] = "свободно",
 	["Host rules"] = "ПРАВИЛА ХОСТА",
-	["Friendly fire %s   Outlines %s   Lives %s"] = "Друж. огонь: %s   Контуры: %s   Жизни: %s",
+	["Friendly fire %s   Outlines %s   Lives %s"] = "Друж. огонь: %s  Контуры: %s  Жизни: %s",
 	["on"] = "вкл",
 	["off"] = "выкл",
 	["Invite friends (Steam overlay)"] = "Пригласить друзей (оверлей Steam)",
@@ -106,7 +106,7 @@ local RU = {
 
 	-- HUD
 	["BLEEDING OUT - %d%%"] = "КРОВОТЕЧЕНИЕ - %d%%",
-	["DEAD - back next level"] = "ВНЕ ИГРЫ - до следующего уровня",
+	["DEAD - back next level"] = "ВНЕ ИГРЫ до след. уровня",
 	["Spectating %s"] = "Наблюдение: %s",
 	["[Left click] next player"] = "[ЛКМ] следующий игрок",
 	["No lives left"] = "Жизней не осталось",

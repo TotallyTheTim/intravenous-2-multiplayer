@@ -372,10 +372,15 @@ local function applyTargets(dt)
 			local dx, dy = s.x + s.vx * lead - bx, s.y + s.vy * lead - by
 
 			if dx * dx + dy * dy > sn.SNAP_DIST * sn.SNAP_DIST then
-				npc.body:setPosition(s.x, s.y)
+				bx, by = s.x, s.y
 			else
-				npc.body:setPosition(bx + dx * k, by + dy * k)
+				bx, by = bx + dx * k, by + dy * k
 			end
+
+			-- x/y along with the body: a far NPC updates rarely, and everything reading x (drawing, the ownership
+			-- referee's scoring, the sync log) saw it up to 87 units off where its body was.
+			npc.body:setPosition(bx, by)
+			npc.x, npc.y = bx, by
 
 			npc.body:setLinearVelocity(s.vx, s.vy)
 			npc:setTargetViewAngle(s.va)

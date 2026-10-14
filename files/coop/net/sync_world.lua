@@ -312,6 +312,18 @@ session.on("dact", function(msg)
 
 	local done
 
+	-- Performed only where the door is simulated (its owner): on a puppet door the replay started the door's own swing
+	-- toward a target it worked out itself, sometimes the long way round, until the owner's state arrived a round trip
+	-- later (a full extra turn at 200 ms, redo_doors under a simulated network). The owner's stream shows the move.
+	-- The "tried a locked door" event objectives listen for still fires below.
+	if own.isPuppet(door) then
+		if msg.m ~= "beginDoorBash" and game.playerActor then
+			events:fire(objectSelector.EVENTS.OBJECT_INTERACTED, door, game.playerActor)
+		end
+
+		return
+	end
+
 	context.run(r, inputService.INPUT_TYPES.KEYBOARD, function()
 		local can = ({ interactDoor = door.getCanOpen, unlockDoor = door.getCanUnlockDoor,
 			lockpickDoor = door.getCanLockpick, beginDoorBash = door.getCanBash })[msg.m]
@@ -753,6 +765,9 @@ end)
 
 -- Doors ---------------------------------------------------------------------------------------------------
 
+-- The game's own angle normalization, (-pi, pi] (engine/extramath.lua).
+local truncAngle = COOP.native.G.math.truncateRadians
+
 local function doorKind(obj)
 	if obj.garageAnimation then
 		return "garage"
@@ -789,7 +804,7 @@ local function doorState(d)
 	s.lb = d.lockBroken and true or false
 
 	if s.k == "swing" then
-		s.a = math.floor(d.body:getAngle() * 100 + 0.5)
+		s.a = math.floor(truncAngle(d.body:getAngle()) * 100 + 0.5)
 	elseif s.k == "slide" then
 		s.x, s.y = d.body:getPosition()
 		s.x, s.y = math.floor(s.x + 0.5), math.floor(s.y + 0.5)
@@ -819,10 +834,11 @@ end
 -- by: the player whose action opened it elsewhere (garage doors replay the open/close as that player).
 local function applyDoor(d, s, by)
 	if s.k == "swing" and d.setPivot then
-		-- The short way from this door's own angle: the same angle a full turn apart (the owner's body angle had wound
-		-- past pi) set it a turn off, and the next close swung 270 degrees instead of 90 (playtest 2026-10-14).
-		local cur = d.body:getAngle()
-		local a = cur + ((s.a / 100 - cur + math.pi) % (2 * math.pi) - math.pi)
+		-- Normalized (-pi, pi], as the door's own code does before every swing (truncateDoorAngles): an angle a full turn
+		-- off made the next close swing 270 degrees instead of 90 (playtest 2026-10-14), and a puppet door that the
+		-- other player's late copy spun round kept the extra turn (redo_doors at 200 ms).
+		-- (A wound door, 450 vs 90, differs by more than 0.01 below and is set back to the normalized angle.)
+		local a = truncAngle(s.a / 100)
 
 		if math.abs(d.body:getAngle() - a) > 0.01 then
 			-- Cut short mid-bash, the door stayed in bash mode: its damage sensor (80 to anyone in front) stayed

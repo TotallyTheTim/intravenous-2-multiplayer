@@ -478,6 +478,7 @@ function transport.close()
 	end
 
 	backend = nil
+	transport.simQueue, transport.simLastReliable = {}, {} -- nothing held back reaches the next session
 end
 
 -- Disconnect one peer (host: session full).
@@ -488,13 +489,20 @@ function transport.drop(key)
 end
 
 -- to: a peer key, or nil for every peer.
-function transport.send(msg, reliable, to)
-	if not backend or next(backend.peers) == nil then
-		return false
-	end
+-- Simulated bad network, test builds only (two copies on one PC have ~10 ms): every outgoing packet waits
+-- COOP.netSim.delay seconds plus up to .jitter more, and unreliable ones are dropped with chance .loss. Reliable packets
+-- keep their order per peer (as the real reliable channels do). Set it the same on every copy: a round trip then gains
+-- about 2 x delay. Off (nil) by default; the agent bridge sets it: COOP.netSim = { delay = 0.08, jitter = 0.03, loss = 0.02 }
+transport.simQueue = {}
+transport.simLastReliable = {}
 
-	local data = bitser.dumps(msg)
+local function sim()
+	local s = COOP.DEBUG and COOP.netSim
 
+	return s and ((s.delay or 0) > 0 or (s.jitter or 0) > 0 or (s.loss or 0) > 0) and s or nil
+end
+
+local function rawSend(data, reliable, to)
 	if to then
 		backend.send(data, reliable, to)
 	else
@@ -502,12 +510,68 @@ function transport.send(msg, reliable, to)
 			backend.send(data, reliable, key)
 		end
 	end
+end
+
+local function simSend(s, data, reliable, to)
+	local now = love.timer.getTime()
+
+	for key in pairs(to and { [to] = true } or backend.peers) do
+		if reliable or math.random() >= (s.loss or 0) then
+			local at = now + (s.delay or 0) + math.random() * (s.jitter or 0)
+
+			if reliable then
+				at = math.max(at, transport.simLastReliable[key] or 0)
+				transport.simLastReliable[key] = at
+			end
+
+			transport.simQueue[#transport.simQueue + 1] = { at = at, data = data, reliable = reliable, to = key }
+		end
+	end
+end
+
+local function simFlush()
+	local q, now, keep = transport.simQueue, love.timer.getTime(), {}
+
+	if #q == 0 then
+		return
+	end
+
+	for _, p in ipairs(q) do
+		if p.at <= now then
+			if backend and backend.peers[p.to] ~= nil then
+				backend.send(p.data, p.reliable, p.to)
+			end
+		else
+			keep[#keep + 1] = p
+		end
+	end
+
+	transport.simQueue = keep
+end
+
+function transport.send(msg, reliable, to)
+	if not backend or next(backend.peers) == nil then
+		return false
+	end
+
+	local data = bitser.dumps(msg)
+	local s = sim()
+
+	if s then
+		simSend(s, data, reliable, to)
+	else
+		rawSend(data, reliable, to)
+	end
 
 	return true
 end
 
 function transport.rtt(key)
-	return backend and backend.rtt(key or next(backend.peers))
+	local r = backend and backend.rtt(key or next(backend.peers))
+	local s = r and sim()
+
+	-- The real pings aren't delayed: add what the simulation adds (both copies set the same).
+	return s and math.floor(r + 2000 * ((s.delay or 0) + (s.jitter or 0) / 2)) or r
 end
 
 -- Pump the connection; callbacks get (msg, key) / (key) / (key, reason).
@@ -517,6 +581,8 @@ function transport.poll(onMessage, onConnect, onDisconnect)
 	end
 
 	local current = backend
+
+	simFlush()
 
 	backend.poll(function(data, key)
 		if backend ~= current then

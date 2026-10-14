@@ -106,7 +106,15 @@ local function loadSettings()
 		end
 	end
 
-	s.name = s.name and s.name:sub(1, 24) or ""
+	-- 24 bytes, but never mid-character: half a Cyrillic letter is broken UTF-8 and LÖVE crashes drawing it.
+	s.name = s.name or ""
+	local cut = 24
+
+	while cut > 0 and (s.name:byte(cut + 1) or 0) >= 128 and s.name:byte(cut + 1) < 192 do
+		cut = cut - 1
+	end
+
+	s.name = s.name:sub(1, cut)
 	s.color = s.color and s.color:match("^#%x%x%x%x%x%x$") or nil
 	s.maxPlayers = math.max(2, math.min(4, tonumber(s.maxPlayers) or 4))
 	s.ff = s.ff ~= "0"

@@ -440,6 +440,12 @@ end
 function own.score(kind, e, c)
 	local db = math.sqrt((e.x - c.x) ^ 2 + (e.y - c.y) ^ 2)
 
+	-- Cameras sweep on their own: the nearest body runs them. Owned by someone who walked off (the 138-unit rule
+	-- below), a camera far off that player's screen stopped turning for everyone (playtest 2026-10-14).
+	if kind.byBody then
+		return db
+	end
+
 	-- Corpses too: nobody near, nothing to simulate (carrying one claims it).
 	if kind.reach or e.dead then
 		return db <= own.REACH and 0 or db <= own.OBJECT_NEAR and db or math.huge

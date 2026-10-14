@@ -88,6 +88,10 @@ local function loadNPC(npc, data)
 	data.health = npc.health
 	sn.targets[npc:getID()] = nil
 
+	-- reset clears the alertness, and a search state (look around) doesn't always set it again: a searching goon
+	-- went calm the moment it changed hands (playtest 2026-10-14). The puppet's, from its old owner, goes back on.
+	local al = npc.alertnessID
+
 	local vx, vy = 0, 0
 
 	if npc.body and not npc.body:isDestroyed() then
@@ -100,6 +104,12 @@ local function loadNPC(npc, data)
 
 	if npc.body and not npc.body:isDestroyed() then
 		npc.body:setLinearVelocity(vx, vy)
+	end
+
+	if al ~= nil and npc.alertnessID ~= al then
+		npc.prevAlertnessID, npc.alertnessID = npc.alertnessID, al
+		COOP.log.guard("npc hand-off alertness", npc.relayAlertness, npc)
+		npc.prevAlertnessID = al
 	end
 
 	-- reset clears alertnessID without taking it off the global counters: recount.
@@ -122,14 +132,17 @@ session.on("caught", COOP.ai.onCaught) -- split detection: a player caught by a 
 
 local function stateOf(npc)
 	local vx, vy = 0, 0
+	local x, y = npc.x, npc.y
 
+	-- Where the body is: npc.x of an NPC far from everyone only catches up every few frames (32 units off seen).
 	if npc.body and not npc.body:isDestroyed() then
 		vx, vy = npc.body:getLinearVelocity()
+		x, y = npc.body:getPosition()
 	end
 
 	return {
-		x = math.floor(npc.x + 0.5),
-		y = math.floor(npc.y + 0.5),
+		x = math.floor(x + 0.5),
+		y = math.floor(y + 0.5),
 		vx = math.floor(vx),
 		vy = math.floor(vy),
 		va = math.floor(npc.viewAngle or 0),
@@ -609,6 +622,75 @@ if goon then
 		return origDie(self, attacker, ...)
 	end
 
+	-- The death animation: each machine picked its own (fall direction from nearby obstacles, a random mirror), so
+	-- corpses lay differently or looked stuck mid-fall on the other screen (playtest 2026-10-14). The owner sends the
+	-- one it played; a puppet plays exactly that one, once.
+	--   npose (reliable, relayed): { id, a = animation, sx = mirror, va = facing }
+	sn.poses = {}
+
+	local function applyPose(npc, p)
+		local av = npc.avatar
+
+		if not (av and p.a) then
+			return
+		end
+
+		npc.coopPosed = true
+		COOP.log.guard("death pose", function()
+			av:setSectionState(playerAvatar.SECTIONS.LEGS, false)
+
+			if p.sx then
+				av:setRenderScale(p.sx, 1)
+			end
+
+			if p.va and npc.setViewAngle then
+				npc:setViewAngle(p.va)
+			end
+
+			av:setAnimation(p.a, 1, tdas.ANIMATION_TYPES.PLAYONCE, true)
+		end)
+	end
+
+	local origDeathAnim = goon.goToDeathAnimation
+
+	if origDeathAnim then
+		function goon.goToDeathAnimation(self, ...)
+			local id = self.getID and self:getID()
+			local pose = id and sn.poses[id]
+
+			if pose and puppet(self) then
+				sn.poses[id] = nil
+				applyPose(self, pose)
+
+				return
+			end
+
+			local r = { origDeathAnim(self, ...) }
+			local av = self.avatar
+
+			if online() and id and own.isMine(self) and av and av.curSectionAnim then
+				session.send({ t = "npose", id = id, a = av.curSectionAnim[1], sx = av.rScaleX, va = self.viewAngle }, true)
+			end
+
+			return unpack(r)
+		end
+	end
+
+	session.on("npose", function(msg)
+		local npc = online() and own.acceptTerminal(msg.id, msg.n) and game.getObjectByID(msg.id)
+
+		if not npc then
+			return
+		end
+
+		-- Already dead here (its own death animation ran first): this one replaces it once; else it waits for it.
+		if npc.dead and not npc.coopPosed then
+			applyPose(npc, msg)
+		elseif not npc.dead then
+			sn.poses[msg.id] = msg
+		end
+	end)
+
 	local origFire = goon.fireWeapon
 
 	function goon.fireWeapon(self, target, ...)
@@ -819,6 +901,45 @@ session.on("nchk", function(msg)
 	for _, o in ipairs(msg.g and game.worldObject.objects or {}) do
 		if o.coopWid and o._isValid ~= false then
 			tagged[o.coopWid] = o
+		end
+	end
+
+	-- Guns are its goons' too: a goon dying in another local state kept its gun in hand on one screen and dropped it on
+	-- the other (a gun on the floor on one screen for 147 s, playtest 2026-10-14). The owner's digest lists every gun
+	-- its goons dropped: one it doesn't list goes (after two digests in a row), one it lists the goon here still
+	-- holds is dropped.
+	if msg.g then
+		local listed = {}
+
+		for _, gun in ipairs(msg.g) do
+			listed[gun.w] = true
+
+			local npcId = gun.w:match("^npc:(.+)$")
+			local npc = npcId and not tagged[gun.w] and game.getObjectByID(npcId)
+
+			if npc and npc.weapon then
+				sn.applying = true
+				COOP.log.guard("npc gun as its owner dropped it", npc.dropWeapon, npc)
+				sn.applying = false
+			end
+		end
+
+		sn.extraGuns = sn.extraGuns or {}
+
+		for wid, o in pairs(tagged) do
+			local npcId = wid:match("^npc:(.+)$")
+
+			if npcId and not listed[wid] and own.owner[npcId] == msg.n then
+				sn.extraGuns[wid] = (sn.extraGuns[wid] or 0) + 1
+
+				if sn.extraGuns[wid] >= 2 then
+					sn.extraGuns[wid] = nil
+					COOP.log.info("npc gun " .. wid .. " isn't on its owner's floor: removed")
+					COOP.log.guard("extra npc gun", o.remove, o)
+				end
+			else
+				sn.extraGuns[wid] = nil
+			end
 		end
 	end
 

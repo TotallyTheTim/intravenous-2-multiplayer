@@ -281,6 +281,8 @@ do
 
 		if class == "dropped_weapon" then
 			lastDropped = o
+		elseif class == "throwing_knife" then
+			sp.newKnives[#sp.newKnives + 1] = { o = o, at = love.timer.getTime() }
 		end
 
 		return o
@@ -347,6 +349,82 @@ function playerActor.dropWeapon(self, w, ...)
 	end
 
 	return unpack(r, 2)
+end
+
+-- Thrown knives: every machine throws its own copy (the throw is a replayed action), and each lands where its own
+-- world sends it. A knife that hit a goon still standing on the thrower's screen but already dead on another's flew on
+-- there and lay somewhere else (playtest 2026-10-14). Each knife gets the same tag everywhere (thrower, throw number)
+-- and the thrower's machine says where it came to rest. Tagged, it's picked up by tag too, like a dropped gun.
+--   knife (reliable, relayed): { wid, x, y }
+sp.newKnives, sp.knifeSeq, sp.myKnives = {}, {}, setmetatable({}, { __mode = "k" })
+
+local function tagKnives()
+	local now = love.timer.getTime()
+
+	for i = #sp.newKnives, 1, -1 do
+		local k = sp.newKnives[i]
+		local o, t = k.o, k.o.thrower
+		local n = t and P.api.isCoopPlayer(t) and P.api.netId(t)
+
+		if n then
+			sp.knifeSeq[n] = (sp.knifeSeq[n] or 0) + 1
+			o.coopWid = "k" .. n .. ":" .. sp.knifeSeq[n]
+
+			if t == P[1] then
+				sp.myKnives[o] = true
+			end
+		end
+
+		-- Thrown by a player, or a knife some other way (a save's, an NPC's): decided within a second.
+		if n or t or now - k.at > 1 or o._isValid == false then
+			table.remove(sp.newKnives, i)
+		end
+	end
+
+	for o in pairs(sp.myKnives) do
+		if o._isValid == false or not o.coopWid then
+			sp.myKnives[o] = nil
+		elseif o.collided and sp.online() then
+			sp.myKnives[o] = nil
+			session.send({ t = "knife", wid = o.coopWid, x = math.floor(o.x + 0.5), y = math.floor(o.y + 0.5) }, true)
+		end
+	end
+end
+
+session.on("knife", function(msg)
+	local o = msg.n ~= session.myId() and sp.findDropped(msg.wid)
+
+	if o and o.x and ((o.x - msg.x) ^ 2 + (o.y - msg.y) ^ 2) > 4 then
+		if o.body and not o.body:isDestroyed() then
+			o.body:setLinearVelocity(0, 0)
+			o.body:setPosition(msg.x, msg.y)
+		end
+
+		COOP.log.guard("knife spot", o.setPos, o, msg.x, msg.y)
+	end
+end)
+
+events:addFunctionReceiver({}, function()
+	sp.newKnives, sp.knifeSeq = {}, {}
+end, game.EVENTS.FINISHED_LOAD)
+
+-- Night vision on a teammate's copy: only the flag. The whole thing ran on the copy and put its NVG light cone (aimed
+-- with this screen's crosshair) and the NVG screen effect on this screen (playtest 2026-10-14: "a flashlight from
+-- the crosshair").
+for _, name in ipairs({ "enableNVG", "disableNVG" }) do
+	local orig = playerActor[name]
+
+	if orig then
+		playerActor[name] = function(self, ...)
+			if sp.online() and self ~= P[1] and P.api.isCoopPlayer(self) then
+				self.nvgActive = name == "enableNVG"
+
+				return
+			end
+
+			return orig(self, ...)
+		end
+	end
 end
 
 session.on("wdrop", function(msg)
@@ -1146,6 +1224,7 @@ function sp.tick(dt)
 
 	sendWeapon()
 	sendInventory()
+	tagKnives()
 
 	if session.isHost() and sp.startOpen and not COOP.native.G.loadingScreen:isActive() then
 		takeStartCarries()

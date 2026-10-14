@@ -803,7 +803,10 @@ end
 -- by: the player whose action opened it elsewhere (garage doors replay the open/close as that player).
 local function applyDoor(d, s, by)
 	if s.k == "swing" and d.setPivot then
-		local a = s.a / 100
+		-- The short way from this door's own angle: the same angle a full turn apart (the owner's body angle had wound
+		-- past pi) set it a turn off, and the next close swung 270 degrees instead of 90 (playtest 2026-10-14).
+		local cur = d.body:getAngle()
+		local a = cur + ((s.a / 100 - cur + math.pi) % (2 * math.pi) - math.pi)
 
 		if math.abs(d.body:getAngle() - a) > 0.01 then
 			-- Cut short mid-bash, the door stayed in bash mode: its damage sensor (80 to anyone in front) stayed
@@ -823,7 +826,11 @@ local function applyDoor(d, s, by)
 			d.body:setPosition(s.x, s.y)
 			d:setPos(s.x, s.y)
 		end
-	elseif s.k == "garage" and (d.opened and true or false) ~= s.op and d.interact then
+	elseif s.k == "garage" and (d.opened and true or false) ~= s.op and d.interact
+		and love.timer.getTime() >= (d.coopGarageUntil or 0) then
+		-- Once, then time to finish: every packet during the open/close animation (opened flips at its end) played it
+		-- again, reversing the door back and forth (one stayed wrong for 27.7 s, playtest 2026-10-14).
+		d.coopGarageUntil = love.timer.getTime() + 3
 		-- Opened in its owner's world (by a player or an NPC); play the same open/close here.
 		by = by or P.api.remotes()[1] or P[1]
 
@@ -900,7 +907,7 @@ own.register("camera", {
 	match = function(e)
 		return e.class == "security_camera"
 	end,
-	reach = true,
+	byBody = true,
 })
 
 own.register("box", {

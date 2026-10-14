@@ -257,7 +257,9 @@ function pointer.tick()
 	local talking = dh and dh.currentDialogue ~= nil and not dh.currentDialogue.finished
 	local safe = inSession() and shouldDraw(1) and not COOP.net.snapshot.loading and not game.worldObject.isResetting
 		and ls and ls.REMOVED and not COOP.net.snapshot.hostWaiting and not COOP.net.world.pendingCs
-	local calm = safe and not talking and not COOP.net.world.anyCutscene()
+	-- Not someone else's cutscene: that rebuilds nothing here, and the joiner (told by the host) hid its outlines while
+	-- the host kept them (playtest 2026-10-14). This screen's own cutscene still counts (shouldDraw, pendingCs).
+	local calm = safe and not talking
 
 	calmFrames = calm and calmFrames + 1 or 0
 

@@ -417,7 +417,9 @@ local function applyTargets(dt)
 					local a = i == 1 and s.a1 or s.a2
 
 					if a and av.curSectionAnim[i] ~= a then
-						COOP.log.guard("npc anim", av.setAnimation, av, a, i)
+						-- setAnimation(id, speed, ...): the section comes from the animation itself. This passed the section
+					-- as the speed, so every body animation on a puppet played twice as fast.
+					COOP.log.guard("npc anim", av.setAnimation, av, a)
 					end
 				end
 
@@ -647,7 +649,10 @@ if goon then
 				npc:setViewAngle(p.va)
 			end
 
-			av:setAnimation(p.a, 1, tdas.ANIMATION_TYPES.PLAYONCE, true)
+			-- p.a: section -> animation, whatever the death changed (the body section, mostly; the legs go off)
+			for _, a in pairs(type(p.a) == "table" and p.a or { p.a }) do
+				av:setAnimation(a, 1, tdas.ANIMATION_TYPES.PLAYONCE, true)
+			end
 		end)
 	end
 
@@ -665,11 +670,23 @@ if goon then
 				return
 			end
 
-			local r = { origDeathAnim(self, ...) }
 			local av = self.avatar
+			local before = av and av.curSectionAnim and { av.curSectionAnim[1], av.curSectionAnim[2] } or {}
+			local r = { origDeathAnim(self, ...) }
 
 			if online() and id and own.isMine(self) and av and av.curSectionAnim then
-				session.send({ t = "npose", id = id, a = av.curSectionAnim[1], sx = av.rScaleX, va = self.viewAngle }, true)
+				-- The sections the death animation set (setAnimation picks the section from the animation).
+				local a = {}
+
+				for i = 1, 2 do
+					if av.curSectionAnim[i] ~= before[i] then
+						a[i] = av.curSectionAnim[i]
+					end
+				end
+
+				if next(a) then
+					session.send({ t = "npose", id = id, a = a, sx = av.rScaleX, va = self.viewAngle }, true)
+				end
 			end
 
 			return unpack(r)

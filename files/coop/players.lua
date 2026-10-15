@@ -151,6 +151,8 @@ local function setPrimary(target)
 	target:setCameraEnabled(true)
 	restoreSingletons(target, old)
 	game.setPlayerActor(target)
+	-- The fog renderer follows this screen's player (an extra has no fog buffer until now).
+	target:setupFogOfWarBuffer()
 end
 
 players.setPrimary = setPrimary
@@ -457,6 +459,19 @@ for _, name in ipairs({ "verifyHUD", "verifyWeaponUI" }) do
 
 		return orig(self, ...)
 	end
+end
+
+-- Fog of War mutator: every playerActor's init (and resolution/shadow-quality events) hands the fog renderer
+-- its own fog buffer, but the game only moves game.playerActor's. Spawning P2 left the renderer on P2's
+-- never-positioned buffer: crash at 'for' initial value in _fullVisUpdate on the first frame of every level.
+local origSetupFOW = playerActor.setupFogOfWarBuffer
+
+function playerActor.setupFogOfWarBuffer(self, ...)
+	if hudless(self) then
+		return
+	end
+
+	return origSetupFOW(self, ...)
 end
 
 function players.killHUD(p)
@@ -814,6 +829,7 @@ function players.revive(p, x, y)
 		p:setCameraEnabled(true)
 		restoreSingletons(p, other)
 		game.setPlayerActor(p)
+		p:setupFogOfWarBuffer()
 		-- The reset ran in a swap, so its HUD frame was created hidden (addHUDElement hides elements made for
 		-- the other player) and HUD show was blocked: build a fresh one now that p is this screen's player.
 		players.killHUD(p)

@@ -1432,8 +1432,8 @@ local function friendInSameCutscene()
 		return sw.remoteCs and true or false
 	end
 
-	for _, c in pairs(sw.joinerCs) do
-		if c.on and (c.id == nil or c.id == sw.lastCsId) then
+	for n, c in pairs(sw.joinerCs) do
+		if c.on and (c.id == nil or c.id == sw.lastCsId) and sw.csWith and sw.csWith[n] then
 			return true
 		end
 	end
@@ -1557,6 +1557,17 @@ local function paceCutscenes()
 
 	if cs then
 		sw.lastCsId = cs.configID
+
+		-- Who was here when this cutscene started: only they are waited for. A joiner arriving later plays its copy
+		-- alone (the level intro with its loadout pick) while the host leads on; the host stood frozen until that
+		-- was done, 14 s (playtest 2026-10-20) - same cutscene id, but not one they started together.
+		if cs ~= sw.lastCs then
+			sw.lastCs, sw.csWith = cs, {}
+
+			for _, n in ipairs(session.peerIds()) do
+				sw.csWith[n] = true
+			end
+		end
 	end
 
 	if session.isClient() then

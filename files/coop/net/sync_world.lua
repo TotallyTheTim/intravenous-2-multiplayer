@@ -17,7 +17,10 @@ local sw = {
 	DOOR_NEAR_RANGE = 480,
 	nearTimer = 0,
 	DOOR_FULL_EVERY = 3,
-	timer = 0,
+	-- A door whose open/lock flags (or owner) just changed is re-sent at the near rate this long wherever it is:
+	-- that last packet lost left a far door open on one screen, shut on the other until the next full send.
+	DOOR_SETTLE = 1,
+	doorFlagAt = {},	timer = 0,
 	fullTimer = 0,
 	doors = nil, -- cached doors of the current world
 	doorWorld = nil,
@@ -145,6 +148,18 @@ local function wrapDoorClass(class)
 				if not sw.inDact and online() and type(actorObj) == "table" and actorObj.NPC and not P.api.isCoopPlayer(actorObj)
 					and door.getID and door:getID() and own.isMine(actorObj) and own.isPuppet(door) then
 					session.send({ t = "dact", id = door:getID(), m = name, npc = own.ref(actorObj) }, true)
+				end
+
+				-- A puppet NPC at a puppet door: both run elsewhere and the door's owner moves the door in its stream.
+				-- Opening it here too swung this copy its own way (~100 degrees off for a second under lag). The goon
+				-- still gets "opened" so it walks through.
+				if name == "interactDoor" and not sw.inDact and online() and type(actorObj) == "table" and actorObj.NPC
+					and not P.api.isCoopPlayer(actorObj) and not own.isMine(actorObj) and own.isPuppet(door) then
+					if door.playInteractSound then
+						door:playInteractSound()
+					end
+
+					return true
 				end
 
 				-- sw.inDact: a subclass override calling its base class sends once.
@@ -781,7 +796,7 @@ end
 local function allDoors()
 	if sw.doorWorld ~= game.worldObject then
 		sw.doorWorld = game.worldObject
-		sw.doors, sw.lastDoor = {}, {}
+		sw.doors, sw.lastDoor, sw.doorFlagAt = {}, {}, {}
 
 		for _, obj in ipairs(game.worldObject.objects or {}) do
 			if obj.body and obj.getID and obj:getID() and doorKind(obj) then
@@ -955,6 +970,7 @@ own.register("box", {
 -- full: every owned door; near: also the unchanged ones close to another player.
 local function sendDoors(full, near)
 	local list = {}
+	local t = love.timer.getTime()
 
 	for _, d in ipairs(allDoors()) do
 		if validDoor(d) and own.isMine(d) then
@@ -963,7 +979,13 @@ local function sendDoors(full, near)
 
 			s.g = own.genOf(d:getID())
 
-			if full or not prev or not sameDoor(prev, s) or prev.g ~= s.g or (near and nearRemote(d)) then
+			if prev and (prev.op ~= s.op or prev.lk ~= s.lk or prev.lb ~= s.lb or prev.g ~= s.g) then
+				sw.doorFlagAt[d] = t
+			end
+
+			local settling = t - (sw.doorFlagAt[d] or -math.huge) < sw.DOOR_SETTLE
+
+			if full or not prev or not sameDoor(prev, s) or prev.g ~= s.g or (near and (settling or nearRemote(d))) then
 				sw.lastDoor[d] = s
 				s.id = d:getID()
 				list[#list + 1] = s

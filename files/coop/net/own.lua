@@ -44,6 +44,9 @@ local own = {
 	claims = {}, -- id -> time this machine claimed it
 	claimBlock = {}, -- id -> no new claim before this time (after a deny)
 	early = {}, -- id -> a hand that arrived before the "own" entry it belongs to
+	-- id -> a took that arrived before its "own" entry: a host claiming for itself sends took, then the table.
+	-- Dropped, it left the old owner simulating its copy for WINDOW_MAX (a door 90 degrees off for 2 s).
+	earlyTook = {},
 	prev = {}, -- id -> { n, untilT } the owner before the last hand-off, still heard on deaths for TERMINAL_GRACE
 	TERMINAL_GRACE = 2,
 	DENY_HOLD = 1,
@@ -294,11 +297,20 @@ local function applyEntry(id, n, g)
 			startSimulating(id, claimed and "claimed" or "no previous owner")
 		end
 	end
+
+	local took = own.earlyTook[id]
+
+	own.earlyTook[id] = nil
+
+	if took and took.g == g and took.n == n and own.win[id] then
+		ev("took-in %s g%s from P%s (early)", tostring(id), tostring(g), tostring(n))
+		closeWindow(id)
+	end
 end
 
 local function clearTables()
 	own.owner, own.gen, own.win, own.waiting, own.claims, own.challenger, own.claimBlock = {}, {}, {}, {}, {}, {}, {}
-	own.early, own.prev = {}, {}
+	own.early, own.prev, own.earlyTook = {}, {}, {}
 end
 
 session.on("own", function(msg)
@@ -345,6 +357,12 @@ session.on("hand", function(msg)
 end)
 
 session.on("took", function(msg)
+	if (own.gen[msg.id] or 0) < msg.g then
+		own.earlyTook[msg.id] = msg
+
+		return
+	end
+
 	if own.owner[msg.id] == msg.n and own.gen[msg.id] == msg.g then
 		ev("took-in %s g%s from P%s", tostring(msg.id), tostring(msg.g), tostring(msg.n))
 		closeWindow(msg.id)
@@ -367,7 +385,18 @@ local grantClaim
 function own.claim(e)
 	local id = idOf(e)
 
-	if not online() or not id or own.owner[id] == session.myId() then
+	if not online() or not id then
+		return
+	end
+
+	if own.owner[id] == session.myId() then
+		-- Ours but still waiting for the old owner's state: acting on it now means it runs here from now on. A door key
+		-- pressed in that window set the door's flags, never moved it (still a puppet), and the hand then undid it:
+		-- "pressed E, nothing happened" on both screens (redo_doors D3b under lag).
+		if own.waiting[id] then
+			startSimulating(id, "acted")
+		end
+
 		return
 	end
 

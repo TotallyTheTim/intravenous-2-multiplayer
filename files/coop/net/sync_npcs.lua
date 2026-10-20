@@ -595,6 +595,25 @@ if goon then
 		end
 	end
 
+	-- A puppet passes through doors: its owner decides where it walks, and the owner's goon stops colliding with a door
+	-- it opens (goon.openDoor). Here this screen's copy of the door, a moment behind, held the puppet up to 40 units
+	-- short of its owner's spot for 6 s (under the snap distance, so never corrected; redo_stress at 10% loss).
+	local origShouldCollide = goon.shouldCollide
+
+	if origShouldCollide then
+		function goon.shouldCollide(self, fixture, ...)
+			if puppet(self) then
+				local o = fixture and fixture.getUserData and fixture:getUserData()
+
+				if type(o) == "table" and o.DOOR then
+					return false
+				end
+			end
+
+			return origShouldCollide(self, fixture, ...)
+		end
+	end
+
 	-- What one life of a goon left on it (where the network said it died, its pose, a pending gun drop) goes when the game
 	-- reloads it: a mission reset reloads actors in place and kept those fields, and the next death, even one in the
 	-- owner's own world, put the corpse on the previous life's death spot (470 units away, playtest 3: 31 resets).

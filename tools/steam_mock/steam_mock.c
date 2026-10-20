@@ -462,6 +462,37 @@ EXPORT bool SteamAPI_ISteamNetworking_GetP2PSessionState(void *self, uint64_t id
 	return false;
 }
 
+/* Callbacks: the mod registers hand-built CCallbackBase objects (vtable as MSVC lays it out: Run(param, ioFailure,
+ * call), Run(param), GetCallbackSizeBytes). The mod calls RunCallbacks each frame in mock mode. A test fires
+ * GameRichPresenceJoinRequested (337, "Join Game" / invite accepted with the game open) by writing the connect
+ * string to <registry>\join_<steamid>.txt. */
+typedef struct { void **vtbl; uint8_t flags; int32_t id; } CallbackBase;
+static CallbackBase *callbacks[16];
+static int nCallbacks;
+
+EXPORT void SteamAPI_RegisterCallback(CallbackBase *cb, int id) {
+	init();
+	if (nCallbacks < 16) callbacks[nCallbacks++] = cb;
+	mlog("callback registered: %d", id);
+}
+
+EXPORT void SteamAPI_RunCallbacks(void) {
+	init();
+	char path[MAX_PATH];
+	snprintf(path, sizeof path, "%s\\join_%llu.txt", regDir, (unsigned long long)myId);
+	FILE *f = fopen(path, "r");
+	if (!f) return;
+	struct { uint64_t friendId; char connect[256]; } param = { 0 };
+	fgets(param.connect, sizeof param.connect, f);
+	fclose(f);
+	DeleteFileA(path);
+	param.connect[strcspn(param.connect, "\r\n")] = 0;
+	mlog("firing 337: %s", param.connect);
+	for (int i = 0; i < nCallbacks; i++) {
+		if (callbacks[i]->id == 337) ((void (*)(void *, void *))callbacks[i]->vtbl[1])(callbacks[i], &param);
+	}
+}
+
 BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID r) {
 	if (reason == DLL_PROCESS_DETACH && inited) {
 		DeleteFileA(regFile);

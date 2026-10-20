@@ -909,6 +909,12 @@ function menu.open(view)
 		if session.role == "host" and steam.available then
 			button("Invite friends (Steam overlay)", 10, W - 20, steam.openFriendsOverlay)
 			row()
+			-- For friends who can't see you in Steam (Invisible, hidden game details): they paste it under Play.
+			button("Copy invite code", 10, W - 20, function()
+				G.love.system.setClipboardText(steam.key(steam.me()))
+				COOP.notify("Invite code copied - send it to a friend, they pick Join with copied code", 6)
+			end)
+			row()
 		end
 
 		if session.role == "host" and count() > 1 and not game.worldObject then
@@ -932,6 +938,12 @@ function menu.open(view)
 			end)
 			row()
 			button("Join friend", 10, W - 20, menu.openJoinFriend)
+			row()
+			button("Join with copied code", 10, W - 20, function()
+				if not steam.joinCode(G.love.system.getClipboardText()) then
+					COOP.notify("No invite code copied - ask the host for theirs (Copy invite code)", 6)
+				end
+			end)
 			row()
 			button("Invite friends (Steam overlay)", 10, W - 20, steam.openFriendsOverlay)
 			row()

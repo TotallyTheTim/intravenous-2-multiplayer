@@ -160,15 +160,10 @@ function steam.setHosting(on, status)
 	end
 end
 
--- Joining from Steam ("Join Game" in the friends list, or accepting an invite) with the game closed: Steam
--- launches it with the "connect" string on the command line. Only the friend's ID is stored here; the join runs
--- from the frame hook.
--- No Steam callbacks (0.4.14): 0.4.5-0.4.13 registered hand-built ones for GameRichPresenceJoinRequested (337,
--- "Join Game" with the game already open) and P2PSessionRequest (1202). Steam runs those from the game's own
--- callback pump; arriving while that loop is JIT-compiled, LuaJIT aborts the whole process (no crash log).
--- That closed friends' games at startup and in the menu while a host's game kept contacting them (2026-10-07,
--- coop_boot.txt: "session request from <host>" and then nothing). The host finds joiners by polling instead
--- (transport.lua hostAccept); with the game already open, a friend joins from the Multiplayer panel.
+-- Joining from Steam ("Join Game" in the friends list, or accepting an invite): with the game closed Steam
+-- launches it with the "connect" string on the command line; with it open Steam sends that string in
+-- GameRichPresenceJoinRequested (337, below). Only the friend's ID is stored here; the join runs from the frame
+-- hook. A join code (the host's SteamID, copied from its panel) works the same way.
 local function wantJoin(connect, from)
 	local key = tostring(connect or ""):match("%+coop_join%s+(%d+)")
 
@@ -178,6 +173,49 @@ local function wantJoin(connect, from)
 	end
 end
 
+-- A pasted join code: the host's SteamID, alone or inside a "+coop_join <id>" string. False if there is none.
+function steam.joinCode(text)
+	local key = tostring(text or ""):match("(765%d%d%d%d%d%d%d%d%d%d%d%d%d%d)")
+
+	if key then
+		wantJoin("+coop_join " .. key, "code")
+	end
+
+	return key ~= nil
+end
+
+-- 337 with the game open. 0.4.14 removed the 0.4.5 version over LuaJIT aborts (games closing at startup and in
+-- the menu while a host kept contacting them). The same hand-built callback, registered from the main menu,
+-- took 5900+ Steam -> Lua calls through the game's pump without trouble, JIT on or off (2026-10-20,
+-- iv2-harness/cbtest.py). So: registered once the main menu is up, and the body only stores the string.
+local JOIN_REQUESTED = 337
+local keep = {} -- the callback object, its vtable and the ffi callbacks must never be collected
+
+local function registerJoinCallback()
+	pcall(ffi.cdef, [[
+		typedef struct { void** vtbl; uint8_t flags; int32_t id; } coop_CCallbackBase;
+		void SteamAPI_RegisterCallback(coop_CCallbackBase*, int);
+	]])
+
+	local ok, err = pcall(function()
+		-- MSVC orders the overloaded Run(param, ioFailure, call) before Run(param).
+		local runResult = ffi.cast("void (*)(void*, void*, bool, uint64_t)", function() end)
+		local run = ffi.cast("void (*)(void*, void*)", function(_, param)
+			-- GameRichPresenceJoinRequested_t: uint64 friend, char connect[256]
+			steam.callbackConnect = ffi.string(ffi.cast("const char*", param) + 8)
+		end)
+		local size = ffi.cast("int (*)(void*)", function() return 8 + 256 end)
+		local vtbl = ffi.new("void*[3]", runResult, run, size)
+		local cb = ffi.new("coop_CCallbackBase")
+
+		cb.vtbl, cb.id = vtbl, JOIN_REQUESTED
+		keep[1], keep[2], keep[3], keep[4], keep[5] = runResult, run, size, vtbl, cb
+		S.SteamAPI_RegisterCallback(cb, JOIN_REQUESTED)
+	end)
+
+	COOP.log.info("steam: join callback " .. (ok and "registered" or ("failed: " .. tostring(err))))
+end
+
 if ffi and steam.available then
 	local ok, line = pcall(function() return ffi.string(ffi.C.GetCommandLineA()) end)
 
@@ -185,12 +223,37 @@ if ffi and steam.available then
 		wantJoin(line, "launch")
 	end
 
-	local t0
+	local t0, registered
+
+	-- The mock has no game pump behind it: its callbacks run from here, outside compiled code.
+	local mockPump = steam.mock and function()
+		S.SteamAPI_RunCallbacks()
+	end
+
+	if mockPump then
+		pcall(ffi.cdef, "void SteamAPI_RunCallbacks();")
+		COOP.native.G.jit.off(mockPump)
+	end
 
 	table.insert(COOP.frameFns, function()
 		local G = COOP.native.G
 		local session = COOP.net.session
 		t0 = t0 or G.love.timer.getTime()
+
+		if not registered and G.mainMenu and G.mainMenu.active then
+			registered = true
+			registerJoinCallback()
+		end
+
+		if mockPump and registered then
+			mockPump()
+		end
+
+		if steam.callbackConnect then
+			local connect = steam.callbackConnect
+			steam.callbackConnect = nil
+			wantJoin(connect, "Steam, game open")
+		end
 
 		-- After launch, wait for the main menu to settle. Already in a session: leave it, join next frame.
 		if steam.pendingJoin and G.love.timer.getTime() - t0 > 4 then

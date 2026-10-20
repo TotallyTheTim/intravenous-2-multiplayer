@@ -819,7 +819,10 @@ local function doorState(d)
 	s.lb = d.lockBroken and true or false
 
 	if s.k == "swing" then
-		s.a = math.floor(truncAngle(d.body:getAngle()) * 100 + 0.5)
+		-- 1e-4 rad. At 0.01 a closed door (-pi) arrived 0.09 degrees past closed: opening it from one side then aimed
+		-- 90.09 degrees away, which the door's setupOpening (more than 90 + 0.001 rad) turns into a close - the key
+		-- did nothing, every time, on both screens (playtest 2026-10-20, door_u_46).
+		s.a = math.floor(truncAngle(d.body:getAngle()) * 10000 + 0.5)
 	elseif s.k == "slide" then
 		s.x, s.y = d.body:getPosition()
 		s.x, s.y = math.floor(s.x + 0.5), math.floor(s.y + 0.5)
@@ -853,7 +856,7 @@ local function applyDoor(d, s, by)
 		-- off made the next close swing 270 degrees instead of 90 (playtest 2026-10-14), and a puppet door that the
 		-- other player's late copy spun round kept the extra turn (redo_doors at 200 ms).
 		-- (A wound door, 450 vs 90, differs by more than 0.01 below and is set back to the normalized angle.)
-		local a = truncAngle(s.a / 100)
+		local a = truncAngle(s.a / 10000)
 
 		if math.abs(d.body:getAngle() - a) > 0.01 then
 			-- Cut short mid-bash, the door stayed in bash mode: its damage sensor (80 to anyone in front) stayed

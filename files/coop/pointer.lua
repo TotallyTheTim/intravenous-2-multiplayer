@@ -284,6 +284,40 @@ function pointer.tick()
 
 	outline.list = list
 
+	-- Playtest 2026-10-20: a joiner had no outlines all session while the host's rule was on and the host saw them.
+	-- Whatever hides them for 5 s goes into the log (once per new reason), so the next log says which.
+	local why
+
+	if COOP.rules.outlines and inSession() and #list == 0 and game.worldObject then
+		why = not shouldDraw(1) and "cutscene, menu or loading screen up"
+			or COOP.net.snapshot.loading and "a world load still marked as running"
+			or game.worldObject.isResetting and "level resetting"
+			or not (ls and ls.REMOVED) and "loading screen not removed"
+			or COOP.net.snapshot.hostWaiting and "held for the host"
+			or COOP.net.world.pendingCs and "cutscene pending"
+			or talking and "dialogue open"
+			or not show and "settling"
+			or string.format("no player qualifies (%d players: %s)", #COOP.players.api.all(), (function()
+				local t = {}
+
+				for _, p in ipairs(COOP.players.api.all()) do
+					t[#t + 1] = string.format("avatar=%s state=%s dead=%s", tostring(p.avatar ~= nil),
+						tostring(p.state and p.state.id), tostring(p.dead))
+				end
+
+				return table.concat(t, "; ")
+			end)())
+	end
+
+	local now = G.love.timer.getTime()
+
+	if why ~= pointer.hiddenWhy then
+		pointer.hiddenWhy, pointer.hiddenSince = why, now
+	elseif why and why ~= pointer.hiddenLogged and now - pointer.hiddenSince > 5 then
+		pointer.hiddenLogged = why
+		COOP.log.info("outlines hidden for 5 s: " .. why)
+	end
+
 	local renderer = COOP.native.G.priorityRenderer
 
 	-- The renderer list is rebuilt with each level: join it again whenever it isn't there.

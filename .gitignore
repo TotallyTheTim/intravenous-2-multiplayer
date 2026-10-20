@@ -7,3 +7,5 @@ dist/
 *.png
 # SteamCMD credentials/settings (copy of .env.example)
 .env
+# built locally by tools/steam_mock/build.bat
+tools/steam_mock/*.dll

@@ -44,9 +44,22 @@ if ffi then
 		void SteamAPI_ISteamFriends_ClearRichPresence(void*);
 	]])
 	pcall(ffi.cdef, "const char* GetCommandLineA();")
+	pcall(ffi.cdef, "uint32_t GetEnvironmentVariableA(const char*, char*, uint32_t);")
+
+	-- Test runs: COOP_STEAM_MOCK=<path to tools/steam_mock/steam_mock.dll> swaps in a local stand-in (two copies on
+	-- one PC, no second Steam account). Players never have it set; the game's own Steam is untouched either way.
+	local mock
+
+	pcall(function()
+		local buf = ffi.new("char[512]")
+		local n = ffi.C.GetEnvironmentVariableA("COOP_STEAM_MOCK", buf, 512)
+
+		mock = n > 0 and n < 512 and ffi.string(buf, n) or nil
+	end)
 
 	local ok, err = pcall(function()
-		S = ffi.load("steam_api64")
+		S = ffi.load(mock or "steam_api64")
+		steam.mock = mock
 
 		local client = S.SteamClient()
 		local u, p = S.SteamAPI_GetHSteamUser(), S.SteamAPI_GetHSteamPipe()
@@ -59,6 +72,10 @@ if ffi then
 	end)
 
 	steam.available = ok
+
+	if ok and mock then
+		COOP.log.info("steam: MOCK " .. mock .. " as " .. tostring(S.SteamAPI_ISteamUser_GetSteamID(user)))
+	end
 
 	if not ok then
 		steam.error = tostring(err)

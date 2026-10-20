@@ -1,0 +1,471 @@
+/* Test stand-in for the 21 Steam flat-API functions coop/net/steam.lua calls (legacy ISteamNetworking P2P,
+ * friends, rich presence). Lets two game instances on one PC talk over the "steam" transport without two Steam
+ * accounts: the mod loads this instead of steam_api64 when COOP_STEAM_MOCK=<path to this dll> is set. The game's
+ * own Steam stays real. Never shipped (tools/, not files/).
+ *
+ * Identity, from the environment of each game process:
+ *   COOP_MOCK_STEAM_ID   SteamID (decimal uint64), default 76561190000000000 + pid
+ *   COOP_MOCK_NAME       persona name, default "Mock<pid>"
+ *   COOP_MOCK_INVISIBLE  1 = Steam status Invisible: friends don't see this user in a game
+ *
+ * Friends: every other running instance registered in %TEMP%\coop_steam_mock (one file per user: pid, port,
+ * invisible, name). Packets: framed over localhost TCP, ordered and lossless (lag/loss is the mod's own netSim).
+ * Real Steam rules kept: a stranger's first packets wait until AcceptP2PSessionWithUser (sending to someone
+ * accepts them too), and meanwhile GetP2PSessionState shows "connecting"; unreliable packets from a stranger are
+ * dropped; unreliable sends over 1200 bytes fail.
+ *
+ * Build: build.bat (MSVC x64). No threads: every exported call pumps the sockets. */
+#define WIN32_LEAN_AND_MEAN
+#define _CRT_SECURE_NO_WARNINGS
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#pragma comment(lib, "ws2_32.lib")
+
+#define EXPORT __declspec(dllexport)
+#define APP_ID 2608270u
+#define UNRELIABLE_MAX 1200u
+#define MAX_PEERS 16
+#define MAX_FRIENDS 16
+
+typedef struct { uint64_t gameID; uint32_t ip; uint16_t port; uint16_t qport; uint64_t lobby; } FriendGameInfo;
+typedef struct { uint8_t active, connecting, error, relay; int32_t bytesQueued, packetsQueued; uint32_t ip; uint16_t port; } P2PState;
+
+typedef struct { uint8_t *p; size_t len, cap; } Buf;
+
+typedef struct {
+	SOCKET s;
+	uint64_t id; /* 0 until its hello frame arrived */
+	Buf rx, tx;
+} Peer;
+
+typedef struct Packet {
+	uint64_t from;
+	uint32_t len;
+	uint8_t *data;
+	struct Packet *next;
+} Packet;
+
+static int inited;
+static uint64_t myId;
+static char myName[64];
+static int invisible;
+static SOCKET listener = INVALID_SOCKET;
+static char regDir[MAX_PATH], regFile[MAX_PATH];
+static Peer peers[MAX_PEERS];
+static Packet *qHead, *qTail;
+static uint64_t accepted[MAX_PEERS * 2];
+static int nAccepted;
+static uint64_t friendIds[MAX_FRIENDS];
+static char friendNames[MAX_FRIENDS][64];
+static int friendInvisible[MAX_FRIENDS], nFriends;
+static char nameBuf[64];
+static FILE *mockLog;
+
+static void mlog(const char *fmt, ...) {
+	if (!mockLog) return;
+	va_list ap;
+	va_start(ap, fmt);
+	vfprintf(mockLog, fmt, ap);
+	va_end(ap);
+	fputc('\n', mockLog);
+	fflush(mockLog);
+}
+
+static void bufPush(Buf *b, const void *d, size_t n) {
+	if (b->len + n > b->cap) {
+		size_t c = b->cap ? b->cap : 4096;
+		while (c < b->len + n) c *= 2;
+		b->p = realloc(b->p, c);
+		b->cap = c;
+	}
+	memcpy(b->p + b->len, d, n);
+	b->len += n;
+}
+
+static void bufTake(Buf *b, size_t n) {
+	memmove(b->p, b->p + n, b->len - n);
+	b->len -= n;
+}
+
+static int isAccepted(uint64_t id) {
+	for (int i = 0; i < nAccepted; i++)
+		if (accepted[i] == id) return 1;
+	return 0;
+}
+
+static void accept_(uint64_t id) {
+	if (!isAccepted(id) && nAccepted < (int)(sizeof accepted / sizeof *accepted)) accepted[nAccepted++] = id;
+}
+
+static void nonblocking(SOCKET s) {
+	u_long on = 1;
+	ioctlsocket(s, FIONBIO, &on);
+	int nd = 1;
+	setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char *)&nd, sizeof nd);
+}
+
+static Peer *addPeer(SOCKET s, uint64_t id) {
+	for (int i = 0; i < MAX_PEERS; i++) {
+		if (peers[i].s == INVALID_SOCKET) {
+			peers[i].s = s;
+			peers[i].id = id;
+			peers[i].rx.len = peers[i].tx.len = 0;
+			return &peers[i];
+		}
+	}
+	closesocket(s);
+	return NULL;
+}
+
+static void dropPeer(Peer *p) {
+	mlog("peer %llu gone", (unsigned long long)p->id);
+	closesocket(p->s);
+	p->s = INVALID_SOCKET;
+	p->id = 0;
+	p->rx.len = p->tx.len = 0;
+}
+
+static Peer *findPeer(uint64_t id) {
+	for (int i = 0; i < MAX_PEERS; i++)
+		if (peers[i].s != INVALID_SOCKET && peers[i].id == id) return &peers[i];
+	return NULL;
+}
+
+static int pidAlive(DWORD pid) {
+	HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+	DWORD code = 0;
+	int alive = h && GetExitCodeProcess(h, &code) && code == STILL_ACTIVE;
+	if (h) CloseHandle(h);
+	return alive;
+}
+
+/* One registry entry: "pid port invisible name". */
+static int readEntry(uint64_t id, DWORD *pid, int *port, int *inv, char *name) {
+	char path[MAX_PATH];
+	snprintf(path, sizeof path, "%s\\%llu.txt", regDir, (unsigned long long)id);
+	FILE *f = fopen(path, "r");
+	if (!f) return 0;
+	unsigned long upid = 0;
+	char nm[64] = "";
+	int ok = fscanf(f, "%lu %d %d %63[^\n]", &upid, port, inv, nm) >= 3;
+	fclose(f);
+	if (!ok || !pidAlive((DWORD)upid)) return 0;
+	if (pid) *pid = (DWORD)upid;
+	if (name) strcpy(name, nm);
+	return 1;
+}
+
+static void init(void) {
+	if (inited) return;
+	inited = 1;
+	for (int i = 0; i < MAX_PEERS; i++) peers[i].s = INVALID_SOCKET;
+
+	char v[128];
+	DWORD pid = GetCurrentProcessId();
+	myId = GetEnvironmentVariableA("COOP_MOCK_STEAM_ID", v, sizeof v) ? _strtoui64(v, NULL, 10) : 76561190000000000ULL + pid;
+	if (!GetEnvironmentVariableA("COOP_MOCK_NAME", myName, sizeof myName)) snprintf(myName, sizeof myName, "Mock%lu", (unsigned long)pid);
+	invisible = GetEnvironmentVariableA("COOP_MOCK_INVISIBLE", v, sizeof v) && v[0] == '1';
+
+	char tmp[MAX_PATH];
+	GetTempPathA(sizeof tmp, tmp);
+	snprintf(regDir, sizeof regDir, "%scoop_steam_mock", tmp);
+	CreateDirectoryA(regDir, NULL);
+	snprintf(regFile, sizeof regFile, "%s\\%llu.txt", regDir, (unsigned long long)myId);
+
+	char lp[MAX_PATH];
+	snprintf(lp, sizeof lp, "%s\\log_%llu.txt", regDir, (unsigned long long)myId);
+	mockLog = fopen(lp, "w");
+
+	WSADATA w;
+	WSAStartup(MAKEWORD(2, 2), &w);
+	listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+	struct sockaddr_in a = { 0 };
+	a.sin_family = AF_INET;
+	a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	a.sin_port = 0;
+	bind(listener, (struct sockaddr *)&a, sizeof a);
+	listen(listener, 8);
+	int alen = sizeof a;
+	getsockname(listener, (struct sockaddr *)&a, &alen);
+	nonblocking(listener);
+
+	FILE *f = fopen(regFile, "w");
+	if (f) {
+		fprintf(f, "%lu %d %d %s\n", (unsigned long)pid, ntohs(a.sin_port), invisible, myName);
+		fclose(f);
+	}
+	mlog("mock up: id=%llu name=%s port=%d invisible=%d", (unsigned long long)myId, myName, ntohs(a.sin_port), invisible);
+}
+
+static void enqueue(uint64_t from, const uint8_t *d, uint32_t n) {
+	Packet *p = malloc(sizeof *p);
+	p->from = from;
+	p->len = n;
+	p->data = malloc(n ? n : 1);
+	memcpy(p->data, d, n);
+	p->next = NULL;
+	if (qTail) qTail->next = p; else qHead = p;
+	qTail = p;
+}
+
+/* Frames: 'H' u64 id | 'D' u8 reliable u32 len bytes. */
+static void parse(Peer *p) {
+	for (;;) {
+		if (p->rx.len < 1) return;
+		uint8_t t = p->rx.p[0];
+		if (t == 'H') {
+			if (p->rx.len < 9) return;
+			memcpy(&p->id, p->rx.p + 1, 8);
+			mlog("hello from %llu", (unsigned long long)p->id);
+			bufTake(&p->rx, 9);
+		} else if (t == 'D') {
+			if (p->rx.len < 6) return;
+			uint32_t n;
+			memcpy(&n, p->rx.p + 2, 4);
+			if (p->rx.len < 6 + (size_t)n) return;
+			int reliable = p->rx.p[1];
+			/* Steam: a stranger's unreliable packets are dropped until a session exists; reliable ones wait. */
+			if (reliable || isAccepted(p->id)) enqueue(p->id, p->rx.p + 6, n);
+			bufTake(&p->rx, 6 + (size_t)n);
+		} else {
+			mlog("bad frame %d from %llu", t, (unsigned long long)p->id);
+			dropPeer(p);
+			return;
+		}
+	}
+}
+
+static void pump(void) {
+	init();
+	for (;;) {
+		SOCKET s = accept(listener, NULL, NULL);
+		if (s == INVALID_SOCKET) break;
+		nonblocking(s);
+		addPeer(s, 0);
+	}
+	uint8_t tmp[65536];
+	for (int i = 0; i < MAX_PEERS; i++) {
+		Peer *p = &peers[i];
+		if (p->s == INVALID_SOCKET) continue;
+		while (p->tx.len) {
+			int n = send(p->s, (const char *)p->tx.p, (int)(p->tx.len > 65536 ? 65536 : p->tx.len), 0);
+			if (n <= 0) break;
+			bufTake(&p->tx, (size_t)n);
+		}
+		for (;;) {
+			int n = recv(p->s, (char *)tmp, sizeof tmp, 0);
+			if (n > 0) { bufPush(&p->rx, tmp, (size_t)n); continue; }
+			if (n == 0 || WSAGetLastError() != WSAEWOULDBLOCK) { parse(p); dropPeer(p); }
+			break;
+		}
+		if (p->s != INVALID_SOCKET) parse(p);
+	}
+}
+
+static Peer *connectTo(uint64_t id) {
+	Peer *p = findPeer(id);
+	if (p) return p;
+	int port = 0, inv = 0;
+	if (!readEntry(id, NULL, &port, &inv, NULL) || !port) return NULL;
+	SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+	struct sockaddr_in a = { 0 };
+	a.sin_family = AF_INET;
+	a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	a.sin_port = htons((u_short)port);
+	if (connect(s, (struct sockaddr *)&a, sizeof a) != 0) {
+		closesocket(s);
+		return NULL;
+	}
+	nonblocking(s);
+	p = addPeer(s, id);
+	if (p) {
+		uint8_t h[9] = { 'H' };
+		memcpy(h + 1, &myId, 8);
+		bufPush(&p->tx, h, 9);
+		mlog("connected to %llu", (unsigned long long)id);
+	}
+	return p;
+}
+
+static void scanFriends(void) {
+	nFriends = 0;
+	char pat[MAX_PATH];
+	snprintf(pat, sizeof pat, "%s\\*.txt", regDir);
+	WIN32_FIND_DATAA fd;
+	HANDLE h = FindFirstFileA(pat, &fd);
+	if (h == INVALID_HANDLE_VALUE) return;
+	do {
+		if (strncmp(fd.cFileName, "log_", 4) == 0) continue;
+		uint64_t id = _strtoui64(fd.cFileName, NULL, 10);
+		int port, inv;
+		char nm[64];
+		if (id && id != myId && nFriends < MAX_FRIENDS && readEntry(id, NULL, &port, &inv, nm)) {
+			friendIds[nFriends] = id;
+			friendInvisible[nFriends] = inv;
+			strcpy(friendNames[nFriends], nm);
+			nFriends++;
+		}
+	} while (FindNextFileA(h, &fd));
+	FindClose(h);
+}
+
+static int dummy;
+
+EXPORT void *SteamClient(void) { init(); return &dummy; }
+EXPORT int32_t SteamAPI_GetHSteamUser(void) { return 1; }
+EXPORT int32_t SteamAPI_GetHSteamPipe(void) { return 1; }
+EXPORT void *SteamAPI_ISteamClient_GetISteamUser(void *c, int32_t u, int32_t p, const char *v) { return &dummy; }
+EXPORT void *SteamAPI_ISteamClient_GetISteamFriends(void *c, int32_t u, int32_t p, const char *v) { return &dummy; }
+EXPORT void *SteamAPI_ISteamClient_GetISteamNetworking(void *c, int32_t u, int32_t p, const char *v) { return &dummy; }
+
+EXPORT uint64_t SteamAPI_ISteamUser_GetSteamID(void *self) { init(); return myId; }
+EXPORT const char *SteamAPI_ISteamFriends_GetPersonaName(void *self) { init(); return myName; }
+
+EXPORT int SteamAPI_ISteamFriends_GetFriendCount(void *self, int flags) { init(); scanFriends(); return nFriends; }
+
+EXPORT uint64_t SteamAPI_ISteamFriends_GetFriendByIndex(void *self, int i, int flags) {
+	return i >= 0 && i < nFriends ? friendIds[i] : 0;
+}
+
+EXPORT bool SteamAPI_ISteamFriends_GetFriendGamePlayed(void *self, uint64_t id, FriendGameInfo *out) {
+	init();
+	int port, inv;
+	if (!readEntry(id, NULL, &port, &inv, NULL) || inv) return false; /* Invisible hides the game, as on Steam */
+	memset(out, 0, sizeof *out);
+	out->gameID = APP_ID;
+	return true;
+}
+
+EXPORT const char *SteamAPI_ISteamFriends_GetFriendPersonaName(void *self, uint64_t id) {
+	init();
+	int port, inv;
+	if (!readEntry(id, NULL, &port, &inv, nameBuf)) strcpy(nameBuf, "[unknown]");
+	return nameBuf;
+}
+
+EXPORT void SteamAPI_ISteamFriends_ActivateGameOverlay(void *self, const char *dialog) { mlog("overlay %s", dialog); }
+EXPORT bool SteamAPI_ISteamFriends_SetRichPresence(void *self, const char *k, const char *v) { mlog("presence %s=%s", k, v); return true; }
+EXPORT void SteamAPI_ISteamFriends_ClearRichPresence(void *self) { mlog("presence cleared"); }
+
+EXPORT bool SteamAPI_ISteamNetworking_SendP2PPacket(void *self, uint64_t to, const void *d, uint32_t n, int mode, int ch) {
+	pump();
+	int reliable = mode == 2 || mode == 3;
+	if (!reliable && n > UNRELIABLE_MAX) return false;
+	Peer *p = connectTo(to);
+	if (!p) return false;
+	accept_(to); /* sending to someone accepts their packets, as on Steam */
+	uint8_t h[6] = { 'D', (uint8_t)reliable };
+	memcpy(h + 2, &n, 4);
+	bufPush(&p->tx, h, 6);
+	bufPush(&p->tx, d, n);
+	pump();
+	return true;
+}
+
+static Packet *nextDeliverable(Packet **prev) {
+	Packet *pr = NULL;
+	for (Packet *p = qHead; p; pr = p, p = p->next) {
+		if (isAccepted(p->from)) {
+			*prev = pr;
+			return p;
+		}
+	}
+	return NULL;
+}
+
+EXPORT bool SteamAPI_ISteamNetworking_IsP2PPacketAvailable(void *self, uint32_t *size, int ch) {
+	pump();
+	Packet *prev;
+	Packet *p = nextDeliverable(&prev);
+	if (!p) return false;
+	*size = p->len;
+	return true;
+}
+
+EXPORT bool SteamAPI_ISteamNetworking_ReadP2PPacket(void *self, void *buf, uint32_t cap, uint32_t *got, uint64_t *from, int ch) {
+	pump();
+	Packet *prev;
+	Packet *p = nextDeliverable(&prev);
+	if (!p) return false;
+	uint32_t n = p->len < cap ? p->len : cap;
+	memcpy(buf, p->data, n);
+	*got = n;
+	*from = p->from;
+	if (prev) prev->next = p->next; else qHead = p->next;
+	if (qTail == p) qTail = prev;
+	free(p->data);
+	free(p);
+	return true;
+}
+
+EXPORT bool SteamAPI_ISteamNetworking_AcceptP2PSessionWithUser(void *self, uint64_t id) {
+	pump();
+	if (!isAccepted(id)) mlog("accept %llu", (unsigned long long)id);
+	accept_(id);
+	return true;
+}
+
+EXPORT bool SteamAPI_ISteamNetworking_CloseP2PSessionWithUser(void *self, uint64_t id) {
+	pump();
+	for (int i = 0; i < nAccepted; i++) {
+		if (accepted[i] == id) {
+			accepted[i] = accepted[--nAccepted];
+			break;
+		}
+	}
+	Packet *pr = NULL, *p = qHead;
+	while (p) {
+		Packet *nx = p->next;
+		if (p->from == id) {
+			if (pr) pr->next = nx; else qHead = nx;
+			if (qTail == p) qTail = pr;
+			free(p->data);
+			free(p);
+		} else {
+			pr = p;
+		}
+		p = nx;
+	}
+	Peer *pe = findPeer(id);
+	if (pe) dropPeer(pe);
+	return true;
+}
+
+EXPORT bool SteamAPI_ISteamNetworking_AllowP2PPacketRelay(void *self, bool allow) { return true; }
+
+EXPORT bool SteamAPI_ISteamNetworking_GetP2PSessionState(void *self, uint64_t id, P2PState *st) {
+	pump();
+	memset(st, 0, sizeof *st);
+	Peer *p = findPeer(id);
+	int waiting = 0;
+	for (Packet *q = qHead; q; q = q->next) {
+		if (q->from == id) waiting++;
+	}
+	if (isAccepted(id) && p) {
+		st->active = 1;
+		st->packetsQueued = (int32_t)(p->tx.len ? 1 : 0);
+		st->bytesQueued = (int32_t)p->tx.len;
+		return true;
+	}
+	if (!isAccepted(id) && (waiting || p)) {
+		st->connecting = 1; /* a stranger reaching out: what the host's hostAccept polls for */
+		return true;
+	}
+	return false;
+}
+
+BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID r) {
+	if (reason == DLL_PROCESS_DETACH && inited) {
+		DeleteFileA(regFile);
+		if (mockLog) fclose(mockLog);
+	}
+	return TRUE;
+}

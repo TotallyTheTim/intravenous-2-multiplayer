@@ -1108,6 +1108,13 @@ if worldClass and worldClass.beginReset then
 	end
 end
 
+-- The game's loading coroutine (game.load / loadMap) is still building a world.
+local function loadRunning()
+	local co = G.loadingScreen and G.loadingScreen.loadingCoroutine
+
+	return co ~= nil and coroutine.status(co) ~= "dead"
+end
+
 session.onState(function(state)
 	-- Nothing from the old session may play in the next one (a rejoin): cutscene or skip still pending.
 	if state == "offline" then
@@ -1118,7 +1125,26 @@ session.onState(function(state)
 	if state == "offline" and game.worldObject and G.game.quitToMainMenu and sw.wasClientInLevel then
 		sw.wasClientInLevel = false
 		COOP.notify("The host left the game", 6)
-		G.game.quitToMainMenu()
+
+		-- Mid-load, quitting tore the half-built world down under the loading coroutine (envLight nil, then
+		-- worldObject/tiles nil when it resumed): leaving or losing the host while its world loaded broke every
+		-- later join until a restart. Quit once that load is done.
+		if loadRunning() then
+			sw.quitAfterLoad = true
+		else
+			G.game.quitToMainMenu()
+		end
+	end
+end)
+
+table.insert(COOP.frameFns, function()
+	if sw.quitAfterLoad and not loadRunning() then
+		sw.quitAfterLoad = nil
+
+		-- Already joined someone again: that session's world replaces this one anyway.
+		if not session.role and game.worldObject then
+			G.game.quitToMainMenu()
+		end
 	end
 end)
 

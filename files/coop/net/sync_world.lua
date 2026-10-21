@@ -1592,6 +1592,20 @@ local function paceCutscenes()
 		end
 	end
 
+	-- The host leads (Tim, 2026-10-20): done with a cutscene, it skips the rest for a joiner still in it - every
+	-- second, so a joiner whose copy started later (joined during the host's intro dialogue) gets skipped too, which
+	-- the host's own skip arrived too early for; it held the host 14 s and the joiner had to hold Escape. Only what
+	-- can't be skipped is waited for: the joiner's loadout pick.
+	-- "Done" means really done: a level intro's dialogue runs before its cutscene object, so the host counts as out
+	-- of the cutscene while still reading it (regress intro_loadout caught the joiner skipped from under it).
+	local dh = G.dialogueHandler
+	local hostBusy = (dh and dh.currentDialogue ~= nil and not dh.currentDialogue.finished) or G.loadoutSelectionMenu.loadoutMenuOpen
+
+	if text == WAIT_TEXT and session.isHost() and not hostBusy and love.timer.getTime() - (sw.skipNudgeAt or 0) > 1 then
+		sw.skipNudgeAt = love.timer.getTime()
+		session.send({ t = "csskip", id = sw.lastCsId }, true)
+	end
+
 	-- Cap: whatever goes wrong on the other side, nobody stays frozen for good.
 	sw.waitedFor = text and (sw.waitedFor or 0) + love.timer.getDelta() or 0
 

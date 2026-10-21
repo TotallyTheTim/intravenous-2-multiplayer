@@ -904,7 +904,14 @@ local function applyDoor(d, s, by)
 		sw.applyingDamage = true
 
 		if s.hp < (d.doorHealth or 0) and d.takeDoorDamage then
+			-- Never breaks it here: only the owner's break does ("dbreak"). A door the owner's goon was bashing as it hit
+			-- 0 stays standing there (the game breaks no door mid-bash), and this copy broke at once: standing at -33 on
+			-- one screen, gone on the other (playtest 2026-10-20, then still apart after a team-wipe reset).
+			local wasBashing = d.bashing
+
+			d.bashing = true
 			COOP.log.guard("door damage", d.takeDoorDamage, d, d.doorHealth - s.hp)
+			d.bashing = wasBashing
 		end
 
 		if s.lb and not d.lockBroken and d.breakLock then

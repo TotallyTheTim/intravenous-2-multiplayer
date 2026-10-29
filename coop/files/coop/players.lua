@@ -555,6 +555,7 @@ local SYSTEM_COMMANDS = {
 	[keyBinding.COMMANDS.QUICKLOAD] = true,
 	[keyBinding.COMMANDS.QUICKSAVE] = true,
 	[keyBinding.COMMANDS.NIGHTVISION] = true,
+	coop_chat = true, -- coop/chat.lua: spectators can talk too
 }
 
 -- While a teammate who took over is alive, P1's keys must not steer them. Once everyone is down (game

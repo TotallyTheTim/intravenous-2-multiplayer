@@ -1,0 +1,35 @@
+[h1]PVP for Intravenous 2[/h1]
+
+Deathmatch rounds on campaign and custom maps for 2 to 4 players. [b]Requires the [url=https://steamcommunity.com/sharedfiles/filedetails/?id=3814521793]4 Player Online Co-op[/url] mod.[/b]
+
+[quote][b]⚠ Work in progress![/b] Bugs and odd moments can happen. Reports in the co-op mod's Bug Reports thread help a lot.[/quote]
+
+[h2]How to play[/h2]
+[olist]
+[*]Everyone subscribes to this mod and the co-op mod.
+[*]The host opens Multiplayer, hosts a game and lets everyone in.
+[*]In the host's Multiplayer lobby, pick [b]PVP[/b], choose a map ([b]See custom maps[/b] / [b]View campaign maps[/b]) and start.
+[/olist]
+
+[h2]Features[/h2]
+[list]
+[*][b]Rounds[/b]: everyone spawns apart, picks a loadout, and the last player standing wins the round. New spots every round, never your last one.
+[*][b]Shop[/b]: earn money each round and unlock guns, armour, attachments and throwing knives.
+[*][b]Kill feed[/b] in the top right, and a big round winner banner.
+[*][b]Custom maps[/b]: maps from the level editor or the Workshop that every player has. Maps named [b]PVP_...[/b] are listed first.
+[*][b]Options[/b]: Fog of War.
+[*][b]Fair hits[/b]: a shot that hit on the shooter's screen counts on the victim's too.
+[*]Dropped guns keep their ammo and attachments; knives respect armour (they one-shot only the lightly armoured).
+[/list]
+
+[h2]Good to know[/h2]
+[list]
+[*]Everyone needs the same version of both mods.
+[*]Loading a normal level ends the match and goes back to co-op.
+[*]Tested on game version 1.4.12HF3.
+[/list]
+
+[quote]
+[h2]AI Disclaimer[/h2]
+[i]Most of this mod's code was written with Claude, an AI model made by Anthropic, under my direction. No art, sounds or music were made with AI, and no AI runs while you play. Testing, design and bug report replies are done by me.[/i]
+[/quote]

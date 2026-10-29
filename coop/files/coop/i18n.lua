@@ -31,6 +31,7 @@ local RU = {
 	["Attempting to connect to %s"] = "Подключение к хосту %s",
 	["Cancel"] = "Отмена",
 	["Host settings"] = "Настройки хоста",
+	["Chat (co-op)"] = "Чат (кооп)",
 	["Max players"] = "Игроков",
 	["Friendly fire"] = "Урон по своим",
 	["On"] = "Вкл",
@@ -85,6 +86,7 @@ local RU = {
 	["session full (%d players)"] = "сессия заполнена (игроков: %d)",
 	["%s joined"] = "%s в игре",
 	["%s left the game"] = "%s больше не в игре",
+	["%s joined the game"] = "%s присоединился к игре",
 	["The host left the game"] = "Хост вышел из игры",
 
 	-- In a level

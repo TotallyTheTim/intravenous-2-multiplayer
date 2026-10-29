@@ -541,6 +541,10 @@ function render.onFrameFinished(self, ...)
 		end)
 	end
 
+	if COOP.chat then
+		drawGuard("chat", COOP.chat.draw)
+	end
+
 	-- With the Multiplayer panel open the panel shows it instead (the banner covered the panel).
 	if COOP.banner and not (COOP.menu and COOP.menu.isOpen()) then
 		drawGuard("banner", function()

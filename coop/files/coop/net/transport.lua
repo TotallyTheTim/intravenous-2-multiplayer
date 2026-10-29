@@ -11,8 +11,10 @@ local transport = {
 	-- enet: 0 reliable ordered (all gameplay events), 1 unreliable (state streams), 2 reliable bulk (world copies).
 	-- Bulk has its own channel so a big transfer never holds gameplay back; gameplay itself stays on one channel
 	-- because handlers rely on the order across message types. Steam: bulk is P2P channel 1 (steam.lua).
-	CHANNELS = 3,
+	-- 3 (enet and Steam): text chat (coop/chat.lua), so it never queues behind gameplay or a world copy.
+	CHANNELS = 4,
 	BULK_CHANNEL = 2,
+	CHAT_CHANNEL = 3,
 	-- Loading a level blocks the game loop (and the socket) for seconds, once 26 s for a joiner (dropped at a
 	-- 20 s minimum). A dead peer is now noticed after up to a minute; leaving sends its own message anyway.
 	TIMEOUT_MIN_MS = 60000,
@@ -83,11 +85,13 @@ function E.drop(key)
 	end
 end
 
-function E.send(data, reliable, key, bulk)
+function E.send(data, reliable, key, bulk, channel)
 	local peer = E.peers[key]
 
 	if peer then
-		if bulk then
+		if channel then
+			peer:send(data, channel, reliable and "reliable" or "unsequenced")
+		elseif bulk then
 			peer:send(data, transport.BULK_CHANNEL, "reliable")
 		else
 			peer:send(data, reliable and 0 or 1, reliable and "reliable" or "unsequenced")
@@ -264,11 +268,11 @@ function St.drop(key)
 	end
 end
 
-function St.send(data, reliable, key, bulk)
+function St.send(data, reliable, key, bulk, channel)
 	local peer = St.peers[key]
 
 	if peer then
-		steam.send(peer.id, data, reliable or bulk, bulk and 1 or 0)
+		steam.send(peer.id, data, reliable or bulk, channel or (bulk and 1 or 0))
 	end
 end
 
@@ -594,17 +598,17 @@ local function sim()
 	return s and ((s.delay or 0) > 0 or (s.jitter or 0) > 0 or (s.loss or 0) > 0 or (s.bulkDelay or 0) > 0) and s or nil
 end
 
-local function rawSend(data, reliable, to, bulk)
+local function rawSend(data, reliable, to, bulk, channel)
 	if to then
-		backend.send(data, reliable, to, bulk)
+		backend.send(data, reliable, to, bulk, channel)
 	else
 		for key in pairs(backend.peers) do
-			backend.send(data, reliable, key, bulk)
+			backend.send(data, reliable, key, bulk, channel)
 		end
 	end
 end
 
-local function simSend(s, data, reliable, to, bulk)
+local function simSend(s, data, reliable, to, bulk, channel)
 	local now = love.timer.getTime()
 
 	for key in pairs(to and { [to] = true } or backend.peers) do
@@ -620,7 +624,7 @@ local function simSend(s, data, reliable, to, bulk)
 				transport.simLastReliable[key] = at
 			end
 
-			transport.simQueue[#transport.simQueue + 1] = { at = at, data = data, reliable = reliable, to = key, bulk = bulk }
+			transport.simQueue[#transport.simQueue + 1] = { at = at, data = data, reliable = reliable, to = key, bulk = bulk, channel = channel }
 		end
 	end
 end
@@ -635,7 +639,7 @@ local function simFlush()
 	for _, p in ipairs(q) do
 		if p.at <= now then
 			if backend and backend.peers[p.to] ~= nil then
-				backend.send(p.data, p.reliable, p.to, p.bulk)
+				backend.send(p.data, p.reliable, p.to, p.bulk, p.channel)
 			end
 		else
 			keep[#keep + 1] = p
@@ -646,8 +650,8 @@ local function simFlush()
 end
 
 -- bulk: a big one-off transfer (a world copy), reliable on its own channel. It may arrive after gameplay
--- messages sent behind it.
-function transport.send(msg, reliable, to, bulk)
+-- messages sent behind it. channel: a channel of its own instead (transport.CHAT_CHANNEL).
+function transport.send(msg, reliable, to, bulk, channel)
 	if not backend or next(backend.peers) == nil then
 		return false
 	end
@@ -656,9 +660,9 @@ function transport.send(msg, reliable, to, bulk)
 	local s = sim()
 
 	if s then
-		simSend(s, data, reliable, to, bulk)
+		simSend(s, data, reliable, to, bulk, channel)
 	else
-		rawSend(data, reliable, to, bulk)
+		rawSend(data, reliable, to, bulk, channel)
 	end
 
 	return true

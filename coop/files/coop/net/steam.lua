@@ -9,8 +9,9 @@ local steam = {
 	SEND_RELIABLE = 2, -- k_EP2PSendReliable (up to 1 MB per message)
 	UNRELIABLE_MAX = 1100, -- unreliable P2P packets are capped near 1200 bytes; bigger ones go reliable
 	-- P2P channels are separate queues: a 256 KB world copy on channel 0 held every hit, door and ownership
-	-- message behind it for ~20 s (playtest 2026-10-26). 0: all gameplay, in order; 1: big one-off transfers.
-	CHANNELS = 2,
+	-- message behind it for ~20 s (playtest 2026-10-26). 0: all gameplay, in order; 1: big one-off transfers;
+	-- 2 unused (enet's unreliable channel); 3: text chat (transport.CHAT_CHANNEL).
+	CHANNELS = 4,
 	FRIEND_FLAGS = 4, -- k_EFriendFlagImmediate
 	available = false,
 }

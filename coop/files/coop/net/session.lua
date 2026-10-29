@@ -37,6 +37,7 @@ local RELAY = {
 	doors = true, cams = true, boxes = true, boxset = true, cambreak = true, caught = true, lomenu = true, dbreak = true, knife = true, npose = true,
 	mfail = true,
 	pdmg = true, -- pvp mod: damage that was actually applied, so every screen's round board matches
+	pmine = true, -- pvp mod: a motion mine went off
 }
 
 -- Relayed without delivery guarantee (streams that are re-sent anyway).
@@ -247,28 +248,29 @@ end
 
 -- to: a network ID, or nil for everyone (host: every joined player; joiner: the host).
 -- bulk: a big one-off transfer on its own channel (transport.send); only the world snapshot uses it.
-function session.send(msg, reliable, to, bulk)
+-- channel: a transport channel of its own (chat).
+function session.send(msg, reliable, to, bulk, channel)
 	msg.n = msg.n or session.myId()
 
 	if session.role == "host" then
 		if to then
 			local e = session.roster[to]
 
-			return e and e.key and transport.send(msg, reliable, e.key, bulk) or false
+			return e and e.key and transport.send(msg, reliable, e.key, bulk, channel) or false
 		end
 
 		local sent = false
 
 		for n, e in pairs(session.roster) do
 			if e.key then
-				sent = transport.send(msg, reliable, e.key, bulk) or sent
+				sent = transport.send(msg, reliable, e.key, bulk, channel) or sent
 			end
 		end
 
 		return sent
 	end
 
-	return transport.send(msg, reliable, nil, bulk)
+	return transport.send(msg, reliable, nil, bulk, channel)
 end
 
 -- kind: "steam" (friends over Steam P2P) or "enet" (address; localhost testing / LAN).

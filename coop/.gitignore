@@ -9,3 +9,5 @@ dist/
 .env
 # built locally by tools/steam_mock/build.bat
 tools/steam_mock/*.dll
+__pycache__/
+clips/

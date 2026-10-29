@@ -2,8 +2,10 @@
 --   outline: a thin line around every living or downed player's sprite, yours included (not once bled out).
 --   pointer: a short line around your own player pointing at a teammate that is off screen; longer and
 --            more solid the closer they are.
---   bar:     the teammate's name and health, stacked above your own HUD panel (bottom left), in the game's
---            health bar colours. Names and colours come from the session roster.
+--   bar:     the teammate's name, health and gun, stacked above your own HUD panel (bottom left): as wide as
+--            that panel, with its health bar sprite at its size, the gun's HUD icon next to it and the HUD's
+--            text shadow (the HUD's own font read worse there: pixellari stays). Names and colours come from
+--            the session roster.
 
 local pointer = {
 	-- Sizes in world units (a player is 38 wide), scaled by the camera: the same size at any resolution and
@@ -18,9 +20,18 @@ local pointer = {
 	VENT_ALPHA = 0.5, -- outline strength for a player in a vent
 	MARGIN = 12, -- screen pixels: teammate this close to the screen edge counts as off screen
 	COLOR = { 0.25, 0.9, 1, 0.95 }, -- offline (local co-op): no roster colour
-	BAR_W = 78, -- the game's own health bar size (hud_frame.lua), in HUD scale units
-	BAR_H = 6,
+	-- Team box, in HUD scale units (_SH): the game's HUD panel puts its health bar at 6,3 and 78x8
+	-- (hud_frame.lua setup). The gun sits right of the bar, always on the bar's row (Tim): it gets everything up to
+	-- ICON_EDGE from the box's right edge, at most ICON_H high, and the row grows to its height.
+	BAR_X = 6,
+	BAR_Y = 3,
+	BAR_W = 78,
+	BAR_H = 8,
+	ICON_H = 16,
+	ICON_EDGE = 2,
 	BAR_GAP = 4, -- above the HUD panel
+	NAME_LINES = 2, -- a longer name wraps onto this many lines, the last one cut with "..."
+	STATUS_LINES = 3,
 	FONT = "pixellari_world_13",
 }
 COOP.pointer = pointer
@@ -113,8 +124,13 @@ function pointer.draw()
 		return
 	end
 
+	-- Spectating: the arrows start at the player the camera follows, not at this screen's own (off-screen) body.
+	local from = COOP.spectate and COOP.spectate.target or me
+
 	for _, mate in ipairs(mates()) do
-		drawPointer(me, mate)
+		if mate ~= from then
+			drawPointer(from, mate)
+		end
 	end
 
 	pointer.drawOwnStatus()
@@ -238,6 +254,71 @@ end
 
 -- Frames in a row the scene has been calm enough to draw outlines (see pointer.tick).
 local calmFrames = 0
+local lsIdleSince = nil
+-- Sticky: once this level's loading screen is cleared, brief isActive() blips must not hide outlines all session
+-- (playtest 2026-10-20/23: joiner "loading screen not removed" forever while host rule was on).
+local lsCleared = false
+
+-- The loading screen is gone once hide() removes it, or once it has been idle long enough that we force-remove
+-- the leftover "Press any key" layer (same crash risk as PVP if done from draw; pointer.tick is fine).
+pointer.LS_GRACE = 2
+
+local function loadingGone(ls)
+	if lsCleared then
+		return true
+	end
+
+	-- A joiner held for the host keeps its loading screen: removed, it showed a frozen world without a HUD.
+	if ls and not ls.REMOVED and COOP.net.snapshot and COOP.net.snapshot.hostWaiting then
+		return false
+	end
+
+	if not ls or ls.REMOVED then
+		lsIdleSince = nil
+		lsCleared = true
+
+		return true
+	end
+
+	if ls:isActive() then
+		lsIdleSince = nil
+
+		return false
+	end
+
+	local now = COOP.native.G.love.timer.getTime()
+
+	lsIdleSince = lsIdleSince or now
+
+	if now - lsIdleSince < pointer.LS_GRACE and not ls.finished then
+		return false
+	end
+
+	-- Idle (and finished, or grace elapsed): drop the layer so it can't block outlines for the rest of the level.
+	local G = COOP.native.G
+	local lr = G and G.layerRenderer
+
+	if lr and lr.removeLayer then
+		pcall(lr.removeLayer, lr, ls)
+	end
+
+	if not pointer.lsLogged then
+		pointer.lsLogged = true
+		COOP.log.info(string.format("loading screen cleared for outlines (REMOVED=%s finished=%s grace=%.1fs)",
+			tostring(ls.REMOVED), tostring(ls.finished), pointer.LS_GRACE))
+	end
+
+	lsIdleSince = nil
+	lsCleared = true
+
+	return true
+end
+
+-- New load / level: allow the loading screen to block outlines again until it clears.
+function pointer.resetLoadingGate()
+	lsCleared, lsIdleSince, pointer.lsLogged = false, nil, nil
+	calmFrames = 0
+end
 
 pointer.CALM_FRAMES = 60
 
@@ -255,8 +336,11 @@ function pointer.tick()
 	-- second joiner death, 2026-10-07, clicking through the prologue intro). So does anyone else's cutscene or load.
 	local dh = G.dialogueHandler
 	local talking = dh and dh.currentDialogue ~= nil and not dh.currentDialogue.finished
+	-- hostWaiting: joiner may already be in the world with the loading layer cleared while still "waiting for the
+	-- host to continue". That flag used to hide outlines all session (playtest 2026-10-20). Loading / cutscene
+	-- gates below are enough; the hold banner is separate.
 	local safe = inSession() and shouldDraw(1) and not COOP.net.snapshot.loading and not game.worldObject.isResetting
-		and ls and ls.REMOVED and not COOP.net.snapshot.hostWaiting and not COOP.net.world.pendingCs
+		and loadingGone(ls) and not COOP.net.world.pendingCs
 	-- Not someone else's cutscene: that rebuilds nothing here, and the joiner (told by the host) hid its outlines while
 	-- the host kept them (playtest 2026-10-14). This screen's own cutscene still counts (shouldDraw, pendingCs).
 	local calm = safe and not talking
@@ -292,8 +376,7 @@ function pointer.tick()
 		why = not shouldDraw(1) and "cutscene, menu or loading screen up"
 			or COOP.net.snapshot.loading and "a world load still marked as running"
 			or game.worldObject.isResetting and "level resetting"
-			or not (ls and ls.REMOVED) and "loading screen not removed"
-			or COOP.net.snapshot.hostWaiting and "held for the host"
+			or not loadingGone(ls) and "loading screen not removed"
 			or COOP.net.world.pendingCs and "cutscene pending"
 			or talking and "dialogue open"
 			or not show and "settling"
@@ -363,24 +446,159 @@ end
 -- it has its own box glyphs, so a font fallback never kicks in. Names with non-ASCII characters use the
 -- game's Roboto (Cyrillic and more) at the same height instead.
 function pointer.barFont(text)
-	return COOP.wideFont(COOP.native.G.fonts.get(pointer.FONT), text)
+	return COOP.wideFont(COOP.native.G.fonts.get(pointer.FONT), text) -- more readable than the HUD font (Tim)
+end
+
+-- Word wrap the way the game's labels do it (string.wrap in engine/extrastring.lua is font:getWrap), as a list of
+-- lines; past maxLines the rest is folded into the last line and cut with "...".
+local function wrapLines(font, text, w, maxLines)
+	local _, lines = font:getWrap(text, w)
+
+	lines[1] = lines[1] or "" -- an empty name: one empty line, so a status still has a line to join
+
+	if #lines > maxLines then
+		lines[maxLines] = fit(font, table.concat(lines, " ", maxLines), w)
+
+		for i = #lines, maxLines + 1, -1 do
+			lines[i] = nil
+		end
+	end
+
+	return lines
 end
 
 -- Text objects carry their own font: love.graphics.setFont is wrapped by the game with a "last font" cache
 -- that a push/pop around our drawing leaves stale (our font was then never really set again, and the
 -- game's next text could come out in the wrong font). Drawing a Text never touches that cache.
-local textCache = {}
+-- Keyed font -> wrap width (0: none) -> string, so a lookup builds no key string each frame.
+local textCache, textCount = {}, 0
 
-local function textObject(font, str)
-	local key = tostring(font) .. "|" .. str
-	local t = textCache[key]
+local function textObject(font, str, wrapW, maxLines)
+	local byW = textCache[font] and textCache[font][wrapW or 0]
+	local t = byW and byW[str]
 
-	if not t then
-		t = love.graphics.newText(font, str)
-		textCache[key] = t -- a handful of names per session
+	if t then
+		return t
 	end
 
+	-- A live ping or bleed-out countdown keeps changing: start over instead of keeping every version.
+	textCount = textCount + 1
+
+	if textCount > 200 then
+		textCache, textCount, byW = {}, 1, nil
+	end
+
+	if not byW then
+		textCache[font] = textCache[font] or {}
+		byW = {}
+		textCache[font][wrapW or 0] = byW
+	end
+
+	t = love.graphics.newText(font, wrapW and table.concat(wrapLines(font, str, wrapW, maxLines or 1), "\n") or str)
+	byW[str] = t
+
 	return t
+end
+
+-- The HUD's text style (hud_ammo_display.lua addMagShadow): a 1-unit outline in GENERIC_TEXT_SHADOW all round.
+local function drawShadowed(t, x, y, o, r, g, b, a)
+	local gfx = love.graphics
+
+	x, y = math.floor(x), math.floor(y)
+	gfx.setColorRaw(20 / 255, 21 / 255, 21 / 255, a)
+	gfx.draw(t, x + o, y)
+	gfx.draw(t, x - o, y)
+	gfx.draw(t, x, y + o)
+	gfx.draw(t, x, y - o)
+	gfx.setColorRaw(r, g, b, a)
+	gfx.draw(t, x, y)
+end
+
+-- Name line(s) plus "(paused)", lives and F8 ping, per teammate. Rebuilt only when one of those changes (the ping
+-- about once a second), so a normal frame compares a few values and builds no strings.
+local labels = setmetatable({}, { __mode = "k" })
+
+local function nameLabel(mate, w)
+	local n = COOP.players.api.netId(mate)
+	local name = nameOf(mate)
+	local ms = n and COOP.net.players.states[n]
+	local paused = (ms and ms.fz) and true or false
+	local _, _, _, lives = COOP.revive.stateOf(mate)
+
+	lives = (lives and COOP.rules and COOP.rules.lives and COOP.rules.lives > 0) and lives or false
+
+	local ping = COOP.log.visible and COOP.net.session.pingTo(n)
+
+	ping = ping and math.floor(ping + 0.5) or false
+
+	local L = labels[mate]
+
+	if L and L.name == name and L.paused == paused and L.lives == lives and L.ping == ping and L.w == w then
+		return L
+	end
+
+	local suffix = (paused and ("  " .. COOP.T("(paused)")) or "")
+		.. (lives and ("  " .. COOP.T("%d lives", lives)) or "")
+		.. (ping and ("  " .. ping .. "ms") or "")
+	local font = pointer.barFont(name .. suffix)
+	local lines = wrapLines(font, name, w, pointer.NAME_LINES)
+	local last = #lines
+
+	-- The status goes after the name when it fits there, else on its own line: the name gives way, not the ping.
+	if suffix ~= "" then
+		if font:getWidth(lines[last] .. suffix) <= w then
+			lines[last] = lines[last] .. suffix
+		else
+			lines[last + 1] = fit(font, (suffix:gsub("^%s+", "")), w)
+		end
+	end
+
+	if L and L.text then
+		L.text:release()
+	end
+
+	L = { name = name, paused = paused, lives = lives, ping = ping, w = w, text = love.graphics.newText(font, table.concat(lines, "\n")) }
+	labels[mate] = L
+
+	return L
+end
+
+-- The game's health bar sprite (hud_health.lua draws "hud_health_bar" cut to the health fraction). Our own quad on
+-- its texture: the HUD's copies (…_rt) belong to this screen's own bar.
+local hpQuad, hpSprite
+
+local function healthSprite()
+	if hpQuad == nil then
+		local ql = COOP.native.G.quadLoader
+		local s = ql and ql:getQuadStructure("hud_health_bar")
+
+		hpSprite = s
+		hpQuad = s and love.graphics.newQuad(s.x, s.y, s.w, s.h, s.imgW, s.imgH) or false
+	end
+
+	return hpQuad and hpSprite, hpQuad
+end
+
+-- The gun's HUD icon as the ammo panel draws it (hud_ammo_display.lua doUpdateIcon / draw): the icon with its
+-- mods (weapon:getIconBuffer(), "hover" frame) when one is built, else the plain one (weapon:getHUDIcon()).
+-- Returns texture, quad, width, height (icon pixels), or nil (no gun, no icon).
+local function weaponIcon(w)
+	if not w or not w.getHUDIcon then
+		return nil
+	end
+
+	local buf = w.getIconBuffer and w:getIconBuffer()
+
+	if buf and buf.buffer and buf.hover then
+		return buf.buffer, buf.hover, buf.w, buf.h
+	end
+
+	local name = w:getHUDIcon()
+	local s = name and COOP.native.G.quadLoader:getQuadStructure(name)
+
+	if s then
+		return s.texture, s.quad, s.w, s.h
+	end
 end
 
 local function switcherOpen(me)
@@ -439,10 +657,14 @@ local function bleedStatus(p)
 	end
 
 	if out then
-		return COOP.T("DEAD - back next level"), 0, true
+		local pvpG = COOP.native.G.PVP
+
+		-- PVP: the next round brings everyone back by itself, nothing to tell
+		return COOP.T(pvpG and pvpG.match and "OUT" or "OUT - back after a restart or the next level"), 0, true
 	end
 
-	return COOP.T("BLEEDING OUT - %d%%", math.ceil(frac * 100)), frac, false
+	-- Seconds, not a percentage of a budget nobody knows.
+	return COOP.T("BLEEDING OUT - %d s", math.ceil(frac * COOP.revive.budget())), frac, false
 end
 
 pointer.statusOf = bleedStatus -- tests: what this screen shows for a player (nil: nothing)
@@ -475,7 +697,12 @@ function pointer.drawMarker(p, x, y, k)
 		return
 	end
 
-	local glow = pulse(p, frac)
+	pointer.drawDrop(x, y, s, pulse(p, frac))
+end
+
+-- A blood drop `s` big centred on x, y, brightness following `glow` (the bleed-out pulse).
+function pointer.drawDrop(x, y, s, glow)
+	local g = love.graphics
 	local v = 0.55 + 0.45 * glow
 
 	-- drop: a round bottom with a point on top, a dark rim so it reads on light floors
@@ -489,34 +716,77 @@ function pointer.drawMarker(p, x, y, k)
 	g.circle("fill", x - s * 0.17, y + s * 0.2, s * 0.12)
 end
 
--- One teammate's box; `below` is the y its bottom edge sits at. Returns the box's top. Down: a status line
--- under the name, and the health bar becomes the bleed-out bar (draining, pulsing).
+-- One teammate's box; `below` is the y its bottom edge sits at. Returns the box's top. As wide as the HUD panel,
+-- its health bar where and as big as the panel's own, the gun icon right of it. Down: a status line under the
+-- name, and the health bar becomes the bleed-out bar (draining, pulsing).
+-- Host: someone asking to join (public game, Join Game without a code) gets a box where teammates' boxes go,
+-- "Tim wants to join" and where to answer, in gold. Same size and style as a teammate's box. Returns its top.
+local function drawJoinRequest(entry, frame, below)
+	local G = COOP.native.G
+	local g = love.graphics
+	local sh = G._SH or function(v) return v end
+	local u = math.max(1, math.floor(sh(1)))
+	local edge = math.max(2, math.floor(sh(2)))
+	local boxW = frame.w
+	local innerW = boxW - sh(pointer.BAR_X) * 2
+	local name = COOP.T("%s wants to join", tostring(entry.name or "?"))
+	local hint = COOP.T("Pause menu > Players")
+	local nameText = textObject(pointer.barFont(name), name, innerW, pointer.NAME_LINES)
+	local hintText = textObject(pointer.barFont(hint), hint, innerW, 1)
+	local boxH = sh(pointer.BAR_Y) * 2 + nameText:getHeight() + sh(2) + hintText:getHeight()
+	local bx, by = frame.x, below - sh(pointer.BAR_GAP) - boxH
+	local x, y = bx + sh(pointer.BAR_X), by + sh(pointer.BAR_Y)
+	local glow = 0.75 + 0.25 * math.sin(love.timer.getTime() * 4)
+
+	g.setColorRaw(rgb(22, 22, 30, 235))
+	g.rectangle("fill", bx, by, boxW, boxH)
+	g.setColorRaw(rgb(52, 52, 64))
+	g.setLineWidth(1)
+	g.rectangle("line", bx + 0.5, by + 0.5, boxW - 1, boxH - 1)
+	g.setColorRaw(1, 0.83 * glow, 0.3 * glow, 1)
+	g.rectangle("fill", bx, by, edge, boxH)
+	drawShadowed(nameText, x, y, u, 1, 0.83, 0.3, 1)
+	drawShadowed(hintText, x, y + nameText:getHeight() + sh(2), u, 0.7, 0.7, 0.7, 1)
+
+	return by
+end
+
 local function drawOneBar(mate, frame, below)
 	local G = COOP.native.G
 	local g = love.graphics
 	local sh = G._SH or function(v) return v end
-	local font = pointer.barFont(nameOf(mate))
-	local pad, edge = sh(4), math.max(2, math.floor(sh(2)))
+	local u = math.max(1, math.floor(sh(1)))
+	local edge = math.max(2, math.floor(sh(2)))
+	local boxW = frame.w
+	local innerW = boxW - sh(pointer.BAR_X) * 2
 	local barW, barH = sh(pointer.BAR_W), sh(pointer.BAR_H)
-	local name = fit(font, nameOf(mate), barW)
-	local text = textObject(font, name)
-	local textH = font:getHeight()
 	local status, bleedFrac, out = bleedStatus(mate)
-	local statusFont = status and pointer.barFont(status)
-	local statusText = status and textObject(statusFont, status)
-	local statusH = status and statusFont:getHeight() + sh(2) or 0
+	local bleeding = status and not out
+	-- Bleeding out: no text ("BLEEDING OUT - 56 s" got cut off); the bar drains and a drop pulses where the gun was.
+	status = out and status or nil
+	local tex, iq, iw, ih = weaponIcon(mate.weapon)
+	local slotX = sh(pointer.BAR_X) + barW + sh(2) -- from the box's left edge
+	local slotW, slotH = frame.w - slotX - sh(pointer.ICON_EDGE), sh(pointer.ICON_H)
+	local k = tex and iw > 0 and ih > 0 and math.min(slotW / iw, slotH / ih)
+
+	k = k and (k >= 1 and math.floor(k) or k) -- whole-number upscales keep the pixel art sharp
+
+	local dropS = bleeding and math.min(slotW, slotH) * 0.4
+	local rowH = math.max(barH, k and ih * k or 0, dropS and dropS * 2 or 0)
+	local label = nameLabel(mate, innerW)
+	local textH = label.text:getHeight()
+	local statusText = status and textObject(pointer.barFont(status), status, innerW, pointer.STATUS_LINES)
+	local statusH = status and statusText:getHeight() + sh(2) or 0
 	-- Zombie maps: the score sits between the name and the HP bar, so the box grows by one line.
 	local zmod = G.ZOMBIES
 	local score = zmod and zmod.isMap and zmod.isMap() and zmod.scoreOf and tostring(zmod.scoreOf(mate))
-	local scoreFont = score and G.fonts.get(pointer.FONT)
-	local scoreObj = score and textObject(scoreFont, score)
-	local scoreH = score and scoreFont:getHeight() + sh(2) or 0
-	local innerW = math.max(barW, status and statusFont:getWidth(status) or 0, score and scoreFont:getWidth(score) or 0)
-	local boxW, boxH = innerW + pad * 2 + edge, pad + textH + sh(2) + scoreH + statusH + barH + pad
+	local scoreObj = score and textObject(G.fonts.get(pointer.FONT), score)
+	local scoreH = score and scoreObj:getHeight() + sh(2) or 0
+	local boxH = sh(pointer.BAR_Y) + textH + sh(2) + scoreH + statusH + rowH + sh(pointer.BAR_Y)
 	local bx, by = frame.x, below - sh(pointer.BAR_GAP) - boxH
-	local x, y = bx + edge + pad, by + pad
-	local frac = status and bleedFrac or math.max(0, math.min(1, (mate.health or 0) / math.max(1, mate.maxHealth or 1)))
-	local glow = status and not out and pulse(mate, bleedFrac) or 1
+	local x, y = bx + sh(pointer.BAR_X), by + sh(pointer.BAR_Y)
+	local frac = (bleeding or status) and bleedFrac or math.max(0, math.min(1, (mate.health or 0) / math.max(1, mate.maxHealth or 1)))
+	local glow = bleeding and pulse(mate, bleedFrac) or 1
 
 	-- box like the HUD panel, left edge in the teammate's pointer colour
 	g.setColorRaw(rgb(22, 22, 30, 235))
@@ -527,55 +797,61 @@ local function drawOneBar(mate, frame, below)
 	g.setColorRaw(colorOf(mate, 1))
 	g.rectangle("fill", bx, by, edge, boxH)
 
-	-- name (shadow + text)
-	g.setColorRaw(0, 0, 0, 0.8)
-	g.draw(text, math.floor(x + 1), math.floor(y + 1))
-
 	if mate.dead then
-		g.setColorRaw(0.6, 0.6, 0.6, 1)
+		drawShadowed(label.text, x, y, u, 0.6, 0.6, 0.6, 1)
 	else
-		g.setColorRaw(rgb(209, 198, 173))
+		drawShadowed(label.text, x, y, u, rgb(209, 198, 173))
 	end
 
-	g.draw(text, math.floor(x), math.floor(y))
-
-	local barY = y + textH + sh(2)
+	local rowY = y + textH + sh(2)
 
 	if score then
-		g.setColorRaw(0, 0, 0, 0.8)
-		g.draw(scoreObj, math.floor(x + 1), math.floor(barY + 1))
-		g.setColorRaw(0.9, 0.15, 0.12, 1)
-		g.draw(scoreObj, math.floor(x), math.floor(barY))
-		barY = barY + scoreH
+		drawShadowed(scoreObj, x, rowY, u, 0.9, 0.15, 0.12, 1)
+		rowY = rowY + scoreH
 	end
 
 	if status then
-		g.setColorRaw(0, 0, 0, 0.8)
-		g.draw(statusText, math.floor(x + 1), math.floor(barY + 1))
-
 		if out then
-			g.setColorRaw(0.6, 0.6, 0.6, 1)
+			drawShadowed(statusText, x, rowY, u, 0.6, 0.6, 0.6, 1)
 		else
-			g.setColorRaw(0.8 + 0.2 * glow, 0.13 + 0.25 * glow, 0.13 + 0.25 * glow, 1)
+			drawShadowed(statusText, x, rowY, u, 0.8 + 0.2 * glow, 0.13 + 0.25 * glow, 0.13 + 0.25 * glow, 1)
 		end
 
-		g.draw(statusText, math.floor(x), math.floor(barY))
-		barY = barY + statusH
+		rowY = rowY + statusH
 	end
 
-	-- health bar (hud_health.lua colours); bleeding out: the same bar drains with the budget and pulses
-	g.setColorRaw(rgb(0, 0, 0, 150))
+	-- health bar: the HUD's sprite cut to the fraction on the real HUD's dark grey track (no border: Tim);
+	-- bleeding out, the same bar drains with the budget and pulses
+	local barY = math.floor(rowY + (rowH - barH) / 2)
+	local s, quad = healthSprite()
+	local v = 0.45 + 0.55 * glow
+
+	g.setColorRaw(rgb(41, 43, 53)) -- #292b35, the real HUD's track
 	g.rectangle("fill", x, barY, barW, barH)
-	g.setColorRaw((0.45 + 0.55 * glow) * 0.8, (0.45 + 0.55 * glow) * 0.125, (0.45 + 0.55 * glow) * 0.125, 1)
-	g.rectangle("fill", x, barY, barW * frac, barH)
 
-	if out then
-		g.setColorRaw(0.5, 0.5, 0.5, 1)
-	else
-		g.setColorRaw(rgb(209, 198, 173))
+	if frac > 0 then
+		if s then
+			quad:setViewport(s.x, s.y, s.w * frac, s.h, s.imgW, s.imgH)
+			g.setColorRaw(v, v, v, 1)
+			g.draw(s.texture, quad, x, barY, 0, barW / s.w, barH / s.h)
+		else
+			g.setColorRaw(v * 0.8, v * 0.125, v * 0.125, 1)
+			g.rectangle("fill", x, barY, barW * frac, barH)
+		end
 	end
 
-	g.rectangle("line", x - 0.5, barY - 0.5, barW + 1, barH + 1)
+	-- right of the bar: a pulsing drop while bleeding out, else the gun in hand
+	if bleeding then
+		pointer.drawDrop(bx + slotX + slotW / 2, rowY + rowH / 2, dropS, glow)
+	elseif k then
+		if mate.dead then
+			g.setColorRaw(0.5, 0.5, 0.5, 0.8)
+		else
+			g.setColorRaw(1, 1, 1, 1)
+		end
+
+		g.draw(tex, iq, math.floor(bx + slotX + (slotW - iw * k) / 2), math.floor(rowY + (rowH - ih * k) / 2), 0, k, k)
+	end
 
 	return by
 end
@@ -632,19 +908,48 @@ function pointer.drawOwnStatus()
 		end
 	end
 
+	-- Down: what to do about it (nothing showed it, the downed player didn't know a teammate can revive them).
+	if status and not out then
+		local by
+
+		for reviver, r in pairs(COOP.revive.active or {}) do
+			if r.target == me then
+				local n = COOP.players.api.netId(reviver)
+
+				by = n and COOP.net.session.playerName(n)
+			end
+		end
+
+		line(small, by and COOP.T("%s is reviving you", by) or COOP.T("A teammate can revive you - hold on"), 0.82, 0.78, 0.68)
+	end
+
 	-- Spectating (coop/spectate.lua): whom, and how to switch - only when there is someone to switch to.
 	if watching then
 		line(font, COOP.T("Spectating %s", watching), 0.82, 0.78, 0.68)
 	end
 
 	if tip then
-		line(small, COOP.T("[Left click] next player"), 0.6, 0.6, 0.6)
+		line(small, COOP.T("[%s] next player", pointer.nextKeyName()), 0.6, 0.6, 0.6)
 	end
+end
+
+-- Any mouse button moves on (coop/players.lua hooks handleMouseClick), so the tip names the Shoot key when that's
+-- a mouse button (the one a player naturally clicks), else the left button. Names come from the game ("LMB", in
+-- its language).
+function pointer.nextKeyName()
+	local ok, name = pcall(function()
+		local key = keyBinding:getCommandKey(keyBinding.COMMANDS.FIRE, true)
+
+		return keyBinding:getShortKeyDisplay(type(key) == "number" and key or keyBinding.MOUSE_KEYS.LEFT)
+	end)
+
+	return ok and name or "LMB"
 end
 
 -- Lives left (host rule, not infinite): one line at the bottom right, "3 lives remaining".
 function pointer.livesText(left)
-	if not left then
+	-- "Dead = dead": no counter at all (a red "No lives left" from the first second read like a failure).
+	if not left or (COOP.rules and COOP.rules.lives == 0) then
 		return nil
 	end
 
@@ -681,7 +986,11 @@ function pointer.drawLives()
 end
 
 function pointer.drawBar()
-	if not shouldDraw() or not COOP.net.session.role then
+	local session = COOP.net.session
+	-- A host alone still sees join requests (the boxes otherwise need a teammate).
+	local requests = session.isHost() and type(session.pending) == "table" and #session.pending > 0
+
+	if not shouldDraw(requests and 1 or 2) or not session.role then
 		return
 	end
 
@@ -703,4 +1012,22 @@ function pointer.drawBar()
 			below = drawOneBar(mate, frame, below)
 		end
 	end
+
+	if requests then
+		for _, entry in ipairs(session.pending) do
+			below = drawJoinRequest(entry, frame, below)
+		end
+	end
 end
+
+events:addFunctionReceiver({}, function()
+	pointer.resetLoadingGate()
+end, game.EVENTS.MAP_LOADED)
+
+events:addFunctionReceiver({}, function()
+	pointer.resetLoadingGate()
+end, game.EVENTS.FINISHED_LOAD)
+
+events:addFunctionReceiver({}, function()
+	pointer.resetLoadingGate()
+end, game.EVENTS.RESET_STARTED)

@@ -35,13 +35,13 @@ def load():
     return S
 
 
-def read_all(S, secs=2.0):
+def read_all(S, secs=2.0, ch=0):
     out, end = [], time.time() + secs
     size, got, sender = c_uint32(), c_uint32(), c_uint64()
     while time.time() < end:
-        while S.SteamAPI_ISteamNetworking_IsP2PPacketAvailable(None, byref(size), 0):
+        while S.SteamAPI_ISteamNetworking_IsP2PPacketAvailable(None, byref(size), ch):
             buf = ctypes.create_string_buffer(size.value)
-            assert S.SteamAPI_ISteamNetworking_ReadP2PPacket(None, buf, size.value, byref(got), byref(sender), 0)
+            assert S.SteamAPI_ISteamNetworking_ReadP2PPacket(None, buf, size.value, byref(got), byref(sender), ch)
             out.append((sender.value, buf.raw[:got.value]))
         time.sleep(0.02)
     return out
@@ -66,6 +66,8 @@ def host():
     assert b"early-unrel" not in datas, "unreliable before the session was dropped"
     assert any(len(d) == 300000 for d in datas), "300 KB reliable arrived whole"
     assert b"late-unrel" in datas, "unreliable after accept arrives"
+    assert b"bulk" not in datas and b"after-bulk" in datas, "channel 1 packets stay off channel 0"
+    assert [d for _, d in read_all(S, 0.5, ch=1)] == [b"bulk"], "channel 1 has its own queue"
     assert S.SteamAPI_ISteamNetworking_GetP2PSessionState(None, JOINER, byref(st)) and st.active == 1
     assert not S.SteamAPI_ISteamNetworking_SendP2PPacket(None, JOINER, b"x" * 2000, 2000, 1, 0), "big unreliable refused"
     assert S.SteamAPI_ISteamNetworking_SendP2PPacket(None, JOINER, b"ack", 3, 2, 0)
@@ -81,6 +83,8 @@ def joiner():
     send(None, HOST, b"early-unrel", 11, 1, 0)
     big = b"b" * 300000
     assert send(None, HOST, big, len(big), 2, 0)
+    assert send(None, HOST, b"bulk", 4, 2, 1)
+    assert send(None, HOST, b"after-bulk", 10, 2, 0)
     time.sleep(1.5)  # host has accepted by now
     assert send(None, HOST, b"late-unrel", 10, 1, 0)
     got = read_all(S, 3.0)

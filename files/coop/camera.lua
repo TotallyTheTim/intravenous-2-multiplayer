@@ -122,9 +122,10 @@ do
 		-- swap, so the caller is tagged with its actor and only this screen's player gets through.
 		local ventActor = nil -- actor whose vent code is running
 
-		local function tag(mod, name, actorOf)
-			local ok, tbl = pcall(G.require, mod)
-			local orig = ok and type(tbl) == "table" and tbl[name]
+		-- The classes come from the registries: require() of these files returns true, not the class, so these
+		-- tags were never on until 0.5.9.
+		local function tag(tbl, name, actorOf)
+			local orig = tbl and tbl[name]
 
 			if orig then
 				tbl[name] = function(self, ...)
@@ -147,12 +148,14 @@ do
 			return self.actor
 		end
 
-		tag("game/player/states/player_vent", "setVent", stateActor)
-		tag("game/player/states/player_vent", "onLeave", stateActor)
-		tag("game/player/states/player_dead_vent", "setVent", stateActor)
-		tag("game/player/states/player_dead_vent", "onLeave", stateActor)
-		tag("game/player/states/player_vent_exit", "setExitVentObject", stateActor)
-		tag("game/objects/vent_entry_point", "getInside", function(_, by)
+		local states = G.npcStates.registeredByID
+
+		tag(states.player_vent, "setVent", stateActor)
+		tag(states.player_vent, "onLeave", stateActor)
+		tag(states.player_dead_vent, "setVent", stateActor)
+		tag(states.player_dead_vent, "onLeave", stateActor)
+		tag(states.player_vent_exit, "setExitVentObject", stateActor)
+		tag(G.objects.registeredByID.vent_entry, "getInside", function(_, by)
 			return by
 		end)
 
@@ -184,13 +187,16 @@ do
 
 		for _, mod in ipairs({ "game/player/player_weapon_selection_fade_out_state", "game/player/player_ammo_selection_state",
 			"game/player/use_nvg_state", "game/player/player_flashbanged_effect", "game/player/player_hurt_effect_state",
-			"game/player/radio_chatter_state", "game/player/player_slomo" }) do
+			"game/player/radio_chatter_state" }) do
 			local ok, state = pcall(G.require, mod)
 
 			if ok and type(state) == "table" then
 				shared[state] = true
 			end
 		end
+
+		-- player_slomo returns nothing from require; it is playerActor.sloMo.
+		shared[G.playerActor.sloMo] = true
 
 		local gss = G.gameStateService
 		local origAdd = gss.addState
@@ -295,6 +301,22 @@ do
 			end
 
 			return origEvent(self, event, p, ...)
+		end
+	end
+
+	-- A killed ammo panel (the old level's HUD) still got setWeapon after a map change: kill() clears nameTextStruct
+	-- and setupNameText indexed it, so leaving the loading screen errored and the host stayed on it, its joiners on
+	-- "waiting for the host to continue" (after a PVP match, 2026-10-26). A killed panel has nothing to show.
+	local ammo = COOP.native.G.gui.getClassTable("HUDAmmoDisplay")
+	local origSetWeapon = ammo and ammo.setWeapon
+
+	if origSetWeapon then
+		ammo.setWeapon = function(self, ...)
+			if not self.nameTextStruct then
+				return
+			end
+
+			return origSetWeapon(self, ...)
 		end
 	end
 end

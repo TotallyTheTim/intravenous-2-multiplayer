@@ -184,8 +184,9 @@ function rv.onDown(p)
 
 	if left <= 0 then
 		rv.me.out = true
-		COOP.notify(COOP.T("%s is out of lives", nameOf(p)), 4)
+		COOP.notify(COOP.T("You are out of lives"), 4)
 		COOP.log.info("down with no lives left")
+		COOP.net.players.deathDrop(p)
 	else
 		rv.me.used = (rv.me.used or 0) + 1
 	end
@@ -213,7 +214,7 @@ local function canRevive(body, reviver)
 end
 
 local function done(ok, target)
-	COOP.notify(ok and COOP.T("Revived %s", nameOf(target)) or "Revive interrupted", 3)
+	COOP.notify(ok and COOP.T("Revived %s", nameOf(target)) or COOP.T("Revive interrupted - stay close to them"), 3)
 end
 
 -- Bleed state ----------------------------------------------------------------------------------------------
@@ -234,6 +235,15 @@ session.on("bleed", function(msg)
 
 	for n, v in pairs(msg.s) do
 		if n ~= session.myId() then
+			-- Everyone hears it, not just the player it happened to.
+			local old, name = rv.view[n] or {}, session.playerName(n) or COOP.T("A teammate")
+
+			if v.o and not old.o then
+				COOP.notify(COOP.T("%s is out", name), 4)
+			elseif v.d and not old.d then
+				COOP.notify(COOP.T("%s is down", name), 4)
+			end
+
 			rv.view[n] = v
 
 			-- A body that just bled out stops offering Revive here too.
@@ -312,6 +322,7 @@ local function finish(reviver, ok)
 			COOP.log.info(string.format("revive health: %d, regenerating %d (bleed left %d%%)", start, regen, bleedLeft * 100))
 		end)
 		COOP.net.players.sendHP() -- the copies get up now, not at the next health tick
+		COOP.notify(COOP.T("%s revived you", nameOf(reviver)), 3)
 	end
 
 	session.send({ t = "revend", ok = ok, to = P.api.netId(reviver), tn = session.myId() }, true)
@@ -442,8 +453,9 @@ local function bleed(realDt)
 		if (rv.me.left or 1) <= 0 then
 			rv.me.out = true
 			rv.setBody(p, false)
-			COOP.notify(COOP.T("%s bled out", nameOf(p)), 4)
+			COOP.notify(COOP.T("You bled out"), 4)
 			COOP.log.info("bled out")
+			COOP.net.players.deathDrop(p)
 			sendBleed(true)
 		end
 	end

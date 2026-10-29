@@ -183,6 +183,15 @@ local function enterGameOver()
 	p:setState(st)
 	p.inputState = true
 	p:setInputState(true)
+
+	-- The game's own "MISSION FAILURE / [R] Reset" comes from onGameOver, which this path skips: the one player who
+	-- can restart wasn't told how. Not in PVP: rounds restart by themselves.
+	local pvpG = COOP.native.G.PVP
+
+	if session.isHost() and p.createGameOverIndicator and not (pvpG and pvpG.match) then
+		COOP.log.guard("game over indicator", p.createGameOverIndicator, p)
+	end
+
 	COOP.log.info("team wipe: game over (R restarts)")
 end
 

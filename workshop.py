@@ -37,7 +37,8 @@ for extra in ("metadata", "README.md"):
     shutil.copy2(local_build / extra, content / extra)
 meta = json.loads((root / "metadata").read_text(encoding="utf-8"))
 upload = "--upload" in sys.argv
-note = next((a for a in sys.argv[1:] if a != "--upload"), "")
+describe = "--describe" in sys.argv  # push workshop_description.txt only: no new content, no change note
+note = next((a for a in sys.argv[1:] if not a.startswith("--")), "")
 # The VDF writer doesn't escape: a double quote in the note broke SteamCMD's parse (failed upload, 2026-10-07).
 note = note.replace('"', "'")
 
@@ -53,8 +54,12 @@ fields = {
     "title": meta["title"],
     "changenote": note,
 }
-# Description only on the first upload so edits made on the Workshop page aren't overwritten.
-if fields["publishedfileid"] == "0":
+# Description only on the first upload (or --describe) so edits made on the Workshop page aren't overwritten.
+if describe:
+    for k in ("contentfolder", "previewfile", "changenote"):
+        del fields[k]
+    fields["description"] = (root / "workshop_description.txt").read_text(encoding="utf-8").replace('"', "'")
+elif fields["publishedfileid"] == "0":
     fields["description"] = meta["description"]
 vdf = root / "dist" / "workshop_item.vdf"
 vdf.write_text('"workshopitem"\n{\n' + "".join(f"\t{q(k)} {q(v)}\n" for k, v in fields.items()) + "}\n", encoding="utf-8")

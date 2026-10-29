@@ -3,10 +3,11 @@
 -- here and shares state through the COOP global (mod files share one env table).
 
 COOP = {
-	VERSION = "0.5.6",
+	VERSION = "0.5.40",
 	WORKSHOP_ID = "3814521793",
 	DEBUG = true, -- test build: agent bridge, overlay, F6/F7/F11 helpers, localhost menu (package.py sets false)
 	NET_LOG = true, -- desync state log (coop_sync_states_p<n>.txt) + handshake TRACE lines
+	PS_RATE = 12, -- player position updates per second; read at every send, other mods may change it (PVP: 60)
 	players = {},      -- slot -> playerActor; slot 1 is always the game's own player
 	sources = {},      -- slot -> input source
 	net = {},
@@ -105,9 +106,9 @@ do
 end
 
 for _, module in ipairs({ "coop/log", "coop/i18n", "coop/context", "coop/input", "coop/players", "coop/ai", "coop/camera",
-	"coop/debug", "coop/net/steam", "coop/net/transport", "coop/net/session", "coop/net/own", "coop/net/snapshot",
-	"coop/net/sync_players", "coop/net/sync_npcs", "coop/net/sync_world", "coop/net/hits", "coop/net/sync_dialogue", "coop/net/sync_log", "coop/revive", "coop/spectate",
-	"coop/pointer", "coop/menu", "coop/agent" }) do
+	"coop/debug", "coop/net/steam", "coop/net/lobby", "coop/net/transport", "coop/net/session", "coop/net/own", "coop/net/snapshot",
+	"coop/net/sync_players", "coop/net/sync_npcs", "coop/net/sync_world", "coop/net/sync_throw", "coop/net/hits", "coop/net/sync_dialogue", "coop/net/sync_log", "coop/revive", "coop/spectate",
+	"coop/pointer", "coop/gear", "coop/menu", "coop/menu_mp", "coop/menu_browser", "coop/agent" }) do
 	COOP.boot("loading " .. module)
 	require(module)
 end

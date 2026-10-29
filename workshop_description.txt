@@ -1,93 +1,63 @@
 [h1]4 Player Online Co-op[/h1]
 
-Play the Intravenous 2 campaign online with up to 3 Steam friends. One player hosts and plays as usual, and friends join the host's game as extra players, even in the middle of a level.
+Play the Intravenous 2 campaign online with up to 3 other players. One player hosts and plays as usual, the others join, even in the middle of a level.
 
-[quote][b]⚠ Work in progress![/b]
-This mod is [b]not bug free[/b]. Desyncs, odd AI behaviour and the occasional crash can happen. Every bug report helps a lot and is [b]highly appreciated[/b]: see [i]Reporting bugs[/i] below.
-
-Press [b]F8[/b] to show or hide the debug overlay in the top left.[/quote]
+[quote][b]⚠ Work in progress![/b] Desyncs, odd AI behaviour and the occasional crash can happen. Every bug report helps a lot: see [i]Reporting bugs[/i] below. [b]F8[/b] opens the debug view (anywhere, menus included).[/quote]
 
 [h2]Features[/h2]
 [list]
-[*][b]Up to 4 players[/b] online over Steam (the host plus 3 friends).
-[*][b]Full campaign[/b]: play any level together. Joiners load straight into the host's game, even mid-level, and everyone loads saves, restarts and quickloads at the same time.
-[*][b]Host settings[/b]: max players, friendly fire, player outlines and lives per player (Infinite, 5, 3, 1 or none). They can be changed while hosting, and joiners see them live.
-[*][b]Revive and bleed-out[/b]: when you go down, a teammate can revive you with E. Every player has 60 seconds of bleed-out time per level, and once it runs out you stay down until the next level. Revive health depends on the difficulty.
-[*][b]Lives[/b]: if the host limits lives, each down uses one, and "N lives remaining" shows in the bottom right.
-[*][b]Spectate while down[/b]: the camera follows a teammate (left click switches to the next one). It goes back to your body as soon as someone starts reviving you.
-[*][b]Shared cutscenes[/b]: everyone is brought to the scene and sees the same dialogue. The host makes the choices and can skip for everyone.
-[*][b]Your own loadout[/b]: every player picks their own gear. Players who join later get the loadout screen too.
-[*][b]Saves include everyone[/b]: the host's saves remember each player's position, health, loadout and keys. Rejoining puts you back where you left off.
-[*][b]Shared keys[/b]: a key one player picks up opens doors for the whole team.
-[*][b]Synced world[/b]: enemies, alertness, deaths, corpses, civilians, doors (open, lockpick, push, bash, shoot the lock), closets, vents, lamps, breaker boxes, cameras and dropped weapons.
-[*][b]Teammate HUD[/b]: a coloured outline around every player (visible through walls), an arrow to teammates who are off screen, and a name and health bar for each teammate.
-[*][b]Name and colour[/b]: choose your own with sliders, a hex code, Random, or Auto by slot.
-[*][b]Positional sounds[/b]: you hear teammates where they are.
-[*][b]Version check[/b]: a mismatched mod version is refused instead of breaking your game.
+[*][b]Up to 4 players[/b], the full campaign, joining mid-level. Saves, restarts and quickloads load for everyone at once.
+[*][b]Three ways to join[/b]: Steam [b]Join Game[/b] or invite, an [b]invite code[/b] from the host (works for non-friends and with Steam on Invisible), or the [b]public game list[/b].
+[*][b]Join requests and kick[/b]: players without a code or invite ask first. The host accepts, denies or kicks in the Multiplayer screen or, during a level, in the pause menu's [b]Players[/b] window.
+[*][b]Host settings[/b]: max players, friendly fire, outlines and lives (Infinite, 5, 3, 1 or none).
+[*][b]Revive and bleed-out[/b]: a teammate revives you with E. 60 seconds of bleed-out per level. While down you spectate a teammate (left click switches).
+[*][b]Dropped gear[/b]: a player who dies for good drops their gun (with ammo and attachments) and spare ammo.
+[*][b]Shared cutscenes[/b]: the host makes the choices and leads. Everyone picks their own loadout, also when joining later.
+[*][b]Day or night[/b]: on levels with a time of entry, the host picks it for everyone.
+[*][b]Saves include everyone[/b]: position, health, loadout and keys. Rejoining puts you back where you were. Keys are shared.
+[*][b]Synced world[/b]: enemies, alertness, corpses, civilians, doors, closets, vents, lamps, breaker boxes, cameras, dropped weapons, knives, grenades and fire.
+[*][b]Teammate HUD[/b]: outlines (through walls), arrows to off-screen teammates, and a box per teammate with name, health and gun.
+[*][b]Team messages[/b]: who went down, bled out, got revived, reached the exit or picked up a key.
+[*][b]Clear waiting[/b]: "Waiting for Salim: picking a loadout". Everyone pauses briefly while a joiner's world syncs.
+[*][b]Name and colour[/b] of your choice, and a [b]version check[/b] that refuses mismatched mods with a clear message.
 [/list]
 
 [h2]How to play[/h2]
-[b]Everyone:[/b] subscribe to this mod and start the game. The main menu now has a [b]Multiplayer[/b] button, where you can set your name and colour.
+Everyone subscribes and starts the game. The main menu now has a [b]Multiplayer[/b] button (set your name and colour there).
 
-[b]Host[/b]
-[olist]
-[*]Multiplayer > [b]Host game[/b].
-[*]Optional: [b]Host settings[/b] for max players, friendly fire, outlines and lives.
-[*]Optional: [b]Invite friends[/b] opens the Steam overlay so you can message them.
-[*]Load a level as usual (Continue, Savefiles, ...). Everyone in the lobby loads in with you.
-[/olist]
+[b]Host:[/b] Multiplayer > [b]Host for friends[/b] (or [b]Host public game[/b]). Optionally change [b]Host settings[/b], then [b]Invite friend[/b] or [b]Copy invite code[/b] and send it. Load a level as usual; the lobby loads in with you.
 
-[b]Joining a friend[/b]
-[olist]
-[*]Make sure your friend is hosting.
-[*]Multiplayer > [b]Join friend[/b], or use [b]Join Game[/b] from the Steam friends list or an invite.
-[*]Pick the host from the list. Not there? Press [b]Refresh[/b] and check the Steam caveat below.
-[*]If the host is already in a level, you load straight in. Otherwise you wait in the lobby until they start.
-[/olist]
+[b]Join:[/b] Multiplayer > [b]Join game[/b] > [b]Join friend[/b], [b]Join with copied code[/b] or [b]Browse games[/b]. With a code or invite you join right away, otherwise the host gets a request.
 
-[b]Leaving:[/b] Multiplayer > Leave session. If the host quits, everyone returns to the main menu.
+[b]Leave:[/b] Multiplayer > Leave session. If the host quits, everyone returns to the main menu.
 
 [h2]Good to know[/h2]
 [list]
-[*]The [b]host's game is the real one[/b]: enemies, damage, saving and level changes follow the host.
-[*]Only the host can save, restart (R), quickload (F9) or go to the next level. Everyone else follows automatically.
-[*]If everyone is down, the host presses R (or F9 for the last quicksave), and the whole team comes back.
-[*]Slo-mo is turned off in online co-op, because it would slow down every player's game at once.
-[*]Friendly fire is paused during cutscenes, loading and loadout picking, and for 5 seconds afterwards.
+[*]Only the host saves, restarts (R), quickloads (F9) or changes level; everyone follows. If everyone is down, the host presses R.
+[*]Slo-mo is off online (it would slow everyone down).
+[*]Saves made with other gear mods still load; unknown gear is left out of the loadout.
 [/list]
+
+[h2]PVP[/h2]
+The separate [url=https://steamcommunity.com/sharedfiles/filedetails/?id=3827905708][b]PVP[/b] mod[/url] adds deathmatch rounds on campaign and custom maps, with a shop, kill feed and options like Fog of War. It needs this mod.
 
 [h2]Caveats[/h2]
 [list]
-[*][b]No support for other mods (yet).[/b] Other mods are not synced and may break co-op. Play with only this mod enabled.
-[*][b]Steam must show you as online and in-game.[/b] The Join list only shows friends whose Steam status is Online (not Invisible or Offline) and who show as "In-Game: Intravenous 2". You may have to change your Steam status or privacy settings.
-[*][b]Everyone needs the same mod version.[/b] After an update, restart the game.
-[*]Progress is saved on the host's save only.
-[*]Gamepad players can't switch spectate target yet.
-[*]Tested on game version 1.4.12HF3. Other versions may not work.
+[*][b]Other mods are not supported yet[/b] and may break co-op or slow things down. Play with only this mod (and PVP).
+[*][b]Join friend[/b] only lists friends shown as online and in Intravenous 2. Hidden? Use an invite code.
+[*]Everyone needs the same mod version. After an update, restart the game.
+[*]Progress is saved on the host's save only. A slow PC makes nearby enemies less smooth for everyone.
+[*]Tested on game version 1.4.12HF3.
 [/list]
 
 [quote]
 [h2]AI Disclaimer[/h2]
-[i]Most of this mod's code was written with Claude, an AI model made by Anthropic. I'm a software developer, and I'm using this project to see what AI-assisted development can do. I know not everyone is comfortable with that, and I respect it. I'd rather tell you up front so you can decide for yourself.[/i]
-
-[b]What AI was used for:[/b]
+[i]Most of this mod's code was written with Claude, an AI model made by Anthropic. I'm a software developer using this project to see what AI-assisted development can do. Not everyone is comfortable with that, and I respect it, so I'm telling you up front.[/i]
 [list]
-[*]Writing most of the code. I wrote about 200 lines myself, and Claude wrote the rest under my direction.
-[/list]
-
-[b]What AI was [u]not[/u] used for:[/b]
-[list]
-[*]No art, textures, models, sounds, music or voices were made with AI. Everything you see and hear comes from the original game.
-[*]No AI runs while you play. The mod doesn't connect to any AI service.
-[*]Testing, design decisions and replies to bug reports are all done by me.
+[*][b]Used for:[/b] writing most of the code (I wrote about 200 lines myself, Claude the rest under my direction).
+[*][b]Not used for:[/b] art, sounds, music or voices (all from the original game). No AI runs while you play. Testing, design and bug report replies are done by me.
 [/list]
 [/quote]
 
 [h2]Reporting bugs[/h2]
-[b]Please post bugs and crashes in the [url=https://steamcommunity.com/workshop/filedetails/discussion/3814521793/583936001036292600/]Bug Reports thread[/url][/b]. Comments are limited to 1000 characters, which is too short for logs. The thread has a template and explains where to find your crash log and co-op log.
-
-Quick notes and feedback in the comments are welcome too!
-
-[h2]Credits[/h2]
-Mod by TotallyTheTim.
-Intravenous 2 by Ivan Kotomin / Hyperstrange. This mod contains no game files.
+Please post bugs and crashes in the [url=https://steamcommunity.com/workshop/filedetails/discussion/3814521793/583936001036292600/]Bug Reports thread[/url] (comments are too short for logs). It has a template and explains where to find your crash log, [b]coop_log.txt[/b] and [b]coop_sync_states_p*.txt[/b]. Quick feedback in the comments is welcome too!

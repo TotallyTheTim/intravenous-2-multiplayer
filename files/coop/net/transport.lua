@@ -7,7 +7,12 @@
 local transport = {
 	PORT = 27961,
 	MAX_PEERS = 8, -- enet slots; the session enforces its own max players
-	CHANNELS = 2, -- enet: 0 reliable ordered (events, snapshots), 1 unreliable (state streams)
+	lobbyAccepted = {}, -- host: SteamID keys let in through public lobby membership (transport hostAccept)
+	-- enet: 0 reliable ordered (all gameplay events), 1 unreliable (state streams), 2 reliable bulk (world copies).
+	-- Bulk has its own channel so a big transfer never holds gameplay back; gameplay itself stays on one channel
+	-- because handlers rely on the order across message types. Steam: bulk is P2P channel 1 (steam.lua).
+	CHANNELS = 3,
+	BULK_CHANNEL = 2,
 	-- Loading a level blocks the game loop (and the socket) for seconds, once 26 s for a joiner (dropped at a
 	-- 20 s minimum). A dead peer is now noticed after up to a minute; leaving sends its own message anyway.
 	TIMEOUT_MIN_MS = 60000,
@@ -17,6 +22,9 @@ local transport = {
 	STEAM_ACCEPT_EVERY = 1,
 	STEAM_PING_EVERY = 2,
 	STEAM_JOIN_GIVE_UP = 30, -- s of _syn without an _ack
+	STRANGER_HELLO_SECS = 8, -- s a non-friend's session may stay open without a valid hello
+	STRANGER_BAN_SECS = 60, -- s a non-friend that never said hello is ignored
+	MAX_STRANGERS = 4, -- non-friend sessions waiting for their hello at once
 }
 COOP.net.transport = transport
 
@@ -75,11 +83,15 @@ function E.drop(key)
 	end
 end
 
-function E.send(data, reliable, key)
+function E.send(data, reliable, key, bulk)
 	local peer = E.peers[key]
 
 	if peer then
-		peer:send(data, reliable and 0 or 1, reliable and "reliable" or "unsequenced")
+		if bulk then
+			peer:send(data, transport.BULK_CHANNEL, "reliable")
+		else
+			peer:send(data, reliable and 0 or 1, reliable and "reliable" or "unsequenced")
+		end
 	end
 end
 
@@ -137,7 +149,7 @@ local St = { peers = {} }
 -- packet both ways plus the Steam session state every 3 s. Game data is only counted.
 transport.TRACE_SECS = 120
 transport.traceUntil = 0
-local TRACED = { hello = true, welcome = true, roster = true, reject = true, ident = true }
+local TRACED = { hello = true, welcome = true, roster = true, reject = true, ident = true, wait = true }
 
 function transport.tracing()
 	return COOP.NET_LOG and love.timer.getTime() < (transport.traceUntil or 0)
@@ -152,14 +164,14 @@ end
 if steam and steam.available and bitser then
 	local origSend, origRead = steam.send, steam.read
 
-	steam.send = function(id, data, reliable)
-		local ok = origSend(id, data, reliable)
+	steam.send = function(id, data, reliable, channel)
+		local ok = origSend(id, data, reliable, channel)
 
 		if transport.tracing() then
 			local t = packetType(data)
 
 			if t:sub(1, 1) == "_" or TRACED[t] then
-				COOP.log.info(string.format("TRACE out %s -> %s %s %dB ok=%s", t, steam.friendName(id), reliable and "rel" or "unrel", #data, tostring(ok)))
+				COOP.log.info(string.format("TRACE out %s -> %s %s ch%d %dB ok=%s", t, steam.friendName(id), reliable and "rel" or "unrel", channel or 0, #data, tostring(ok)))
 			else
 				transport.traceOut = (transport.traceOut or 0) + 1
 			end
@@ -169,7 +181,7 @@ if steam and steam.available and bitser then
 	end
 
 	steam.read = function()
-		local data, sender = origRead()
+		local data, sender, channel = origRead()
 
 		if data and transport.tracing() then
 			local t = packetType(data)
@@ -181,7 +193,7 @@ if steam and steam.available and bitser then
 			end
 		end
 
-		return data, sender
+		return data, sender, channel
 	end
 
 	local origAccept = steam.accept
@@ -209,6 +221,7 @@ end
 function St.listen()
 	St.role, St.peers = "host", {}
 	St.acceptTimer = 0
+	St.strangers, St.strangerBan = {}, {}
 	transport.traceUntil = love.timer.getTime() + transport.TRACE_SECS
 
 	return true
@@ -235,10 +248,15 @@ function St.close()
 	end
 
 	St.peers, St.target, St.role = {}, nil, nil
+	St.strangers, St.strangerBan = {}, {}
 end
 
 function St.drop(key)
 	local peer = St.peers[key]
+
+	if St.strangers then
+		St.strangers[key] = nil
+	end
 
 	if peer then
 		pcall(stSend, peer, "_bye", true)
@@ -246,11 +264,11 @@ function St.drop(key)
 	end
 end
 
-function St.send(data, reliable, key)
+function St.send(data, reliable, key, bulk)
 	local peer = St.peers[key]
 
 	if peer then
-		steam.send(peer.id, data, reliable)
+		steam.send(peer.id, data, reliable or bulk, bulk and 1 or 0)
 	end
 end
 
@@ -258,6 +276,38 @@ function St.rtt(key)
 	local peer = St.peers[key]
 
 	return peer and peer.rttMs
+end
+
+-- Non-friends accepted like friends, without the stranger limits. The one place for more sources:
+-- the public lobby goes here (return COOP.net.lobby and COOP.net.lobby.isMember(key)).
+local function trustedStranger(key)
+	return COOP.net.lobby ~= nil and COOP.net.lobby.isMember(key)
+end
+
+local function strangerCount()
+	local c = 0
+
+	for _ in pairs(St.strangers) do
+		c = c + 1
+	end
+
+	return c
+end
+
+-- Host: strangers whose hello never came: close their session (a connected one leaves through onDisconnect).
+local function expireStrangers(now, onDisconnect)
+	for key, s in pairs(St.strangers) do
+		if now > s.deadline then
+			St.strangers[key], St.strangerBan[key] = nil, now + transport.STRANGER_BAN_SECS
+			COOP.log.info("steam: no hello from non-friend " .. key .. ", closing")
+			steam.close(s.id)
+
+			if St.peers[key] then
+				St.peers[key] = nil
+				onDisconnect(key)
+			end
+		end
+	end
 end
 
 local function hostAccept(dt)
@@ -278,10 +328,38 @@ local function hostAccept(dt)
 		inGame[f.key] = true
 	end
 
+	local friendKeys = {}
+
 	for _, id in ipairs(steam.allFriends()) do
+		friendKeys[steam.key(id)] = true
+
 		if inGame[steam.key(id)] or steam.sessionPending(id) then
 			steam.accept(id)
 			pending[#pending + 1] = steam.friendName(id)
+		end
+	end
+
+	-- Non-friends (P2PSessionRequest, steam.lua): someone with the invite code. Accepted as strangers: at most
+	-- MAX_STRANGERS at once, closed unless a valid hello arrives within STRANGER_HELLO_SECS (transport.vouch),
+	-- and one that timed out is ignored for STRANGER_BAN_SECS.
+	local now = love.timer.getTime()
+
+	for _, id in ipairs(steam.takeSessionRequests and steam.takeSessionRequests() or {}) do
+		local key = steam.key(id)
+
+		if friendKeys[key] or St.peers[key] or St.strangers[key] or (St.strangerBan[key] or 0) > now then
+			-- the friend path above, an open connection, or a stranger already on the clock
+		elseif trustedStranger(key) then
+			steam.accept(id)
+
+			if not transport.lobbyAccepted[key] then
+				transport.lobbyAccepted[key] = true -- which way they came in (logs, browse_test.py)
+				COOP.log.info("steam: lobby member " .. key .. " accepted")
+			end
+		elseif strangerCount() < transport.MAX_STRANGERS then
+			St.strangers[key] = { id = id, deadline = now + transport.STRANGER_HELLO_SECS }
+			steam.accept(id)
+			COOP.log.info("steam: session request from non-friend " .. key .. ", waiting for its hello")
 		end
 	end
 
@@ -330,6 +408,7 @@ function St.poll(onData, onConnect, onDisconnect)
 
 	if St.role == "host" then
 		hostAccept(dt)
+		expireStrangers(now, onDisconnect)
 	elseif St.role == "client" and not St.peers.host then
 		if not clientSyn(dt, now, onDisconnect) then
 			return
@@ -488,43 +567,60 @@ function transport.drop(key)
 	end
 end
 
+-- Host: a peer's hello was valid (right version): a non-friend's session stops being on the clock.
+function transport.vouch(key)
+	if backend == St and St.strangers then
+		St.strangers[key] = nil
+	end
+end
+
+-- Host: is this peer still connected (a joiner waiting for approval may have given up)?
+function transport.connected(key)
+	return backend ~= nil and backend.peers[key] ~= nil
+end
+
 -- to: a peer key, or nil for every peer.
 -- Simulated bad network, test builds only (two copies on one PC have ~10 ms): every outgoing packet waits
 -- COOP.netSim.delay seconds plus up to .jitter more, and unreliable ones are dropped with chance .loss. Reliable packets
 -- keep their order per peer (as the real reliable channels do). Set it the same on every copy: a round trip then gains
 -- about 2 x delay. Off (nil) by default; the agent bridge sets it: COOP.netSim = { delay = 0.08, jitter = 0.03, loss = 0.02 }
+-- .bulkDelay: extra seconds for bulk transfers (snapshots), so gameplay sent after one overtakes it.
 transport.simQueue = {}
 transport.simLastReliable = {}
 
 local function sim()
 	local s = COOP.DEBUG and COOP.netSim
 
-	return s and ((s.delay or 0) > 0 or (s.jitter or 0) > 0 or (s.loss or 0) > 0) and s or nil
+	return s and ((s.delay or 0) > 0 or (s.jitter or 0) > 0 or (s.loss or 0) > 0 or (s.bulkDelay or 0) > 0) and s or nil
 end
 
-local function rawSend(data, reliable, to)
+local function rawSend(data, reliable, to, bulk)
 	if to then
-		backend.send(data, reliable, to)
+		backend.send(data, reliable, to, bulk)
 	else
 		for key in pairs(backend.peers) do
-			backend.send(data, reliable, key)
+			backend.send(data, reliable, key, bulk)
 		end
 	end
 end
 
-local function simSend(s, data, reliable, to)
+local function simSend(s, data, reliable, to, bulk)
 	local now = love.timer.getTime()
 
 	for key in pairs(to and { [to] = true } or backend.peers) do
-		if reliable or math.random() >= (s.loss or 0) then
+		if reliable or bulk or math.random() >= (s.loss or 0) then
 			local at = now + (s.delay or 0) + math.random() * (s.jitter or 0)
 
-			if reliable then
+			-- Each reliable channel keeps its own order; bulk also waits .bulkDelay more (a slow big transfer).
+			if bulk then
+				at = math.max(at + (s.bulkDelay or 0), transport.simLastReliable[key .. "/bulk"] or 0)
+				transport.simLastReliable[key .. "/bulk"] = at
+			elseif reliable then
 				at = math.max(at, transport.simLastReliable[key] or 0)
 				transport.simLastReliable[key] = at
 			end
 
-			transport.simQueue[#transport.simQueue + 1] = { at = at, data = data, reliable = reliable, to = key }
+			transport.simQueue[#transport.simQueue + 1] = { at = at, data = data, reliable = reliable, to = key, bulk = bulk }
 		end
 	end
 end
@@ -539,7 +635,7 @@ local function simFlush()
 	for _, p in ipairs(q) do
 		if p.at <= now then
 			if backend and backend.peers[p.to] ~= nil then
-				backend.send(p.data, p.reliable, p.to)
+				backend.send(p.data, p.reliable, p.to, p.bulk)
 			end
 		else
 			keep[#keep + 1] = p
@@ -549,7 +645,9 @@ local function simFlush()
 	transport.simQueue = keep
 end
 
-function transport.send(msg, reliable, to)
+-- bulk: a big one-off transfer (a world copy), reliable on its own channel. It may arrive after gameplay
+-- messages sent behind it.
+function transport.send(msg, reliable, to, bulk)
 	if not backend or next(backend.peers) == nil then
 		return false
 	end
@@ -558,9 +656,9 @@ function transport.send(msg, reliable, to)
 	local s = sim()
 
 	if s then
-		simSend(s, data, reliable, to)
+		simSend(s, data, reliable, to, bulk)
 	else
-		rawSend(data, reliable, to)
+		rawSend(data, reliable, to, bulk)
 	end
 
 	return true

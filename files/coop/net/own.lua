@@ -11,8 +11,8 @@
 --   hand  (reliable, relayed): { id, g, d }   old owner -> new owner: full state (goons: the game's own save)
 --   took  (reliable, relayed): { id, g }      new owner is simulating: the old one stops, viewers follow the new
 --
--- Hand-off is make-before-break: the old owner keeps simulating and streaming until "took", so nothing freezes.
--- During that window both worlds run the entity; viewers keep following the old owner until "took" (or the new
+-- Hand-off is make-before-break: the old owner keeps simulating, streaming and re-sending its hand until "took", so
+-- nothing freezes; the new owner shows it as a puppet until the hand is in. Viewers keep following the old owner until "took" (or the new
 -- owner's first state). Every state entry carries its gen (g): own.accept drops anything not from the active
 -- streamer. Terminal events (death) are taken from either owner of an open window.
 
@@ -25,15 +25,46 @@ local own = {
 	-- keeps them. An untouched door simulates nothing, and attention-point sweeps handed idle doors around for nothing
 	-- (1411 door hand-offs in a 4-minute stress run, 163 of them within a second of the last).
 	OBJECT_NEAR = 138,
+	-- Doors stay with their owner while its body is within OBJECT_NEAR: only a claim (push, key, kick), a goon acting on
+	-- it (DOOR_ACT_WINDOW s, own.noteDoorAct) or the owner leaving range moves one (then COOLDOWN.door applies).
+	STICKY_DOORS = true,
+	DOOR_ACT_WINDOW = 1.5,
+	GOON_DOOR_NEAR = 64, -- a goon this close to a door is about to use it: the door goes to the goon's owner
+	doorAct = {}, -- door id -> { n = owner of the NPC that last acted on it, at }
 	GOON_NEAR = 61, -- a goon this close to a body gets the body bonus
 	GOON_BODY_FACTOR = 0.75,
 	SWITCH_MARGIN = 0.7, -- a challenger must score under 70% of the owner's...
 	HOLD = { npc = 1.5, door = 0.3, camera = 0.3, box = 0.3 }, -- ...for this long
+	-- After a hand-off, the next one by distance waits this long: a goon between two players changed hands up to
+	-- 19 times a second (playtest log 2026-10-25), each a full reload on the new owner. Claims (a door you push)
+	-- aren't held back. Doors were ~2/3 of all hand-offs: two players (or a player and a passing goon) 46-138 units
+	-- off a door traded it every time one got 30% closer. A door you push or use is a claim (instant here, not held);
+	-- a body or goon right at it (REACH) also skips the wait, so whoever is about to use it still gets it.
+	COOLDOWN = { npc = 4, door = 2, camera = 2, box = 2 },
+	movedAt = {}, -- id -> when it last changed owner by distance
 	MAX_RANGE = 25 * 30.5, -- everyone farther: the current owner keeps it
+	-- A goon goes to a player that has it on screen. The game runs the AI of an NPC outside its own camera view
+	-- (+ game.rateLimitRange) at a reduced round-robin rate (world.finishNPCLogic), so a goon owned by a far player
+	-- fought a teammate at half speed from that world, its hits decided against a lagging copy: shot by goons the
+	-- victim barely saw (logs 0.5.29: a goon 28 units from P2, owned by P1 300-400 away, killed P2 over 2 s with no
+	-- hand-off). Off-screen adds OFFSCREEN to the score; an owner without it on screen loses it after HOLD_OFFSCREEN
+	-- (no cooldown, no range cap). Both see it: attention scoring and its hysteresis as before.
+	OFFSCREEN = 100000,
+	HOLD_OFFSCREEN = 0.3,
 	CLAIM_TIME = 0.5, -- a claim counts as ours this long without an answer
-	HAND_WAIT = 1, -- new owner: no hand by then, start from our own copy
-	WINDOW_MAX = 2, -- old owner: no took by then, stop anyway
-	SILENT = 1, -- a player without a "ps" this long can't own anything new; its entities move on
+	-- Confirmed hand-off: the old owner re-sends its hand every HAND_RESEND until the new owner's "took"; the new owner
+	-- waits for a hand and only runs its own copy when the old owner left or after WINDOW_MAX. With a 1 s give-up, a
+	-- burst of 20+ hands (a whole area changing owner at once) arrived too late for 68% of them and the new owner ran
+	-- its own drifted copy (playtest3: 151 goons, 439 doors; the late hand was then dropped).
+	HAND_RESEND = 0.5,
+	WINDOW_MAX = 8, -- old owner: no took by then, stop anyway (the new owner gives up waiting at the same time)
+	handSent = {}, -- old owner: id -> when the last hand went out
+	-- A player gone quiet (no "ps") loses its entities in steps, cheap ones first, instead of everything at once:
+	-- at 1 s a joiner's frame hitch moved every goon and door it owned to the host in one go, each goon a full
+	-- reload (2026-10-26 log). Quiet past QUIET_NEW it wins nothing new; past SILENT it's out of the running.
+	SILENT_BY = { door = 0.8, camera = 1.2, box = 1.2, npc = 2.6 },
+	SILENT = 2.6, -- the longest of SILENT_BY
+	QUIET_NEW = 0.5,
 
 	kinds = {}, -- name -> { list = fn() -> entities, match = fn(e), reach/goon = bool, save = fn(e), load = fn(e, data) }
 	order = {}, -- kind names, registration order
@@ -243,6 +274,17 @@ local function startSimulating(id, why)
 	session.send({ t = "took", id = id, g = own.gen[id] }, true)
 end
 
+-- Old owner -> new owner n: the game's own save of the entity as it is now (a re-send carries the fresher state).
+function own.sendHand(id, n, g, again)
+	local e = game.getObjectByID(id)
+	local k = e and findKind(e)
+	local data = k and k.save and COOP.log.guard("hand save " .. tostring(id), k.save, e)
+
+	own.handSent[id] = now()
+	session.send({ t = "hand", id = id, g = g, to = n, d = data }, true)
+	ev("hand-out %s g%d to P%s%s%s", tostring(id), g, tostring(n), data and "" or " (no state)", again and " (again)" or "")
+end
+
 local applyHand
 
 -- An entry of the host's table, here or from the wire.
@@ -253,6 +295,11 @@ local function applyEntry(id, n, g)
 
 	local me = session.myId()
 	local prev, prevG = own.owner[id], own.gen[id]
+
+	-- Given away while still waiting for its hand: the wait's timeout would start simulating it here anyway.
+	if n ~= me then
+		own.waiting[id] = nil
+	end
 
 	own.owner[id], own.gen[id] = n, g
 	own.handoffs = own.handoffs + 1
@@ -271,15 +318,10 @@ local function applyEntry(id, n, g)
 		own.win[id] = nil
 	end
 
-	local e = game.getObjectByID(id)
-
-	if prev == me and n ~= me and e then
-		-- Losing it: our full state to the new owner. We keep simulating until it took over.
-		local k = findKind(e)
-		local data = k and k.save and COOP.log.guard("hand save " .. tostring(id), k.save, e)
-
-		session.send({ t = "hand", id = id, g = g, to = n, d = data }, true)
-		ev("hand-out %s g%d to P%s%s", tostring(id), g, tostring(n), data and "" or " (no state)")
+	if prev == me and n ~= me then
+		-- Losing it: our full state to the new owner (re-sent until it took over, own.tick). We keep simulating until
+		-- then. Without the entity here, a hand without state still tells the new owner to go on from its copy.
+		own.sendHand(id, n, g)
 	end
 
 	if n == me and prev ~= me then
@@ -310,7 +352,7 @@ end
 
 local function clearTables()
 	own.owner, own.gen, own.win, own.waiting, own.claims, own.challenger, own.claimBlock = {}, {}, {}, {}, {}, {}, {}
-	own.early, own.prev, own.earlyTook = {}, {}, {}
+	own.early, own.prev, own.earlyTook, own.handSent = {}, {}, {}, {}
 end
 
 session.on("own", function(msg)
@@ -351,8 +393,13 @@ session.on("hand", function(msg)
 		return
 	end
 
-	if own.owner[msg.id] == msg.to and own.gen[msg.id] == msg.g and own.waiting[msg.id] then
-		applyHand(msg)
+	if own.owner[msg.id] == msg.to and own.gen[msg.id] == msg.g then
+		if own.waiting[msg.id] then
+			applyHand(msg)
+		elseif not own.win[msg.id] then
+			-- Already running it (took sent): a re-sent hand means the old owner hasn't heard that yet.
+			session.send({ t = "took", id = msg.id, g = msg.g }, true)
+		end
 	end
 end)
 
@@ -382,7 +429,10 @@ end
 
 local grantClaim
 
-function own.claim(e)
+-- act: the player acts on it (door key, unlock, lockpick, kick), not just touching it. The host grants that even with
+-- the owner standing at it (a kick on the other player's door was refused and only landed ~2.3 s later, through the
+-- owner's replay of the kicker's copy).
+function own.claim(e, act)
 	local id = idOf(e)
 
 	if not online() or not id then
@@ -414,15 +464,24 @@ function own.claim(e)
 	ev("claim %s (owner P%s)", tostring(id), tostring(own.owner[id]))
 
 	if session.isHost() then
-		grantClaim(id, session.myId())
+		grantClaim(id, session.myId(), act)
 	else
-		session.send({ t = "claim", id = id }, true)
+		session.send({ t = "claim", id = id, act = act or nil }, true)
+	end
+end
+
+-- An NPC opened / bashed / unlocked a door (coop/net/sync_world.lua's door action hook, on the machine performing it).
+function own.noteDoorAct(door, npc)
+	local id, n = idOf(door), npc and own.owner[idOf(npc)]
+
+	if id and n then
+		own.doorAct[id] = { n = n, at = now() }
 	end
 end
 
 session.on("claim", function(msg)
 	if session.isHost() then
-		grantClaim(msg.id, msg.n)
+		grantClaim(msg.id, msg.n, msg.act)
 	end
 end)
 
@@ -458,7 +517,7 @@ local function candidates()
 
 		-- fz: that player's world is paused (menu, loadout screen): whatever it owned would stand still for everyone.
 		if s and a and not a.dead and not s.fz and not sp.awaiting[n] and s.at and now() - s.at < own.SILENT then
-			list[#list + 1] = { n = n, x = s.x, y = s.y, ax = s.ax, ay = s.ay }
+			list[#list + 1] = { n = n, x = s.x, y = s.y, ax = s.ax, ay = s.ay, quiet = now() - s.at }
 		end
 	end
 
@@ -480,13 +539,368 @@ function own.score(kind, e, c)
 		return db <= own.REACH and 0 or db <= own.OBJECT_NEAR and db or math.huge
 	end
 
-	local s = c.ax and math.sqrt((e.x - c.ax) ^ 2 + (e.y - c.ay) ^ 2) or db
-
-	if kind.goon and db <= own.GOON_NEAR then
-		s = s * own.GOON_BODY_FACTOR
+	if kind.goon then
+		return own.goonScore(e, c, db)
 	end
 
-	return s
+	return c.ax and math.sqrt((e.x - c.ax) ^ 2 + (e.y - c.ay) ^ 2) or db
+end
+
+-- Goon decision rules ------------------------------------------------------------------------------------------
+-- COOP.OWN_ALGO picks the rule (read at every referee tick, so the bridge can switch it mid-session). Each returns a
+-- score per candidate, lower = more involved; the referee's damping (SWITCH_MARGIN, HOLD, COOLDOWN, MAX_RANGE, and the
+-- OFFSCREEN fast path for scores >= OFFSCREEN) is the same for all of them. Compared in iv2-harness/own_algos.py.
+-- w_cost since 2026-10-29 (Tim): r2, 3 runs each, half the hits decided by a non-victim machine vs baseline.
+COOP.OWN_ALGO = COOP.OWN_ALGO or "w_cost"
+
+local function isOwner(e, c)
+	return c.n == own.owner[idOf(e)]
+end
+
+-- Who the goon is fighting, as a network player ID (combat only). Its owner asks the AI; elsewhere the owner's
+-- stream says ("tg", coop/net/sync_npcs.lua).
+function own.goonTarget(npc)
+	if own.isMine(npc) then
+		if npc.alertnessID ~= npcAlertnessStates.STATES.COMBAT or not npc.getBestEnemy then
+			return nil
+		end
+
+		local ok, t = pcall(npc.getBestEnemy, npc)
+
+		return ok and own.ref(t) or nil
+	end
+
+	local s = COOP.net.npcs and COOP.net.npcs.targets[idOf(npc)]
+
+	return s and s.tg or nil
+end
+
+local function targetN(e)
+	local r = own.goonTarget(e)
+	local n = type(r) == "string" and r:match("^p(%d+)$")
+
+	return n and tonumber(n)
+end
+
+-- c inside k times the goon's vision box (goon.VISION_RANGE is the whole box, see camera.applyActorVisionRange).
+local function inVision(e, c, k)
+	local vr = actor.registeredByID.goon.VISION_RANGE
+
+	return math.abs(e.x - c.x) <= vr[1] * 0.5 * k and math.abs(e.y - c.y) <= vr[2] * 0.5 * k
+end
+
+-- How straight c aims at the goon: cos of the angle between c's aim (body -> attention point) and body -> goon, and
+-- whether the goon is in front of the wall the aim stops at. nil without an attention point.
+local function aimAt(e, c, db)
+	if not c.ax then
+		return nil
+	end
+
+	local axd, ayd = c.ax - c.x, c.ay - c.y
+	local la = math.sqrt(axd * axd + ayd * ayd)
+
+	if la < 1 or db < 1 then
+		return nil
+	end
+
+	return (axd * (e.x - c.x) + ayd * (e.y - c.y)) / (la * db), db <= la + 40
+end
+
+local function attnDist(e, c, db)
+	return c.ax and math.sqrt((e.x - c.ax) ^ 2 + (e.y - c.ay) ^ 2) or db
+end
+
+local AIMED = math.cos(math.rad(12)) -- "aiming at it": within 12 degrees, goon before the wall
+
+own.algos = {
+	-- Bug 1 (2026-10-28): on-screen first, then crosshair scoring.
+	baseline = function(e, c, db)
+		local s = attnDist(e, c, db)
+
+		if db <= own.GOON_NEAR then
+			s = s * own.GOON_BODY_FACTOR
+		end
+
+		-- The owner's box is a quarter bigger: a goon at the edge of both screens doesn't trade hands every HOLD_OFFSCREEN.
+		if not own.onScreen(e, c, isOwner(e, c) and 1.25 or 1) then
+			s = s + own.OFFSCREEN
+		end
+
+		return s
+	end,
+	-- Before Bug 1: crosshair distance and the body bonus only.
+	crosshair = function(e, c, db)
+		local s = attnDist(e, c, db)
+
+		return db <= own.GOON_NEAR and s * own.GOON_BODY_FACTOR or s
+	end,
+	-- Tim's cascade: aimed at > its target in 1.5x vision range > closest body or crosshair. Tiers are spaced so the
+	-- 0.7 switch margin always lets a better tier win: [1,10], [15,30], 50 + distance.
+	cascade = function(e, c, db)
+		local cos, front = aimAt(e, c, db)
+
+		if cos and front and cos >= AIMED then
+			return 1 + 9 * (1 - cos) / (1 - AIMED)
+		end
+
+		if targetN(e) == c.n and inVision(e, c, 1.5) then
+			return 15 + 15 * math.min(1, db / 800)
+		end
+
+		return 50 + math.min(db, attnDist(e, c, db))
+	end,
+	-- Its target owns it when in 1.5x vision range, else the nearest body.
+	target = function(e, c, db)
+		if targetN(e) == c.n and inVision(e, c, 1.5) then
+			return 1 + 9 * math.min(1, db / 800)
+		end
+
+		return 50 + db
+	end,
+	-- Nearest body, nothing else.
+	nearest = function(e, c, db)
+		return db
+	end,
+	-- Weighted: aim 3 + its target 2 + on screen 2 + closeness 1 (+1 owner). Score 600 / (1 + sum): 75..600.
+	weighted = function(e, c, db)
+		local cos, front = aimAt(e, c, db)
+		local sum = (cos and front and math.max(0, cos) ^ 4 or 0) * 3
+			+ (targetN(e) == c.n and 2 or 0)
+			+ (own.onScreen(e, c) and 2 or 0)
+			+ math.min(1, 100 / math.max(db, 1))
+			+ (isOwner(e, c) and 1 or 0)
+
+		return 600 / (1 + sum)
+	end,
+}
+
+-- Weighted formulas W1-W6 (Tim, 2026-10-29). Each feature is 0..1 for player c and goon e; a formula sums them (higher =
+-- more involved) and the referee gets 100 - sum. Their damping (own.algoDamp): switch when best - owner > 1.0 for 0.5 s,
+-- no cooldown (the decaying owner bonus does that job).
+-- fire: e shot at c within FIRE_WINDOW s (its owner's fireWeapon here, "nfire" from elsewhere). Not "winding up an
+-- attack": no game field says that, so it's left out.
+own.FIRE_WINDOW = 1
+own.lastFire = {} -- goon id -> { n = target's network ID, at }
+
+local function noteFire(id, tgt)
+	local n = type(tgt) == "string" and tgt:match("^p(%d+)$")
+
+	if id and n then
+		own.lastFire[id] = { n = tonumber(n), at = now() }
+	end
+end
+
+do
+	local cls = actor.registeredByID and actor.registeredByID.goon
+	local orig = cls and cls.fireWeapon
+
+	if orig then
+		cls.fireWeapon = function(self, target, ...)
+			-- Goons call fireWeapon() without a target (combat.lua): who it shoots at is its current enemy.
+			if online() and own.isMine(self) and self.getID then
+				noteFire(self:getID(), own.ref(target) or own.goonTarget(self))
+			end
+
+			return orig(self, target, ...)
+		end
+	end
+end
+
+session.on("nfire", function(msg)
+	local g = not msg.tgt and msg.id and game.getObjectByID(msg.id)
+
+	noteFire(msg.id, msg.tgt or (g and own.goonTarget(g)))
+end)
+
+-- Squads: a leader's .follower is set by its owner's AI (idle_following); elsewhere the owner's stream says ("fw").
+function own.goonFollower(npc)
+	if own.isMine(npc) then
+		local f = npc.follower
+
+		return f and not f.dead and f.getID and f:getID() or nil
+	end
+
+	local s = COOP.net.npcs and COOP.net.npcs.targets[idOf(npc)]
+
+	return s and s.fw or nil
+end
+
+local leaderOf, leaderAt = {}, -1
+
+local function leaderOwner(e)
+	if now() - leaderAt > 0.15 then
+		leaderOf, leaderAt = {}, now()
+
+		for _, npc in ipairs(own.kinds.npc and own.kinds.npc.list() or {}) do
+			local f = not npc.dead and own.goonFollower(npc)
+
+			if f then
+				leaderOf[f] = npc:getID()
+			end
+		end
+	end
+
+	local l = leaderOf[idOf(e)]
+
+	return l and own.owner[l]
+end
+
+local function velocity(e)
+	if own.isMine(e) and e.body and not e.body:isDestroyed() then
+		return e.body:getLinearVelocity()
+	end
+
+	local s = COOP.net.npcs and COOP.net.npcs.targets[idOf(e)]
+
+	return s and s.vx or 0, s and s.vy or 0
+end
+
+local function clearLine(e, c)
+	local phys = game.worldObject and game.worldObject.getPhysics and game.worldObject:getPhysics()
+
+	if not phys or ((e.x - c.x) ^ 2 + (e.y - c.y) ^ 2) < 1 then
+		return true
+	end
+
+	local clear = true
+
+	phys:rayCast(e.x, e.y, c.x, c.y, function(fixture)
+		if fixture:isSensor() then
+			return 1
+		end
+
+		local ud = fixture:getUserData()
+
+		if (ud and ud.WALL) or (not ud and (bit or COOP.native.G.bit).band(fixture:getFilterData(), world.PHYS_CATEGORIES.WALL) ~= 0) then
+			clear = false
+
+			return 0
+		end
+
+		return 1
+	end)
+
+	return clear
+end
+
+local AIM_CONE = math.rad(30)
+
+-- Features of goon e for candidate c (see the block comment above). los/head only when asked (a raycast each).
+function own.goonFeatures(e, c, db, sight)
+	local f = { near = 1 / (1 + db / 300), scr = own.onScreen(e, c) and 1 or 0, tgt = targetN(e) == c.n and 1 or 0 }
+	local cos, front = aimAt(e, c, db)
+
+	f.aim = (cos and front) and math.max(0, 1 - math.acos(math.max(-1, math.min(1, cos))) / AIM_CONE) or 0
+
+	local lf = own.lastFire[idOf(e)]
+
+	f.fire = (lf and lf.n == c.n and now() - lf.at <= own.FIRE_WINDOW) and 1 or 0
+	f.t = now() - (own.movedAt[idOf(e)] or -1e9)
+
+	if sight then
+		f.los = clearLine(e, c) and 1 or 0
+
+		local vx, vy = velocity(e)
+		local sp = math.sqrt(vx * vx + vy * vy)
+
+		f.head = (sp > 5 and db > 1) and math.max(0, (vx * (c.x - e.x) + vy * (c.y - e.y)) / (sp * db)) or 0
+	end
+
+	return f
+end
+
+local function decayBonus(e, c, f)
+	return isOwner(e, c) and (1 + 3 * math.exp(-f.t / 3)) or 0
+end
+
+local function w1(e, c, db)
+	local f = own.goonFeatures(e, c, db)
+
+	return 3 * f.aim + 2 * f.tgt + 2 * f.scr + f.near + decayBonus(e, c, f), f
+end
+
+local function w2(e, c, db, sight)
+	local f = own.goonFeatures(e, c, db, sight)
+
+	return 3 * f.aim + 3 * f.tgt + 2 * f.scr + f.near + 5 * f.fire + decayBonus(e, c, f), f
+end
+
+local FAST = 120 -- units/s: a goon running (walk is slower) is "moving fast" for w_cost
+
+local higher = {
+	w_decay = function(e, c, db)
+		return (w1(e, c, db))
+	end,
+	w_victim = function(e, c, db)
+		return (w2(e, c, db))
+	end,
+	w_cost = function(e, c, db)
+		-- Followers go with their leader's owner (squads stay on one machine).
+		local lo = leaderOwner(e)
+
+		if lo then
+			return c.n == lo and 50 or 0
+		end
+
+		local s, f = w2(e, c, db)
+
+		if not isOwner(e, c) then
+			local lf = own.lastFire[idOf(e)]
+			local vx, vy = velocity(e)
+
+			if (lf and now() - lf.at <= own.FIRE_WINDOW) or vx * vx + vy * vy > FAST * FAST then
+				s = s - 2
+			end
+		end
+
+		return s
+	end,
+	w_sight = function(e, c, db)
+		local s, f = w2(e, c, db, true)
+
+		return s + 2 * f.los + 1.5 * f.head
+	end,
+	w_noaim = function(e, c, db)
+		local f = own.goonFeatures(e, c, db)
+
+		return 5 * f.fire + 3 * f.tgt + 2 * f.scr + f.near + decayBonus(e, c, f)
+	end,
+	-- Hard rule: a goon that shot at c in the last 2 s is c's; otherwise W1.
+	w_lock = function(e, c, db)
+		local lf = own.lastFire[idOf(e)]
+
+		if lf and lf.n == c.n and now() - lf.at <= 2 then
+			return 50
+		end
+
+		return (w1(e, c, db))
+	end,
+}
+
+own.algoDamp = {}
+
+for name, f in pairs(higher) do
+	own.algos[name] = function(e, c, db)
+		return 100 - f(e, c, db)
+	end
+	own.algoDamp[name] = { margin = 1.0, hold = 0.5, cooldown = 0 }
+end
+
+function own.goonScore(e, c, db)
+	local f = own.algos[COOP.OWN_ALGO] or own.algos.baseline
+
+	return f(e, c, db)
+end
+
+-- Roughly where c and a goon can see each other: c's view, as big as a goon's vision (the game sets that to the
+-- screen size * camera.viewRangeMultiplier, camera.applyActorVisionRange), around c's body.
+-- ponytail: assumes every player's view is as big as the host's and centred on the body; send the real camera box
+-- in "ps" if resolutions differ a lot.
+function own.onScreen(e, c, k)
+	k = (k or 1) * (camera.viewRangeMultiplier or 1.33)
+	local w, h = (camera.scrWScaled or 640) * k, (camera.scrHScaled or 360) * k
+
+	return math.abs(e.x - c.x) <= w * 0.5 and math.abs(e.y - c.y) <= h * 0.5
 end
 
 local changes = {}
@@ -494,12 +908,14 @@ local changes = {}
 local function assign(id, n)
 	local g = (own.gen[id] or 0) + 1
 
+	own.movedAt[id] = now()
+
 	own.challenger[id] = nil
 	changes[#changes + 1] = { id, n, g }
 	applyEntry(id, n, g)
 end
 
-grantClaim = function(id, n)
+grantClaim = function(id, n, act)
 	local e = game.getObjectByID(id)
 	local cur = own.owner[id]
 
@@ -509,9 +925,9 @@ grantClaim = function(id, n)
 
 	local refuse = own.win[id] ~= nil -- a hand-off is still running
 
-	-- The owner standing at it too keeps it.
+	-- The owner standing at it too keeps it, against a touch; not against someone using it (act).
 	for _, c in ipairs(candidates()) do
-		if c.n == cur and math.sqrt((e.x - c.x) ^ 2 + (e.y - c.y) ^ 2) <= own.REACH then
+		if not act and c.n == cur and math.sqrt((e.x - c.x) ^ 2 + (e.y - c.y) ^ 2) <= own.REACH then
 			refuse = true
 		end
 	end
@@ -529,6 +945,18 @@ grantClaim = function(id, n)
 	assign(id, n)
 	session.send({ t = "own", e = own.epoch, l = changes }, true)
 	changes = {}
+end
+
+-- Does challenger score s beat the owner's cur? Lower is better: by SWITCH_MARGIN (a ratio), or by the goon rule's
+-- additive margin.
+local function beats(kind, s, cur)
+	local damp = kind.goon and own.algoDamp[COOP.OWN_ALGO]
+
+	if damp then
+		return s < cur - damp.margin
+	end
+
+	return s < cur * own.SWITCH_MARGIN
 end
 
 local function referee(full)
@@ -580,23 +1008,61 @@ local function referee(full)
 
 			if id and e.x and not own.win[id] then
 				local cur = own.owner[id]
+				-- The goon rule's own damping, if it has one (own.algoDamp); everything else: SWITCH_MARGIN/HOLD/COOLDOWN.
+				local damp = kind.goon and own.algoDamp[COOP.OWN_ALGO]
 				local best, bestS, curS
 				local scores = {}
 
+				local silent = own.SILENT_BY[name] or own.SILENT
+
 				for _, c in ipairs(cands) do
-					scores[c.n] = own.score(kind, e, c)
+					if (c.quiet or 0) < silent then
+						scores[c.n] = own.score(kind, e, c)
+					end
 				end
 
 				if carrier[e] then
 					for n in pairs(scores) do
 						scores[n] = n == carrier[e] and 0 or math.huge
 					end
+				elseif kind.reach and name == "door" and own.STICKY_DOORS then
+					-- A goon of that player's opening or bashing it right now (own.noteDoorAct): that player's.
+					local act = own.doorAct[id]
+					local actN = act and t - act.at <= own.DOOR_ACT_WINDOW and act.n
+
+					if actN and scores[actN] then
+						scores[actN] = 0 -- a player's body at it (also 0) keeps it: 0 doesn't beat 0
+					end
+
+					-- A goon right at it (about to open it) still takes it to its owner ahead of time, as the movers rule did:
+					-- without that the goon met the other machine's closed door and its puppet piled up against it
+					-- (r3 first try: twice the desync episodes near doors). Passing goons farther off no longer count.
+					if not actN then
+						for _, mv in ipairs(movers) do
+							local d = math.sqrt((mv[1] - e.x) ^ 2 + (mv[2] - e.y) ^ 2)
+
+							if d <= own.GOON_DOOR_NEAR and scores[mv[3]] and d < scores[mv[3]] then
+								scores[mv[3]] = math.max(1, d)
+								actN = mv[3]
+							end
+						end
+					end
+
+					-- Sticky: while its owner's body is in range nobody wins it by distance. 75% of door owner changes
+					-- (400-650 per 5 min, r2) came from goons merely passing within 138 units (the movers rule below).
+					if cur and scores[cur] and scores[cur] < math.huge then
+						for n in pairs(scores) do
+							if n ~= cur and n ~= actN then
+								scores[n] = math.huge
+							end
+						end
+					end
 				elseif kind.reach and name == "door" then
 					for _, mv in ipairs(movers) do
 						local d2 = (mv[1] - e.x) ^ 2 + (mv[2] - e.y) ^ 2
 
 						-- A player's body at the door (0) still beats any goon.
-						if d2 <= near2 and math.sqrt(d2) < scores[mv[3]] then
+						if d2 <= near2 and scores[mv[3]] and math.sqrt(d2) < scores[mv[3]] then
 							scores[mv[3]] = math.max(1, math.sqrt(d2))
 						end
 					end
@@ -605,7 +1071,8 @@ local function referee(full)
 				for _, c in ipairs(cands) do
 					local s = scores[c.n]
 
-					if not bestS or s < bestS then
+					-- A quiet player keeps what it has a while longer but wins nothing new.
+					if s and (not bestS or s < bestS) and ((c.quiet or 0) < own.QUIET_NEW or c.n == cur) then
 						best, bestS = c.n, s
 					end
 
@@ -614,14 +1081,34 @@ local function referee(full)
 					end
 				end
 
-				if not curS then
+				if not best then
+					own.challenger[id] = nil -- everyone quiet: leave it where it is
+				elseif not curS then
 					assign(id, best) -- unowned, or its owner can't own anything right now
-				elseif best ~= cur and bestS <= own.MAX_RANGE and bestS < curS * own.SWITCH_MARGIN then
+				elseif best ~= cur and (bestS <= own.MAX_RANGE or curS >= own.OFFSCREEN) and beats(kind, bestS, curS) then
 					local ch = own.challenger[id]
+					-- On best's screen, off the owner's (own.onScreen)
+					local off = curS >= own.OFFSCREEN and bestS < own.OFFSCREEN
 
-					if not ch or ch.n ~= best then
+					-- 3+ players: two near players took turns being the best by a hair, the hold restarted at every
+					-- switch and a far owner kept the entity for good. The hold keeps running while the earlier
+					-- challenger still qualifies; the best one at the end takes it.
+					if ch and ch.n ~= best then
+						local chS = scores[ch.n]
+
+						if chS and (chS <= own.MAX_RANGE or off) and beats(kind, chS, curS) then
+							ch.n = best
+						else
+							ch = nil
+						end
+					end
+
+					if not ch then
 						own.challenger[id] = { n = best, since = t }
-					elseif t - ch.since >= (own.HOLD[name] or 1) then
+					elseif off and t - ch.since >= own.HOLD_OFFSCREEN then
+						assign(id, best)
+					elseif t - ch.since >= (damp and damp.hold or own.HOLD[name] or 1)
+						and (t - (own.movedAt[id] or -math.huge) >= (damp and damp.cooldown or own.COOLDOWN[name] or 0) or (kind.reach and bestS <= own.REACH)) then
 						assign(id, best)
 					end
 				else
@@ -709,8 +1196,12 @@ local function reset()
 	clearTables()
 	own.fullTimer = 0
 
+	own.resetAt = love.timer.getTime()
+
 	if session.isHost() then
 		own.epoch = (own.epoch or 0) + 1
+	else
+		own.epoch = nil -- until the host's next "own": its messages from before the reload are about the old world
 	end
 end
 
@@ -730,9 +1221,17 @@ end)
 
 session.onPlayer(function(event, n)
 	if event == "left" then
+		-- Also when the one leaving was the new owner: an open window blocks reassigning, so the entity froze until
+		-- the window timed out.
 		for id, w in pairs(own.win) do
-			if w.n == n then
+			if w.n == n or own.owner[id] == n then
 				own.win[id] = nil
+
+				-- Its old owner is gone: no hand will come, go on from our own copy.
+				if w.n == n and own.waiting[id] then
+					COOP.log.info("own: old owner of " .. tostring(id) .. " left, starting from our copy")
+					startSimulating(id, "old owner left")
+				end
 			end
 		end
 	end
@@ -745,15 +1244,23 @@ function own.tick(dt)
 
 	local t = now()
 
-	-- New owner without a hand in time: run it from our own copy. Old owner without a took: stop anyway.
+	-- New owner: wait for the hand (the old owner keeps running it meanwhile). Only no hand for WINDOW_MAX (or the
+	-- old owner leaving, session.onPlayer above) makes us run our own copy. Not "no ps lately": a dead or downed
+	-- player stops its ps but still sends hands, and that's when a whole area changes owner at once.
 	for id, since in pairs(own.waiting) do
-		if t - since > own.HAND_WAIT then
-			COOP.log.info("own: no hand for " .. tostring(id) .. ", starting from our copy")
+		if t - since > own.WINDOW_MAX then
+			COOP.log.info("own: no hand for " .. tostring(id) .. " in " .. own.WINDOW_MAX .. " s, starting from our copy")
 			startSimulating(id, "no hand")
 		end
 	end
 
+	-- Old owner: our hand again until the new owner took over; no took at all by WINDOW_MAX: stop anyway.
 	for id, w in pairs(own.win) do
+		if w.n == session.myId() and own.owner[id] ~= w.n and t - (own.handSent[id] or w.at) >= own.HAND_RESEND
+			and t - w.at <= own.WINDOW_MAX then
+			own.sendHand(id, own.owner[id], own.gen[id], true)
+		end
+
 		if t - w.at > own.WINDOW_MAX then
 			ev("window timeout %s (P%s never heard took)", tostring(id), tostring(w.n))
 			closeWindow(id)

@@ -15,6 +15,8 @@
 local sn = {
 	RATE = 1 / 15,
 	FULL_EVERY = 2,
+	FAR = 1200, -- units (~30 m) from every player: an idle NPC there is sent every FAR_EVERY ticks (15 Hz -> ~4 Hz)
+	FAR_EVERY = 4,
 	CHECK_EVERY = 3,
 	DEATH_TRIES = 4, -- then leave it: a puppet that can't die logs once per try, not forever
 	SNAP_DIST = 96,
@@ -92,6 +94,12 @@ local function loadNPC(npc, data)
 	-- went calm the moment it changed hands (playtest 2026-10-14). The puppet's, from its old owner, goes back on.
 	local al = npc.alertnessID
 
+	-- reset() clears alertnessID without taking the NPC off its counter, and the restore below counts it again:
+	-- every hand-off left a counter one too high (checkAlertness fixed it and logged, up to 64 lines a second).
+	if al then
+		COOP.log.guard("hand-off alertness", COOP.native.G.npcAlertnessStates.decrease, COOP.native.G.npcAlertnessStates, npc, al, 1)
+	end
+
 	local vx, vy = 0, 0
 
 	if npc.body and not npc.body:isDestroyed() then
@@ -125,6 +133,35 @@ own.register("npc", {
 	save = saveNPC,
 	load = loadNPC,
 })
+
+-- A goon handed over mid blind-fire comes back from its save (loadNPC -> reset) in that state, but the state's shoot
+-- point isn't in the save: shootY nil, crash in getShootAngle on the new owner (iv1_10, 0.5.22). Fire where it faces.
+do
+	local bf = COOP.native.G.npcStates.registeredByID.goon_panic_blindfire
+
+	if bf then
+		local function aim(self)
+			local a = self.actor
+
+			if self.shootX == nil or self.shootY == nil then
+				local x, y = a:getPos()
+				local r = a.getViewAngleRad and a:getViewAngleRad() or 0
+
+				self.shootX, self.shootY = x + math.cos(r) * 200, y + math.sin(r) * 200
+			end
+		end
+
+		for _, name in ipairs({ "update", "getShootAngle", "isTargetWithinSpreadRange" }) do
+			local orig = bf[name]
+
+			bf[name] = function(self, ...)
+				aim(self)
+
+				return orig(self, ...)
+			end
+		end
+	end
+end
 
 local ref, deref = own.ref, own.deref
 
@@ -160,6 +197,10 @@ local function stateOf(npc)
 		hp = npc.health,
 		unc = npc.unconscious and true or false,
 		al = npc.alertnessID,
+		-- Who it's fighting (combat only): the host's referee reads it from puppets (own.goonTarget).
+		tg = own.goonTarget(npc),
+		-- Its squad follower (idle_following): the referee's w_cost keeps squads on one machine (own.goonFollower).
+		fw = own.goonFollower(npc),
 		-- Its gun's rounds: a puppet's shots and reloads are its own, and the gun it drops keeps them (15 vs 0).
 		mg = npc.weapon and npc.weapon.mag,
 		-- Still holding a gun at all: a trip or a disarm drops it in the owner's world only.
@@ -167,7 +208,9 @@ local function stateOf(npc)
 		-- So another machine can create a zombie its map didn't have. Goons are already in the snapshot.
 		cl = npc.class == "zombie" and "zombie" or nil,
 		-- F8 overlay label: what its AI is doing (coop/ai.lua)
-		ai = COOP.ai.describe and COOP.ai.describe(npc) or nil,
+		-- Only while this machine's F8 view is on: it was a quarter of all "npcs" bytes (netcap.py, 2026-10-28).
+		-- ponytail: a viewer with F8 on sees "?" over puppets unless their owner has F8 on too.
+		ai = COOP.log.visible and COOP.ai.describe and COOP.ai.describe(npc) or nil,
 	}
 end
 
@@ -225,9 +268,30 @@ local function ensureZombie(s)
 	end
 end
 
+-- An idle NPC far from every player: nobody sees it move, so most ticks skip it. The game itself doesn't slow
+-- far NPCs down (only their visuals, off screen: actor.leaveVisibilityRange); this only spares the network.
+local IDLE = COOP.native.G.npcAlertnessStates.STATES.IDLE
+local farTick = 0
+
+local function farFromAll(x, y)
+	local d2 = sn.FAR * sn.FAR
+
+	for _, p in ipairs({ P[1], unpack(P.api.remotes()) }) do
+		if p and (p.x - x) ^ 2 + (p.y - y) ^ 2 < d2 then
+			return false
+		end
+	end
+
+	return true
+end
+
 local function sendStates(full)
 	local list = {}
 	local all = npcList()
+
+	farTick = farTick + 1
+
+	local farSkip = not full and farTick % sn.FAR_EVERY ~= 0
 
 	for _, npc in ipairs(all) do
 		local id = npc:getID()
@@ -255,6 +319,11 @@ local function sendStates(full)
 							break
 						end
 					end
+				end
+
+				-- sn.last isn't updated on a skip, so the change still goes out on the next tick it's due.
+				if changed and farSkip and prev and prev.g == g and s.al == IDLE and farFromAll(s.x, s.y) then
+					changed = false
 				end
 
 				if changed then
@@ -375,7 +444,6 @@ end)
 local function applyTargets(dt)
 	local k = math.min(1, dt * sn.LERP)
 	local now = love.timer.getTime()
-	local half = (COOP.net.transport.rtt() or 0) / 2000
 
 	for id, s in pairs(sn.targets) do
 		local npc = game.getObjectByID(id)
@@ -387,6 +455,8 @@ local function applyTargets(dt)
 			-- frames apart), so easing from x put the body back where it was frames ago every frame, undoing its
 			-- velocity. Puppets trailed 20+ units behind a goon running 66 u/s (redo_lag.py).
 			local bx, by = npc.body:getPosition()
+			-- Half the round trip to that goon's owner (via the host for another joiner's goon, two legs).
+			local half = (session.pingTo(own.owner[id]) or COOP.net.transport.rtt() or 0) / 2000
 			local lead = math.min(sn.LEAD_MAX, (now - (s.at or now)) + half)
 			local dx, dy = s.x + s.vx * lead - bx, s.y + s.vy * lead - by
 
@@ -408,8 +478,16 @@ local function applyTargets(dt)
 
 			-- x/y along with the body: a far NPC updates rarely, and everything reading x (drawing, the ownership
 			-- referee's scoring, the sync log) saw it up to 87 units off where its body was.
-			npc.body:setPosition(bx, by)
-			npc.x, npc.y = bx, by
+			-- Through setPos (goon.setPos: body, render/actor/aim quadtrees, flashlight): goon.update re-inserts only
+			-- when body and x differ, and with x set here they never did. The render entry stayed at the old spot, so
+			-- this screen's camera didn't "see" the goon: no body drawn, outline still there (playtest report), and its
+			-- flashlight stayed behind until it turned.
+			if npc.setPos and (npc.x ~= bx or npc.y ~= by) then
+				npc:setPos(bx, by)
+			else
+				npc.body:setPosition(bx, by)
+				npc.x, npc.y = bx, by
+			end
 
 			npc.body:setLinearVelocity(s.vx, s.vy)
 			npc:setTargetViewAngle(s.va)
@@ -669,7 +747,7 @@ if goon then
 
 		if online() and not sn.applying and self.getID and self:getID() then
 			session.send({ t = "ndie", id = self:getID(), att = ref(attacker), x = self.x, y = self.y, va = self.viewAngle,
-				mg = self.weapon and self.weapon.mag }, true)
+				mg = self.weapon and self.weapon.mag, e = own.epoch }, true)
 		end
 
 		return origDie(self, attacker, ...)
@@ -893,8 +971,21 @@ session.on("nrem", function(msg)
 	end
 end)
 
+-- Deaths and digests carry the sender's world (own.epoch: the host counts its reloads). One from before a reload
+-- killed the fresh NPC in the reloaded world: a checkpoint reload after a team wipe looped on game over, each
+-- side's old "ncguy_u_2 is dead" killing the other's (missionFailureOnDeath), 2026-10-23.
+--   The host also ignores a joiner that hasn't loaded its world yet: that joiner already has the host's new epoch
+--   (from "own") while it still plays the old world for a second or two (13:52:19, same loop, 0.5.12).
+local function sameWorld(msg)
+	if session.isHost() and (COOP.net.players.awaiting[msg.n] or love.timer.getTime() - (own.resetAt or 0) < 2) then
+		return false
+	end
+
+	return own.epoch ~= nil and msg.e == own.epoch
+end
+
 session.on("ndie", function(msg)
-	local npc = online() and own.acceptTerminal(msg.id, msg.n) and game.getObjectByID(msg.id)
+	local npc = online() and sameWorld(msg) and own.acceptTerminal(msg.id, msg.n) and game.getObjectByID(msg.id)
 
 	if npc and not npc.dead then
 		dieHere(npc, msg.x, msg.y, msg.va, msg.mg, deref(msg.att))
@@ -934,7 +1025,7 @@ local function sendCheck()
 	end
 
 	if #dead + #alive + #guns > 0 then
-		session.send({ t = "nchk", d = dead, l = alive, g = guns }, true)
+		session.send({ t = "nchk", d = dead, l = alive, g = guns, e = own.epoch }, true)
 	end
 end
 
@@ -995,7 +1086,8 @@ function sn.checkAlertness()
 		end
 	end
 
-	if fixed then
+	if fixed and fixed ~= sn.lastFixed then
+		sn.lastFixed = fixed
 		COOP.log.info("npc resync: alertness counters " .. fixed)
 		na:updateHighestState()
 		na:addStateNotifier(na:getHighestState())
@@ -1005,7 +1097,7 @@ end
 -- Viewers: compare every puppet of that owner with its digest. The 15 Hz targets then hold the owner's pose again
 -- (applyTargets enforces it every frame); a puppet that stays wrong although its target is right shows up again.
 session.on("nchk", function(msg)
-	if not online() then
+	if not online() or not sameWorld(msg) then
 		return
 	end
 
@@ -1150,6 +1242,17 @@ session.on("nfire", function(msg)
 		sn.fires = (sn.fires or 0) + 1
 	end
 end)
+
+-- A new world (reset, load, level): the last states are about the old one. A puppet kept applying its pre-reset target
+-- (knocked out, asleep, alert, old spot) until the owner's next full set, and an owner only sent what changed since
+-- the old world's last send (player report: goons "sleeping on foot" right after a restart).
+function sn.forgetWorld()
+	sn.targets, sn.last, sn.deathTries, sn.poses = {}, {}, {}, {}
+end
+
+for _, event in ipairs({ game.EVENTS.RESET_FINISHED, game.EVENTS.FINISHED_LOAD, game.EVENTS.MAP_LOADED }) do
+	events:addFunctionReceiver({}, sn.forgetWorld, event)
+end
 
 function sn.tick(dt)
 	if not online() then

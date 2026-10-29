@@ -1,8 +1,11 @@
--- "Multiplayer" main-menu button and dialog. Steam invite comes with the Steam transport; until then the
--- dialog offers local-test hosting/joining over localhost.
+-- Co-op menu basics: the "Multiplayer" main-menu button, settings and host rules, the colour maths, and the
+-- widgets and panel builder (COOP.menuUI) the windows are made of. The Multiplayer window itself is
+-- coop/menu_mp.lua.
 
 local menu = {}
 COOP.menu = menu
+-- Other mods (PVP) add lobby buttons only the host sees: { text, function }.
+menu.hostButtons = {}
 
 local G = COOP.native and COOP.native.G
 local mainMenu = G and G.mainMenu
@@ -73,26 +76,6 @@ function menu.dialog(title, actions)
 	menu.frame = frame
 end
 
-local steam = COOP.net.steam
-
-function menu.openJoinFriend()
-	local actions = {}
-
-	for _, f in ipairs(steam.friendsInGame()) do
-		actions[#actions + 1] = { T("Join %s", f.name), function()
-			session.join("steam", f.key, f.name)
-			menu.open() -- back to the panel: "Connecting to ..." and the lobby once in
-		end }
-	end
-
-	if #actions == 0 then
-		actions[1] = { "No friends in Intravenous 2 right now" }
-	end
-
-	actions[#actions + 1] = { "Refresh", menu.openJoinFriend }
-	menu.dialog("Join friend", actions)
-end
-
 -- Settings: name, colour, max players. Saved as key=value lines in the save folder (%APPDATA%\intravenous2),
 -- parsed with patterns, never run as code: the file is shared with whatever else writes there.
 menu.SETTINGS_FILE = "coop_settings.txt"
@@ -160,6 +143,9 @@ end
 function menu.rulesChanged()
 	menu.saveSettings()
 	sendRules()
+	if COOP.gear then
+		COOP.gear.send()
+	end
 
 	-- Lives left travel with the bleed state: send it now, after the frame that applies the new rules.
 	menu.resendBleed = true
@@ -377,137 +363,36 @@ end
 
 table.insert(COOP.frameFns, flushIdentity)
 
--- The panel rebuilds itself when its layout changes (state, who's in, level loaded). Names and colours are
--- updated in place: a rebuild would take away the text box or slider you're using.
-local function sessionKey()
-	local parts = { tostring(session.role), tostring(session.state), tostring(session.maxPlayers),
-		tostring(game.worldObject ~= nil), tostring(COOP.banner),
-		tostring(COOP.rules.ff), tostring(COOP.rules.outlines), tostring(COOP.rules.lives) }
+-- Panel builder for the co-op windows (coop/menu_mp.lua, the server browser, other mods): a frame filled top to
+-- bottom in unscaled coordinates, ui.y being the top of the next row. ui.finish() sizes, centres and shows it as
+-- the co-op window (menu.frame; menu.close() removes it).
+local menuUI = {}
+COOP.menuUI = menuUI
+menuUI.W = 480 -- panel width (unscaled)
+menuUI.COLORS = { GOLD = "#ffd34d", GREEN = "#7dff8a", RED = "#ff6b6b", GREY = "#9aa3a8", LINE = "#3a4448" }
+menuUI.rgb = rgb
 
-	for n = 1, 4 do
-		parts[#parts + 1] = session.roster[n] and "+" or "-"
-	end
-
-	return table.concat(parts, "|")
-end
-
-local function rowText(n, e)
-	return e.name .. (n == 1 and T("  (host)") or "") .. (n == session.myId() and T("  (you)") or "")
-end
-
-local function rowColor(e)
-	return rgb(type(e.color) == "string" and e.color:match("^#%x%x%x%x%x%x$") or "#ffffff")
-end
-
-gui.register("CoopMenuFrame", {
-	think = function(self, ...)
-		local base = self.baseClass.think
-		local r = base and base(self, ...)
-
-		if menu.frame == self and self.coopKey and self.coopKey ~= sessionKey() then
-			COOP.log.guard("menu refresh", menu.open, self.coopView)
-		elseif menu.frame == self and self.coopConnect then
-			local secs = love.timer.getTime() - (session.joinStartedAt or love.timer.getTime())
-			local tries = COOP.net.transport.joinAttempts or 0
-			local text = T("Waiting for an answer%-3s  %d s%s", string.rep(".", math.floor(secs * 2) % 4),
-				secs, tries > 1 and T(", attempt %d", tries) or "")
-
-			if text ~= self.coopConnectText then
-				self.coopConnectText = text
-				self.coopConnect:setText(text)
-			end
-		elseif menu.frame == self then
-			for n, row in pairs(self.coopRows or {}) do
-				local e = session.roster[n]
-
-				if e and row.text ~= rowText(n, e) then
-					row.text = rowText(n, e)
-					row.label:setText(row.text)
-				end
-
-				if e then
-					row.swatch.drawColor = rowColor(e)
-				end
-			end
-		end
-
-		return r
-	end,
-	-- Closing a sub-window (X, Esc) returns to the Multiplayer window.
-	kill = function(self, ...)
-		local back = self.coopBack and menu.frame == self
-
-		self.baseClass.kill(self, ...)
-
-		if back then
-			menu.frame = nil
-			COOP.log.guard("menu back", menu.open)
-		end
-	end,
-}, "Frame")
-
-local W = 480 -- panel width (unscaled)
-local GOLD, GREEN, RED, GREY, LINE = "#ffd34d", "#7dff8a", "#ff6b6b", "#9aa3a8", "#3a4448"
-
--- The name randomizer only knows two names.
-menu.RANDOM_NAMES = { "Steve", "Sean" }
-
-local function count()
-	local c = 0
-
-	for _ in pairs(session.roster) do
-		c = c + 1
-	end
-
-	return c
-end
-
--- What the panel says at the top: where you are and what to do next.
-local function status()
-	local inLevel = game.worldObject ~= nil
-	local host = session.roster[1] and session.roster[1].name or session.joinLabel or T("the host")
-
-	if session.role == "host" then
-		if count() <= 1 then
-			return GOLD, T("Hosting - waiting for friends. Invite them below, or they pick you under Join friend.")
-		elseif inLevel then
-			return GREEN, T("In game - friends who join now come straight to you.")
-		end
-
-		return GREEN, T("Your friends are in! Close this window and load a save or start a level - everyone joins you there.")
-	elseif session.role == "client" then
-		if inLevel then
-			return GREEN, T("In game with %s.", host)
-		end
-
-		return GREEN, T("Connected! Waiting for %s to load a level. You can change your name and colour meanwhile.", host)
-	elseif session.state == "offline" and session.stateReason and session.stateReason ~= "left" then
-		return RED, T("Couldn't connect: %s", T(session.stateReason))
-	end
-
-	return GREY, T("Play the campaign together with up to 3 friends. Pick a name and colour, then host a game or join a friend.")
-end
-
-function menu.open(view)
+-- opts: { width, class (a Frame subclass) }.
+function menuUI.panel(title, opts)
+	opts = opts or {}
 	menu.close()
 
-	local s = COOP.settings
-	local frame = gui.create("CoopMenuFrame")
+	local W = opts.width or menuUI.W
+	local frame = gui.create(opts.class or "Frame")
+	local ui = { frame = frame, y = 35, W = W }
 
 	frame:setAnimated(false)
 	frame:setAlphaTarget(1)
 	frame:setFont("pixellari24")
-	frame:setTitle(T("Multiplayer"))
+	frame:setTitle(T(title))
 	frame:addDepth(1000)
 
-	local y = 35
-
-	local function label(text, x, hex, font)
+	function ui.label(text, x, hex, font)
 		local l = gui.create("Label", frame)
 
 		l:setFont(font or "pixellari22")
 		l:setText(T(text))
-		l:setPos(_S(x), _S(y + 4))
+		l:setPos(_S(x), _S(ui.y + 4))
 
 		if hex then
 			l:setTextColor(rgb(hex))
@@ -517,7 +402,7 @@ function menu.open(view)
 	end
 
 	-- Wrapped text, one Label per line (Labels don't wrap to a width we choose).
-	local function paragraph(text, hex)
+	function ui.paragraph(text, hex)
 		local probe = gui.create("Label", frame)
 		local line = ""
 
@@ -527,8 +412,8 @@ function menu.open(view)
 
 		local function flush()
 			if line ~= "" then
-				label(line, 10, hex, "pixellari18")
-				y = y + 20
+				ui.label(line, 10, hex, "pixellari18")
+				ui.y = ui.y + 20
 				line = ""
 			end
 		end
@@ -548,12 +433,12 @@ function menu.open(view)
 
 		flush()
 		probe:kill()
-		y = y + 8
+		ui.y = ui.y + 8
 	end
 
 	-- A plain colour box (Panel draws drawColor as is); inside a button it leaves the clicks to the button.
-	local function swatch(parent, x, py, w, h, hex)
-		local p = gui.create("Panel", parent)
+	function ui.swatch(x, py, w, h, hex, parent)
+		local p = gui.create("Panel", parent or frame)
 
 		p:setPos(_S(x), _S(py))
 		p:setSize(w, h)
@@ -564,10 +449,10 @@ function menu.open(view)
 		return p
 	end
 
-	local function button(text, x, w, fn)
+	function ui.button(text, x, w, fn)
 		local b = gui.create("CoopActionButton", frame)
 
-		b:setPos(_S(x), _S(y))
+		b:setPos(_S(x), _S(ui.y))
 		b:setSize(w, 30)
 		b:setFont("pixellari22")
 		b:setText(T(text))
@@ -576,395 +461,40 @@ function menu.open(view)
 		return b
 	end
 
-	local function row(h)
-		y = y + (h or 35)
+	-- Buttons side by side across the panel: { { text, fn }, ... }, then the next row.
+	function ui.buttonRow(list)
+		local gap = 5
+		local w = (W - 20 - gap * (#list - 1)) / #list
+
+		for i, b in ipairs(list) do
+			ui.button(b[1], 10 + (i - 1) * (w + gap), w, b[2])
+		end
+
+		ui.row()
 	end
 
-	local function divider()
-		swatch(frame, 10, y + 4, W - 20, 2, LINE)
-		y = y + 14
+	function ui.row(h)
+		ui.y = ui.y + (h or 35)
 	end
 
-	local function heading(text)
-		label(T(text):upper(), 10, GREY, "pixellari18")
-		y = y + 26
+	function ui.divider()
+		ui.swatch(10, ui.y + 4, W - 20, 2, menuUI.COLORS.LINE)
+		ui.y = ui.y + 14
 	end
 
-	local function finish()
-		frame:setSize(W, y + 5)
+	function ui.heading(text)
+		ui.label(T(text):upper(), 10, menuUI.COLORS.GREY, "pixellari18")
+		ui.y = ui.y + 26
+	end
+
+	function ui.finish()
+		frame:setSize(W, ui.y + 5)
 		frame:center()
 		frameController:push(frame)
-		frame.coopKey = sessionKey()
 		menu.frame = frame
 	end
 
-	-- Joining: a loader and Cancel until the host answers; the lobby replaces it by itself (the state changes).
-	if session.role == "client" and session.state ~= "ready" then
-		paragraph(T("Attempting to connect to %s", tostring(session.joinLabel or T("the host"))), GOLD)
-		frame.coopConnect = label("", 10, GREY, "pixellari18")
-		row(34)
-		button("Cancel", 10, W - 20, function()
-			session.leave("left")
-			menu.open()
-		end)
-		row()
-		finish()
-
-		return
-	end
-
-	-- Host settings: a window of its own from the lobby's button; Back, X and Esc return to the lobby.
-	if view == "host" and session.role == "host" then
-		frame:setTitle(T("Host settings"))
-		frame.coopView, frame.coopBack = "host", true
-
-		-- One row of choices; the picked one is underlined in gold.
-		local function choices(title, options, current, pick)
-			label(title, 10)
-
-			-- Wide enough for the translated text; a row that then runs past the panel starts further left.
-			local ws, total = {}, -4
-			local probe = gui.create("Label", frame)
-
-			probe:setFont("pixellari22")
-
-			for i, o in ipairs(options) do
-				probe:setText(T(o[1]))
-				ws[i] = math.max(o[3] or 64, math.ceil((probe:getTextDimensions()) * W / _S(W)) + 16)
-				total = total + ws[i] + 4
-			end
-
-			probe:kill()
-
-			local x = math.min(130, W - 10 - total)
-
-			for i, o in ipairs(options) do
-				local w = ws[i]
-
-				button(o[1], x, w, function()
-					pick(o[2])
-					menu.rulesChanged()
-					menu.open("host")
-				end)
-
-				if o[2] == current then
-					swatch(frame, x, y + 31, w, 3, GOLD)
-				end
-
-				x = x + w + 4
-			end
-
-			row(40)
-		end
-
-		-- Fewer slots than players already in isn't offered.
-		local players = {}
-
-		for n = math.max(2, count()), 4 do
-			players[#players + 1] = { tostring(n), n }
-		end
-
-		choices("Max players", players, session.maxPlayers, function(v)
-			s.maxPlayers = v
-			session.maxPlayers = v
-		end)
-		choices("Friendly fire", { { "On", true }, { "Off", false } }, s.ff, function(v) s.ff = v end)
-		choices("Outlines", { { "On", true }, { "Off", false } }, s.outlines, function(v) s.outlines = v end)
-		choices("Lives", {
-			{ "Infinite", -1, 82 }, { "5", 5, 44 }, { "3", 3, 44 }, { "1", 1, 44 }, { "Dead = dead", 0, 108 },
-		}, s.lives, function(v) s.lives = v end)
-		paragraph("Lives: how often each player can be revived per level. Joiners get your settings right away.", GREY)
-		button("Back", 10, W - 20, function()
-			menu.open()
-		end)
-		row()
-		finish()
-
-		return
-	end
-
-	local statusHex, statusText = status()
-
-	paragraph(statusText, statusHex)
-	divider()
-
-	-- You: name and colour --------------------------------------------------------------------------------
-	heading("You")
-
-	local steamName = steam.available and steam.myName() or T("Player")
-
-	label("Name", 10)
-	local name = gui.create("CoopTextBox", frame)
-	name:setPos(_S(120), _S(y))
-	name:setSize(W - 230, 30)
-	name:setFont("pixellari22")
-	name:setMaxText(24)
-	name:setGhostText(steamName)
-	name:setText(s.name or "")
-	name.coopChanged = function(t)
-		s.name = t
-		menu.identityChanged()
-	end
-	button("Random", W - 102, 92, function()
-		local names = menu.RANDOM_NAMES
-		local pick = names[math.random(#names)]
-
-		-- Pressing it again always changes the name.
-		for i, n in ipairs(names) do
-			if n == s.name then
-				pick = names[i % #names + 1]
-			end
-		end
-
-		s.name = pick
-		name:setText(pick)
-		menu.identityChanged()
-	end).coopId = "randomName"
-	row()
-
-	-- Colour: hex box, preview, Random and Auto, then OKLCH sliders. Auto (nothing saved) = the colour of your
-	-- player slot; the sliders then show that colour.
-	local myN = session.role and session.myId()
-	-- myId is 0 while connecting (no slot yet): slot 1's colour until the host assigns one.
-	local autoHex = session.DEFAULT_COLORS[myN] or session.DEFAULT_COLORS[1]
-	local shown = s.color or autoHex
-	-- Chroma is relative: 0-100% of the most vivid colour the screen can show at this lightness and hue, so
-	-- the whole slider does something (absolute chroma ran out of gamut halfway for most hues).
-	local L, Crel, H
-	local sliders, preview, hexBox = {}, nil, nil
-
-	local function fromHex(hex6)
-		local c
-
-		L, c, H = color.toOklch(hex6)
-
-		local max = color.maxChroma(L, H)
-
-		Crel = max > 0 and math.min(1, c / max) or 0
-	end
-
-	local function current()
-		return color.fromOklch(L, Crel * color.maxChroma(L, H), H)
-	end
-
-	fromHex(shown)
-
-	-- Under each slider a strip of where it goes from here.
-	local STRIP = 24
-
-	local function updateStrips()
-		for _, sl in ipairs(sliders) do
-			for i, cell in ipairs(sl.coopStrip) do
-				cell.drawColor = rgb(sl.coopAt((i - 0.5) / STRIP))
-			end
-		end
-	end
-
-	local function apply(newHex, from)
-		s.color = newHex
-		shown = newHex or autoHex
-		preview.drawColor = rgb(shown)
-
-		if from ~= "hex" then
-			hexBox:setText(newHex or "")
-		end
-
-		if from ~= "slider" then
-			fromHex(shown)
-
-			for _, sl in ipairs(sliders) do
-				sl.coopSilent = true
-				sl:setValue(sl.coopGet())
-				sl.coopSilent = false
-			end
-		end
-
-		updateStrips()
-		menu.identityChanged()
-	end
-
-	label("Colour", 10)
-	hexBox = gui.create("CoopTextBox", frame)
-	hexBox:setPos(_S(120), _S(y))
-	hexBox:setSize(110, 30)
-	hexBox:setFont("pixellari22")
-	hexBox:setMaxText(7)
-	hexBox:setGhostText(T("auto"))
-	hexBox:setText(s.color or "")
-	hexBox.coopChanged = function(t)
-		-- Taken once it's a full #rrggbb, or empty (auto); half-typed, the last good colour stays.
-		local h6 = t:match("^%s*#?(%x%x%x%x%x%x)%s*$")
-
-		if h6 then
-			apply("#" .. h6:lower(), "hex")
-		elseif t:match("^%s*$") then
-			apply(nil, "hex")
-		end
-	end
-	preview = swatch(frame, 238, y, 34, 30, shown)
-	button("Random", W - 200, 92, function()
-		apply(color.random())
-	end).coopId = "randomColor"
-	button("Auto", W - 102, 92, function()
-		apply(nil)
-	end)
-	row(38)
-
-	local function slider(title, max, get, set, fmt, at)
-		label(title, 10, nil, "pixellari18")
-
-		local sl = gui.create("CoopSlider", frame)
-		local w = W - 130
-
-		sl:setPos(_S(120), _S(y + 2))
-		sl:setSize(w, 22)
-		sl:setFont("pixellari18")
-		sl:setBaseText("")
-		sl:setMinMax(0, max)
-		sl.coopFormat = fmt
-		sl.coopGet = get
-		sl.coopAt = at
-		sl.coopStrip = {}
-
-		for i = 1, STRIP do
-			local x0 = math.floor((i - 1) * w / STRIP)
-
-			sl.coopStrip[i] = swatch(frame, 120 + x0, y + 26, math.floor(i * w / STRIP) - x0, 5, "#000000")
-		end
-
-		sl.coopSilent = true
-		sl:setValue(get())
-		sl.coopSilent = false
-		sl.coopChanged = function(v)
-			set(v)
-			apply(current(), "slider")
-		end
-		sliders[#sliders + 1] = sl
-		y = y + 38
-	end
-
-	slider("Lightness", 100, function() return L * 100 end, function(v) L = v / 100 end,
-		function(v) return string.format("%d%%", v + 0.5) end,
-		function(t) return color.fromOklch(t, Crel * color.maxChroma(t, H), H) end)
-	slider("Chroma", 100, function() return Crel * 100 end, function(v) Crel = v / 100 end,
-		function(v) return string.format("%d%%", v + 0.5) end,
-		function(t) return color.fromOklch(L, t * color.maxChroma(L, H), H) end)
-	slider("Hue", 360, function() return H end, function(v) H = v end,
-		function(v) return string.format("%d", v + 0.5) end,
-		function(t) return color.fromOklch(L, Crel * color.maxChroma(L, t * 360), t * 360) end)
-	updateStrips()
-	paragraph("Auto gives you your player slot's colour: cyan, orange, green or pink.", GREY)
-
-	divider()
-
-
-	if session.role then
-		-- Lobby: who's here -----------------------------------------------------------------------------------
-		heading(T("Lobby  %d/%d", count(), session.maxPlayers))
-
-		frame.coopRows = {}
-
-		for n = 1, session.maxPlayers do
-			local e = session.roster[n]
-
-			label(tostring(n), 14, GREY)
-
-			if e then
-				local r = { swatch = swatch(frame, 34, y + 4, 26, 22, "#ffffff"), text = rowText(n, e) }
-
-				r.swatch.drawColor = rowColor(e)
-				r.label = label(r.text, 70)
-				frame.coopRows[n] = r
-			else
-				label("open slot", 70, GREY)
-			end
-
-			row(30)
-		end
-
-		row(10)
-
-		if session.role == "client" then
-			-- The host's rules, read-only here ----------------------------------------------------------------
-			local r = COOP.rules
-			local lives = "Infinite"
-
-			for _, o in ipairs(menu.LIVES) do
-				if o[2] == (r.lives or -1) then
-					lives = o[1]
-				end
-			end
-
-			heading("Host rules")
-			label(T("Friendly fire %s   Outlines %s   Lives %s", T(r.ff and "on" or "off"), T(r.outlines and "on" or "off"), T(lives)),
-				10, GREY, "pixellari18")
-			row(30)
-		else
-			button("Host settings", 10, W - 20, function()
-				menu.open("host")
-			end)
-			row()
-		end
-
-		if session.role == "host" and steam.available then
-			button("Invite friends (Steam overlay)", 10, W - 20, steam.openFriendsOverlay)
-			row()
-			-- For friends who can't see you in Steam (Invisible, hidden game details): they paste it under Play.
-			button("Copy invite code", 10, W - 20, function()
-				G.love.system.setClipboardText(steam.key(steam.me()))
-				COOP.notify("Invite code copied - send it to a friend, they pick Join with copied code", 6)
-			end)
-			row()
-		end
-
-		if session.role == "host" and count() > 1 and not game.worldObject then
-			button("Done - pick a save or level", 10, W - 20, menu.close)
-			row()
-		end
-
-		button("Leave session", 10, W - 20, function()
-			session.leave("left")
-			menu.open()
-		end)
-		row()
-	else
-		-- Host / join ---------------------------------------------------------------------------------------------
-		heading("Play")
-
-		if steam.available then
-			button("Host game", 10, W - 20, function()
-				session.host("steam", { maxPlayers = s.maxPlayers })
-				menu.open()
-			end)
-			row()
-			button("Join friend", 10, W - 20, menu.openJoinFriend)
-			row()
-			button("Join with copied code", 10, W - 20, function()
-				if not steam.joinCode(G.love.system.getClipboardText()) then
-					COOP.notify("No invite code copied - ask the host for theirs (Copy invite code)", 6)
-				end
-			end)
-			row()
-			button("Invite friends (Steam overlay)", 10, W - 20, steam.openFriendsOverlay)
-			row()
-		else
-			paragraph("Steam isn't running, so online play is unavailable. Start Steam and restart the game.", RED)
-		end
-
-		if COOP.DEBUG then
-			button("Host (local test)", 10, (W - 25) / 2, function()
-				session.host("enet", { maxPlayers = s.maxPlayers })
-				menu.open()
-			end)
-			button("Join localhost", 15 + (W - 25) / 2, (W - 25) / 2, function()
-				session.join("enet", "127.0.0.1:" .. COOP.net.transport.PORT, "localhost")
-				menu.open()
-			end)
-			row()
-		end
-	end
-
-	finish()
+	return ui
 end
 
 local function createButton(self, cfg, parent)

@@ -1,17 +1,21 @@
 -- Player sync, symmetric on both sides: each side owns its local player (slot 1, moved by its own keyboard/
 -- mouse/pad) and shows the other side's player in slot 2, driven by a "net" input source.
---   ps  (unreliable, ~30 Hz): position, velocity-derived move axes, look angle -> feeds the remote's source,
---       plus a position correction so the remote can't drift.
+--   ps  (unreliable, COOP.PS_RATE Hz, 12 by default): position, velocity, move axes, look angle -> feeds the
+--       remote's source, plus a position correction toward where the owner is now (position + velocity * age).
 --   act (reliable): discrete actions (fire, aim, reload, melee, sprint, weapon select, prone), replayed on the
 --       remote actor through the same playerActor methods the game's input calls.
 --   hp  (reliable, relayed): this machine's own player's health/death. Each player owns itself: its copies
 --       elsewhere only lose health or die through this (hits on a copy go to its owner, coop/net/hits.lua).
 
 local sp = {
-	RATE = 1 / 30,
+	-- ps per second: COOP.PS_RATE, read at every send so another mod can change it (PVP may want 60). 30 Hz was a
+	-- third of all traffic (netcap.py, 2026-10-28); between packets the copy walks on the streamed move axes.
+	PS_RATE = 12,
 	SNAP_DIST = 64, -- farther than this from the reported position: teleport
-	NUDGE = 0.25, -- otherwise close this fraction of the gap per frame
-	HP_RATE = 0.2,
+	LERP = 15, -- otherwise close the gap at this rate per second (0.25 a frame at 60 fps, as before)
+	LEAD_MAX = 0.25, -- aim at position + velocity * (packet age + half the round trip), at most this many seconds
+	HP_RATE = 0.2, -- check for a change this often
+	HP_KEEP = 1, -- unchanged health still goes out this often
 	timer = 0,
 	hpTimer = 0,
 	states = {}, -- latest ps per remote player (network ID -> msg)
@@ -139,6 +143,11 @@ local function sendState()
 	local mx, my = moveAxes(p)
 	local ax, ay = COOP.net.own.attention(p)
 	local wid, mag, reserve = ammoOf(p)
+	local vx, vy = 0, 0
+
+	if p.body and not p.body:isDestroyed() then
+		vx, vy = p.body:getLinearVelocity()
+	end
 
 	-- Our world isn't running (pause menu, loadout screen, waiting for a teammate): the level clock stood still since
 	-- the last state. The ownership referee hands what we own to someone whose world runs (coop/net/own.lua).
@@ -149,8 +158,10 @@ local function sendState()
 
 	session.send({
 		t = "ps",
-		x = p.x,
-		y = p.y,
+		x = math.floor(p.x + 0.5), -- whole units: a double costs 9 bytes, a small integer 1-3
+		y = math.floor(p.y + 0.5),
+		vx = math.floor(vx + 0.5),
+		vy = math.floor(vy + 0.5),
 		mx = mx,
 		my = my,
 		look = p.targetLookAngRad or p:getViewAngleRad(),
@@ -163,19 +174,34 @@ local function sendState()
 		rs = reserve,
 		st = p.state and p.state.id,
 		vi = p.state and p.state.id == "player_vent" and p.state.targetIndex or nil, -- tile along the vent shaft
+		-- Closet object id while entering/hiding: copies that missed the interact still look outside (PVP 2026-10-23).
+		ci = p.state and p.state.CLOSET and p.state.getCloset and p.state:getCloset() and p.state:getCloset().getID and p.state:getCloset():getID() or nil,
 	}, false)
 end
 
 -- Teammates' crosshairs: the distance from the body comes from the one shared aim data, i.e. this screen's
 -- mouse. Use the distance that teammate aims at instead (ps.ad).
+-- Only drawn with the F8 debug view on: a dot showing where someone else aims gave them away (PVP: "someone is
+-- aiming at me, but from where?"). The sprite alpha override applies when think() rebuilds the sprites.
 do
 	local crosshair = COOP.native.G.gui.getClassTable("WeaponCrosshair")
 	local origUpdate = crosshair and crosshair.updateCrosshair
+	local origDraw = crosshair and crosshair.draw
+
+	local function mate(self)
+		local owner = self.weaponOwner
+
+		return owner and owner ~= P[1] and owner.coopNet
+	end
 
 	if origUpdate then
 		crosshair.updateCrosshair = function(self, ...)
-			local owner = self.weaponOwner
-			local s = owner and owner ~= P[1] and owner.coopNet and sp.states[owner.coopNet]
+			local n = mate(self)
+			local s = n and sp.states[n]
+
+			if n then
+				self:setSpriteAlphaOverride(COOP.log.visible and 1 or 0)
+			end
 
 			if not (s and s.ad) then
 				return origUpdate(self, ...)
@@ -183,6 +209,17 @@ do
 
 			self.mouseDistance = s.ad
 			self:verifyHit()
+		end
+	end
+
+	if origDraw then
+		-- the reload / spread circles are drawn here, not as sprites
+		crosshair.draw = function(self, ...)
+			if mate(self) and not COOP.log.visible then
+				return
+			end
+
+			return origDraw(self, ...)
 		end
 	end
 end
@@ -268,7 +305,8 @@ end, game.EVENTS.FINISHED_LOAD)
 -- is the same on all machines: a player's drop is tagged by its owner and sent as "wdrop" (exact spot); the
 -- other machines drop the same weapon from their copy of that player and give it that tag. A goon's drop
 -- happens on every machine (deaths/knockouts come from the host) and is tagged from the goon's ID.
---   wdrop (reliable, relayed): { wid, typ = weapon type ID, x, y }
+--   wdrop (reliable, relayed): { wid, typ = weapon type ID, x, y, w = weapon:save(), d = death drop,
+--     am, an = ammo ID and count of the death drop's ammo box (tag wid .. "a") }
 local lastDropped = nil -- dropped_weapon object created by the drop in progress
 local dropSeq = 0
 
@@ -289,7 +327,7 @@ do
 	end
 
 	-- Tags survive saves, so a joiner loading the host's world knows them too: guns, goons' keys, thrown knives.
-	for _, name in ipairs({ "dropped_weapon", "keycard", "keychain", "throwing_knife" }) do
+	for _, name in ipairs({ "dropped_weapon", "keycard", "keychain", "throwing_knife", "ammo_pickup" }) do
 		local cls = objects.getClassData(name)
 		local origSave, origLoad = cls and cls.save, cls and cls.load
 
@@ -327,6 +365,51 @@ if origGoonDrop then
 	end
 end
 
+-- Loose rounds next to a dropped gun, as the game drops ammo it can't carry (playerActor.dropOverflowAmmo).
+local function ammoBox(id, n, x, y, wid)
+	local o = COOP.native.G.objects.create("ammo_pickup")
+
+	o:setPos(x + 8, y)
+	o:assignID()
+	o:setAmmo(id, n)
+	o:onPlacedIntoMap()
+	o.coopWid, o.coopDeath = wid, true
+
+	return o
+end
+
+-- A death drop: the player's whole reserve for the dropped gun goes into a box beside it, tagged like the gun.
+local function dropReserve(p, gun, msg)
+	local id = gun.weapon and gun.weapon:getAmmoType()
+	local n = id and id ~= "unused" and p:getAmmo(id) or 0
+
+	gun.coopDeath = true
+
+	if n > 0 then
+		p:removeAmmo(id, n)
+		ammoBox(id, n, msg.x, msg.y, msg.wid .. "a")
+		msg.am, msg.an = id, n
+	end
+end
+
+-- Killed for good (coop/revive.lua: bled out or out of lives; in PVP every down, lives are 0): the gun in hand
+-- hits the floor as it was, with this player's reserve for it in an ammo box next to it, for anyone to take.
+-- Only the player's own machine drops; copies get it as one "wdrop" (d = death, am/an = the box).
+-- ponytail: a dead-for-good player reaches the next level without that gun and ammo, like a teammate who lost it.
+function sp.deathDrop(p)
+	local w = p == P[1] and sp.online() and p.weapon
+
+	if not w or not w.getAmmoType or (w.canDrop and not w:canDrop()) then
+		return
+	end
+
+	sp.deathDropping = true
+	-- noOverflow: the reserve goes in one tagged box; the game's own overflow boxes would only be on this screen.
+	-- noEquip: a body doesn't draw its next gun (that brought the weapon HUD back on a spectating screen).
+	COOP.log.guard("death drop", p.dropWeapon, p, w, true, true)
+	sp.deathDropping = false
+end
+
 local origPlayerDrop = playerActor.dropWeapon
 
 function playerActor.dropWeapon(self, w, ...)
@@ -342,7 +425,16 @@ function playerActor.dropWeapon(self, w, ...)
 	if obj and self == P[1] and not context.inSwap() and not sp.applyingDrop and sp.online() then
 		dropSeq = dropSeq + 1
 		obj.coopWid = session.myId() .. ":" .. dropSeq
-		session.send({ t = "wdrop", wid = obj.coopWid, typ = w and w:getID(), x = obj.x, y = obj.y }, true)
+
+		-- The gun as it was (mag, chamber, mods, ammo type): the floor copies used to start with default ammo.
+		local msg = { t = "wdrop", wid = obj.coopWid, typ = w and w:getID(), x = obj.x, y = obj.y, w = obj.weapon and obj.weapon:save() }
+
+		if sp.deathDropping then
+			msg.d = true
+			COOP.log.guard("death drop ammo", dropReserve, self, obj, msg)
+		end
+
+		session.send(msg, true)
 	elseif obj and self ~= P[1] and P.api.isCoopPlayer(self) and not sp.applyingDrop and sp.online() then
 		-- A teammate's copy dropping on its own (swap on a replayed pickup, death): only the owner's wdrop puts
 		-- a gun on the floor, else the floor got an extra one and the next wdrop took the wrong gun.
@@ -428,6 +520,45 @@ for _, name in ipairs({ "enableNVG", "disableNVG" }) do
 	end
 end
 
+-- With only the flag on, the game stopped moving the copy's normal view cone (it moves the NVG cone instead), so
+-- the cone froze where NVG went on: a second, stale light scene on this screen until NVG went off again.
+do
+	local orig = playerActor.updateViewConePosition
+
+	function playerActor.updateViewConePosition(self, ...)
+		if self.nvgActive and sp.online() and self ~= P[1] and P.api.isCoopPlayer(self) then
+			self.nvgActive = false
+			local ok, err = pcall(orig, self, ...)
+			self.nvgActive = true
+
+			if not ok then
+				error(err, 0)
+			end
+
+			return
+		end
+
+		return orig(self, ...)
+	end
+end
+
+-- DLC armor (Supporter Pack) exists only in its owners' games. A teammate wearing it crashed loadArmor here
+-- (armor.instantiate of an unknown id) before loadWeapons ran, so their copy spawned with no guns.
+-- Unknown armor loads as none; loadWeapons already skips unknown guns.
+do
+	local orig = playerActor.loadArmor
+	local byID = COOP.native.G.armor.registeredByID
+
+	function playerActor.loadArmor(self, data, ...)
+		if data and data.armor and not byID[data.armor.id] then
+			COOP.log.info("armor " .. tostring(data.armor.id) .. " isn't in this game (DLC?): loaded without it")
+			data.armor = nil
+		end
+
+		return orig(self, data, ...)
+	end
+end
+
 session.on("wdrop", function(msg)
 	local r = P.api.actorFor(msg.n)
 
@@ -437,7 +568,6 @@ session.on("wdrop", function(msg)
 
 	-- The gun is made from its type, not taken from the copy: after a same-type swap (pick up a Deagle, drop
 	-- your Deagle) the copy's Deagle is the new one. The copy's inventory follows the owner's "loadout".
-	-- ponytail: the floor gun starts with default ammo; send the owner's mag count if that shows.
 	lastDropped = nil
 	sp.applyingDrop = true
 	COOP.log.guard("wdrop gun", function()
@@ -445,9 +575,37 @@ session.on("wdrop", function(msg)
 	end)
 	sp.applyingDrop = false
 
-	if lastDropped then
-		lastDropped.coopWid = msg.wid
-		lastDropped:setPos(msg.x, msg.y)
+	local gun = lastDropped
+
+	if gun then
+		gun.coopWid = msg.wid
+		gun:setPos(msg.x, msg.y)
+
+		-- The owner's mag, chamber and mods, through the game's own loader (it swaps in a fresh weapon).
+		if msg.w and msg.w.id == msg.typ then
+			COOP.log.guard("wdrop gun state", gun.loadWeaponData, gun, { weapon = msg.w })
+		end
+	end
+
+	if msg.d then
+		if gun then
+			gun.coopDeath = true
+		end
+
+		-- Dead players send no "loadout": their copy here still held the gun.
+		local held = r.getWeaponByClass and r:getWeaponByClass(msg.typ)
+
+		if held then
+			COOP.log.guard("death drop: copy lets go", function()
+				-- No next gun to hand, as on the owner's side (deathDrop).
+				r:removeWeapon(held, true)
+				held:remove()
+			end)
+		end
+
+		if msg.am and (msg.an or 0) > 0 then
+			COOP.log.guard("death drop ammo box", ammoBox, msg.am, msg.an, msg.x, msg.y, msg.wid .. "a")
+		end
 	end
 end)
 
@@ -517,6 +675,73 @@ reconcile = function(r, s, dt)
 	r.coopMismatch = (r.coopMismatch or 0) + dt
 
 	if r.coopMismatch < 0.6 then
+		return
+	end
+
+	-- The owner crawled into a vent but the replayed interact missed, so the copy stood outside it while its
+	-- owner was in the vent (PVP, 2026-10-22). It climbs in through the nearest entry; the tile sync in
+	-- sp.update moves it along the shaft.
+	if theirs == "player_vent" and FREE[mine] and r.coopMismatch >= 1 then
+		r.coopMismatch = 0
+
+		local best, bestD = nil, 200 * 200
+
+		for _, o in ipairs(game.worldObject and game.worldObject.objects or {}) do
+			if o.getInside and o.ventShaft then
+				local d = (o.x - r.x) ^ 2 + (o.y - r.y) ^ 2
+
+				if d < bestD then
+					best, bestD = o, d
+				end
+			end
+		end
+
+		if best then
+			COOP.log.info("P" .. tostring(r.coopNet) .. " copy missed the vent -> climbing in")
+			context.run(r, KEYBOARD, function()
+				best:getInside(r)
+			end)
+		end
+
+		return
+	end
+
+	-- Same for closets: int often returned "no option" while the owner was already inside, so the copy stood
+	-- in the open next to the closet (PVP logs 2026-10-23). Prefer the streamed closet id, else nearest.
+	if (theirs == "player_closet" or theirs == "player_closet_enter") and FREE[mine] and r.coopMismatch >= 1 then
+		r.coopMismatch = 0
+
+		local closet = s.ci and game.getObjectByID(s.ci)
+
+		if not (closet and closet.getInside) then
+			local best, bestD = nil, 120 * 120
+
+			for _, o in ipairs(game.worldObject and game.worldObject.objects or {}) do
+				if o.class == "closet" and o.getInside then
+					local cx, cy = o.x, o.y
+
+					if o.getCenter then
+						cx, cy = o:getCenter()
+					end
+
+					local d = (cx - (s.x or r.x)) ^ 2 + (cy - (s.y or r.y)) ^ 2
+
+					if d < bestD then
+						best, bestD = o, d
+					end
+				end
+			end
+
+			closet = best
+		end
+
+		if closet then
+			COOP.log.info("P" .. tostring(r.coopNet) .. " copy missed the closet -> climbing in")
+			context.run(r, KEYBOARD, function()
+				closet:getInside(r)
+			end)
+		end
+
 		return
 	end
 
@@ -641,8 +866,15 @@ session.on("climb", function(msg)
 	end)
 end)
 
+-- Host: this joiner's player still lives in the world before a reset or load (its new world, a snapshot or the reset
+-- alongside, isn't in yet). Its states describe that old world: after a team wipe and R, the respawned copy snapped to
+-- the last "ps" (where the joiner died) and the snapshot then loaded the joiner there (Steam report 2026-10-28).
+local function oldWorld(n)
+	return sp.awaiting[n] or COOP.net.snapshot.pending[n]
+end
+
 session.on("ps", function(msg)
-	if not sp.awaiting[msg.n] then
+	if not oldWorld(msg.n) then
 		msg.at = love.timer.getTime()
 		sp.states[msg.n] = msg
 	end
@@ -753,13 +985,188 @@ session.on("act", function(msg)
 	end
 end)
 
+-- Vents: going in or out waits for the other screens. The owner asks ("vreq", resent every VENT_RESEND
+-- until answered); each screen puts its copy through the same entry or exit and answers ("vack") once the
+-- copy is really in or out. A lost packet or a missed replay costs a short wait at the vent, not a copy
+-- standing outside while its owner crawls (PVP, 2026-10-22). After VENT_WAIT the owner goes anyway.
+local VENT_RESEND, VENT_WAIT = 0.15, 3
+local ventSeq = 0
+local G = COOP.native.G
+
+local function ventAsk(k, msg, go)
+	if #session.peerIds() == 0 then
+		return go()
+	end
+
+	if sp.vent and sp.vent.k == k then
+		return -- already asking
+	end
+
+	local need = {}
+
+	for _, n in ipairs(session.peerIds()) do
+		need[n] = true
+	end
+
+	ventSeq = ventSeq + 1
+	msg.t, msg.k, msg.seq = "vreq", k, ventSeq
+	sp.vent = { k = k, seq = ventSeq, need = need, t0 = love.timer.getTime(), at = 0, go = go, msg = msg, x = P[1].x, y = P[1].y }
+end
+
+local function ventTick()
+	local v = sp.vent
+	local p = P[1]
+
+	if not v then
+		return
+	end
+
+	local st = p and p.state
+	local gone = not p or p.dead
+		or (v.k == "in" and (st.VENT or (p.x - v.x) ^ 2 + (p.y - v.y) ^ 2 > 64 * 64)) -- walked off
+		or (v.k == "out" and not (st.id == "player_vent" and st.exitAvailable)) -- crawled on
+
+	if gone then
+		sp.vent = nil
+
+		return
+	end
+
+	for n in pairs(v.need) do
+		if not session.roster[n] then
+			v.need[n] = nil -- left the game
+		end
+	end
+
+	local t = love.timer.getTime()
+
+	if next(v.need) and t - v.t0 < VENT_WAIT then
+		if t >= v.at then
+			v.at = t + VENT_RESEND
+			session.send(v.msg, false)
+		end
+
+		return
+	end
+
+	if next(v.need) then
+		COOP.log.info("vent " .. v.k .. ": no answer after " .. VENT_WAIT .. " s, going anyway")
+	end
+
+	sp.vent = nil
+	sp.ventGo = true
+	COOP.log.guard("vent " .. v.k, v.go)
+	sp.ventGo = false
+end
+
+sp.ventTick = ventTick
+
+-- On this screen: put the asker's copy in (or out) like its owner. True once it is.
+local function ventPut(r, msg)
+	if not r or r.dead or r == P[1] then
+		return true -- no copy here to wait for
+	end
+
+	if msg.k == "in" then
+		if not (r.state and r.state.VENT) then
+			local entry = game.getObjectByID(msg.id)
+
+			if not (entry and entry.getInside) then
+				return true
+			end
+
+			context.run(r, KEYBOARD, function()
+				entry:getInside(r)
+			end)
+		end
+
+		return r.state and r.state.VENT
+	end
+
+	if r.state and r.state.id == "player_vent" then
+		r:setPos(msg.x, msg.y)
+		r.state.targetIndex = msg.vi or r.state.targetIndex
+		r.state.exitAvailable = true
+		context.run(r, KEYBOARD, function()
+			r.state:doAttemptExit(msg.prone)
+		end)
+	end
+
+	return not (r.state and r.state.VENT) or r.state.id == "player_vent_exit"
+end
+
+session.on("vreq", function(msg)
+	if ventPut(P.api.actorFor(msg.n), msg) then
+		session.send({ t = "vack", to = msg.n, seq = msg.seq }, false)
+	end
+end)
+
+session.on("vack", function(msg)
+	local v = sp.vent
+
+	if v and msg.to == session.myId() and msg.seq == v.seq then
+		v.need[msg.n] = nil
+	end
+end)
+
+do
+	-- The classes come from the registries: require() of these files returns true, not the table.
+	local entryMod = G.objects.registeredByID.vent_entry
+	local origInside = entryMod and entryMod.getInside
+
+	if origInside then
+		function entryMod.getInside(self, by, ...)
+			if sp.ventGo or not localOnline(by) then
+				return origInside(self, by, ...)
+			end
+
+			local n, args = select("#", ...), { ... }
+
+			ventAsk("in", { id = self:getID() }, function()
+				origInside(self, by, unpack(args, 1, n))
+			end)
+		end
+	end
+
+	local ventState = G.npcStates.registeredByID.player_vent
+	local origExit = ventState and ventState.doAttemptExit
+
+	if origExit then
+		function ventState.doAttemptExit(self, prone, ...)
+			if sp.ventGo or not self.exitAvailable or not localOnline(self.actor) then
+				return origExit(self, prone, ...)
+			end
+
+			local p = self.actor
+
+			ventAsk("out", { x = p.x, y = p.y, vi = self.targetIndex, prone = prone }, function()
+				origExit(self, prone)
+			end)
+		end
+	end
+end
+
 -- Health: each machine sends its own player's.
 local function hpOf(p)
 	return p and { hp = p.health, max = p.maxHealth, dead = p.dead and true or false, x = p.x, y = p.y } or nil
 end
 
 local function sendHP()
-	session.send({ t = "hp", l = { [session.myId()] = hpOf(P[1]) } }, true)
+	local h = hpOf(P[1])
+
+	sp.hpSent = h and (h.hp .. "/" .. tostring(h.max) .. "/" .. tostring(h.dead)) or nil
+	sp.hpSentAt = love.timer.getTime()
+	session.send({ t = "hp", l = { [session.myId()] = h } }, true)
+end
+
+-- The tick's send: on a change, else every HP_KEEP (it was 5 a second, reliable, unchanged).
+local function sendHPIfChanged()
+	local h = hpOf(P[1])
+	local key = h and (h.hp .. "/" .. tostring(h.max) .. "/" .. tostring(h.dead)) or nil
+
+	if key ~= sp.hpSent or love.timer.getTime() - (sp.hpSentAt or -math.huge) >= sp.HP_KEEP then
+		sendHP()
+	end
 end
 
 sp.sendHP = sendHP
@@ -793,18 +1200,28 @@ local function applyHP(p, h)
 	sp.applying = false
 end
 
+-- Host: a joiner still in the world before a reload (dead, after a team wipe) kept sending "down". That went onto
+-- its fresh copy in the checkpoint ("P2 spawned (saved)" then "P2 is down"), the snapshot sent it to the joiner
+-- down, and it never got up at the checkpoint (2026-10-23). Not until it has loaded this world.
+local function staleSender(n)
+	n = tonumber(n)
+
+	return session.isHost() and n and (oldWorld(n) or love.timer.getTime() - (COOP.net.own.resetAt or 0) < 2)
+end
+
 session.on("hp", function(msg)
 	for n, h in pairs(msg.l or {}) do
 		local p = P.api.actorFor(n)
 
-		if p ~= P[1] then
+		if p ~= P[1] and not staleSender(n) then
 			applyHP(p, h)
 		end
 	end
 
-	-- A joiner's own death screen offers R, but resets are the host's call (session).
+	-- A joiner's own death screen offers R, but resets are the host's call (session). PVP restarts rounds by itself.
 	if session.isClient() then
-		local allDown = #P.api.alive() == 0
+		local pvpG = COOP.native.G.PVP
+		local allDown = #P.api.alive() == 0 and not (pvpG and pvpG.match)
 
 		if allDown then
 			COOP.banner = "Everyone is down - waiting for the host to press R"
@@ -875,6 +1292,20 @@ function playerActor.takeDamage(self, damage, damageType, attacker, ...)
 		end
 	end
 
+	-- Friendly fire that lands on this screen's own player: say who (not in PVP, where it's the point).
+	local pvpG = COOP.native.G.PVP
+
+	if self == P[1] and sp.online() and not (pvpG and pvpG.match) then
+		local src = playerSrc(attacker)
+
+		if src and src ~= self and love.timer.getTime() - (sp.ffToastAt or -10) > 3 then
+			local n = P.api.netId(src)
+
+			sp.ffToastAt = love.timer.getTime()
+			COOP.notify(COOP.T("%s shot you", n and COOP.net.session.playerName(n) or COOP.T("A teammate")), 3)
+		end
+	end
+
 	return origTakeDamage(self, damage, damageType, attacker, ...)
 end
 
@@ -902,6 +1333,28 @@ function playerActor._die(self, ...)
 	end
 
 	return origDie(self, ...)
+end
+
+-- A dead player's body stopped bullets: a goon behind a teammate's corpse couldn't be hit. Bullets take anything in
+-- their category that isn't flagged NPC/OBSTACLE/WALL without a height check (bullet.lua rayCastCallback), and a
+-- player is none of those (solo, a dead player is game over). Dead goons lie low and bullets pass over; a dead
+-- player is skipped the same way. Downed (still revivable) players keep their hitbox. The class's callback is
+-- read on every rayCast, so wrapping it covers every bullet.
+do
+	local bullet = COOP.native.G.objects.registeredByID.bullet
+	local origRay = bullet and bullet.rayCastCallback
+
+	if origRay then
+		bullet.rayCastCallback = function(fixture, ...)
+			local u = fixture:getUserData()
+
+			if u and u.PLAYER and u.dead then
+				return 1
+			end
+
+			return origRay(fixture, ...)
+		end
+	end
 end
 
 -- Local slots of remote players: network ID -> slot (2..4), stable while that player stays.
@@ -1029,6 +1482,9 @@ local function levelStartCarries(mapID, restart)
 
 	-- Whoever isn't here is a new player in the next level.
 	sp.plans = {}
+	-- Records are spots in the map they were saved in. The hideout makes no level-start save to replace them, so a
+	-- reset there (Steve knocked out, R) put the joiner at its spot from the last mission: out of bounds (Steam bug).
+	sp.records = {}
 
 	if restart and lsd and lsd.mapID == mapID then
 		for key in pairs(present) do
@@ -1207,6 +1663,11 @@ events:addFunctionReceiver({}, function()
 	end
 end, game.EVENTS.RESET_STARTED)
 
+-- The copies respawn after a reset: their owners' last states are from before it (see oldWorld).
+events:addFunctionReceiver({}, function()
+	sp.states = {}
+end, game.EVENTS.RESET_FINISHED)
+
 function sp.tick(dt)
 	if not sp.online() then
 		sp.states = {}
@@ -1219,13 +1680,14 @@ function sp.tick(dt)
 	sp.timer = sp.timer - dt
 
 	if sp.timer <= 0 then
-		sp.timer = sp.RATE
+		sp.timer = 1 / math.max(1, tonumber(COOP.PS_RATE) or sp.PS_RATE)
 		sendState()
 	end
 
 	sendWeapon()
 	sendInventory()
 	tagKnives()
+	ventTick()
 
 	if session.isHost() and sp.startOpen and not COOP.native.G.loadingScreen:isActive() then
 		takeStartCarries()
@@ -1235,7 +1697,7 @@ function sp.tick(dt)
 
 	if sp.hpTimer <= 0 then
 		sp.hpTimer = sp.HP_RATE
-		sendHP()
+		sendHPIfChanged()
 	end
 
 	for _, r in ipairs(P.api.remotes()) do
@@ -1258,13 +1720,19 @@ function sp.tick(dt)
 		-- Keep the remote actor on the position its owner reports (only while it moves freely or crawls through a
 		-- vent: climbing and closets place the actor themselves).
 		if s and not r.dead and not r.coopPosHold and (FOLLOW[r.state and r.state.id] or inVent) then
-			local dx, dy = s.x - r.x, s.y - r.y
+			-- Toward where the owner is now, not where the packet said it was (as NPC puppets, sync_npcs applyTargets):
+			-- at 12 Hz the copy trailed a running owner by a whole packet and got pulled back between packets.
+			local half = (session.pingTo(r.coopNet) or COOP.net.transport.rtt() or 0) / 2000
+			local lead = math.min(sp.LEAD_MAX, love.timer.getTime() - (s.at or love.timer.getTime()) + half)
+			local dx, dy = s.x + (s.vx or 0) * lead - r.x, s.y + (s.vy or 0) * lead - r.y
 			local d = math.sqrt(dx * dx + dy * dy)
 
 			if d > sp.SNAP_DIST then
 				r:setPos(s.x, s.y)
 			elseif d > 2 then
-				r:setPos(r.x + dx * sp.NUDGE, r.y + dy * sp.NUDGE)
+				local k = math.min(1, dt * sp.LERP)
+
+				r:setPos(r.x + dx * k, r.y + dy * k)
 			end
 		end
 

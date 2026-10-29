@@ -210,8 +210,10 @@ function players.spawn(slot)
 	restoreSingletons(p1, p2)
 
 	local x, y = p1:getPos()
+	local pvpOn = COOP.native and COOP.native.G and COOP.native.G.PVP and COOP.native.G.PVP.match
 
-	p2:setPos(p2:adjustSpawnPosition(x + players.SPAWN_OFFSET, y))
+	-- PVP assigns a real spot. The +32 offset is what put the other player on top of you.
+	p2:setPos(p2:adjustSpawnPosition(x + (pvpOn and 0 or players.SPAWN_OFFSET), y))
 	p2:setCameraEnabled(false)
 	p2.coopNet = COOP.sources[slot] and COOP.sources[slot].netId -- remote player: its network ID
 	P[slot] = p2
@@ -341,9 +343,12 @@ function playerActor.addKey(self, id, ...)
 		sharingKeys = false
 
 		local n = players.netId(self)
-		local name = n == COOP.net.session.myId() and COOP.net.session.myIdentity().name or COOP.net.session.playerName(n)
 
-		COOP.notify(COOP.T("%s picked up a key", name), 3)
+		if n == COOP.net.session.myId() then
+			COOP.notify(COOP.T("You picked up a key - everyone has it"), 3)
+		else
+			COOP.notify(COOP.T("%s picked up a key", COOP.net.session.playerName(n) or COOP.T("A teammate")), 3)
+		end
 	end
 
 	return unpack(r)
@@ -420,6 +425,9 @@ local origAddHUD = game.addHUDElement
 -- A swap into this screen's own player (applyRecord after a reload or rejoin) builds its real HUD: kept. Hiding
 -- it there left the joiner without health bar and weapon panel until the next cutscene (0.4.9).
 function game.addHUDElement(el, ...)
+	-- Whose prompt this is, for the kill-event filter below (teammatePrompts).
+	el.coopOwner = game.playerActor
+
 	if context.inSwap() and game.playerActor ~= context.screenPlayer() then
 		COOP.log.guard("hide other's hud", el.hide, el)
 
@@ -615,7 +623,14 @@ function players.shoveBlocked(p, nx, ny)
 	end
 
 	local dx, dy = nx - p.x, ny - p.y
-	local d = math.max(0.001, math.sqrt(dx * dx + dy * dy))
+
+	-- No direction (the kicker stood right on the target): a zero-length ray is a Box2D assertion, which crashed
+	-- the game (P3, 2026-10-26). Nowhere to shove to.
+	if dx * dx + dy * dy < 1e-6 then
+		return true
+	end
+
+	local d = math.sqrt(dx * dx + dy * dy)
 	local reach = d + (p.hitboxW or 38) / 2
 	local hit = false
 
@@ -730,7 +745,7 @@ end
 local origSelectorUpdate = objectSelector.update
 
 function objectSelector.update(self, actorObj, ...)
-	if actorObj ~= nil and players.isCoopPlayer(actorObj) and context.inSwap() then
+	if actorObj ~= nil and players.isCoopPlayer(actorObj) and actorObj ~= context.screenPlayer() then
 		return
 	end
 
@@ -767,6 +782,67 @@ function objectSelector.attemptInteract(self, p, ...)
 	end
 
 	return origAttemptInteract(self, p, ...)
+end
+
+-- This screen shows only its own player's prompts and highlights. The selector, its prompt box and the
+-- outline highlight are one per screen, and teammates' copies run the same player code right after this
+-- screen's player (tickOthers), so whatever a copy did last before the draw won: a copy with a back-attack
+-- target reset the selector every frame (this screen's prompt never drew), a copy aiming or behind a goon
+-- outlined its target here, a copy entering aim mode blanked our prompt for a frame.
+local function teammateCode()
+	return context.inSwap() and game.playerActor ~= context.screenPlayer()
+end
+
+local function skipForTeammate(tbl, names)
+	for _, name in ipairs(names) do
+		local orig = tbl and tbl[name]
+
+		if orig then
+			tbl[name] = function(...)
+				if teammateCode() then
+					return
+				end
+
+				return orig(...)
+			end
+		end
+	end
+end
+
+-- removeDrawObject stays open: revive.lua drops a bled-out body's glow with it, and a copy's remove of an
+-- object we also outline is put back by our own verifyInteractionOutline next frame.
+skipForTeammate(objectSelector, { "reset", "onAimModeEntered", "cycleInteractionObject" })
+skipForTeammate(COOP.native.G.outlineShader, { "addDrawObject", "setDrawObject" })
+
+-- State prompts ("Climb out", "Bash", "Drop body", "Kill"/"Choke") die on player events the game fires
+-- without saying whose: a teammate leaving a closet or vent killed this screen's own closet/vent prompts, a
+-- teammate losing its back-attack target killed our "Kill". This screen's prompts ignore teammates' events
+-- (the event's player argument, else whoever's code fires it). Teammates' own (hidden) prompts die as before.
+local INPUT_EVENTS = {
+	[inputService.EVENTS.INPUT_TYPE_CHANGED] = true,
+	[joystickHandler.EVENTS.JOYSTICK_TYPE_CHANGED] = true,
+	[keyBinding.EVENTS.KEY_BOUND] = true,
+}
+
+for _, name in ipairs({ "HUDKeyPrompt", "BackAttackPrompt" }) do
+	local cls = COOP.native.G.gui.getClassTable(name)
+	local orig = cls and rawget(cls, "handleEvent")
+
+	if orig then
+		cls.handleEvent = function(self, ev, a, ...)
+			local owner = self.coopOwner
+
+			if owner and owner == context.screenPlayer() and not INPUT_EVENTS[ev] then
+				local who = players.isCoopPlayer(a) and a or game.playerActor
+
+				if who ~= owner and players.isCoopPlayer(who) then
+					return
+				end
+			end
+
+			return orig(self, ev, a, ...)
+		end
+	end
 end
 
 -- Stand back up: idle + weapon pose (what returnToNormal does after other actions), all layers on.

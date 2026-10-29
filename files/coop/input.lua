@@ -265,10 +265,14 @@ local function padActive(joy)
 	return false
 end
 
-function input.poll(dt)
+-- F8 on every frame, menus and the loadout screen included: input.poll only runs inside a level's player update.
+table.insert(COOP.frameFns, function()
 	if pressedOnce("f8") then
 		COOP.log.visible = not COOP.log.visible
 	end
+end)
+
+function input.poll(dt)
 
 	if COOP.DEBUG then
 		if pressedOnce("f11") then

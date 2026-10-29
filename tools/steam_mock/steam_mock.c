@@ -1,4 +1,4 @@
-/* Test stand-in for the 21 Steam flat-API functions coop/net/steam.lua calls (legacy ISteamNetworking P2P,
+/* Test stand-in for the Steam flat-API functions coop/net/steam.lua calls (legacy ISteamNetworking P2P,
  * friends, rich presence). Lets two game instances on one PC talk over the "steam" transport without two Steam
  * accounts: the mod loads this instead of steam_api64 when COOP_STEAM_MOCK=<path to this dll> is set. The game's
  * own Steam stays real. Never shipped (tools/, not files/).
@@ -7,6 +7,10 @@
  *   COOP_MOCK_STEAM_ID   SteamID (decimal uint64), default 76561190000000000 + pid
  *   COOP_MOCK_NAME       persona name, default "Mock<pid>"
  *   COOP_MOCK_INVISIBLE  1 = Steam status Invisible: friends don't see this user in a game
+ *   COOP_MOCK_STRANGERS  1 = no friends at all (read on every call, so a running game can switch it with
+ *                        SetEnvironmentVariableA): joins then go the non-friend way, P2PSessionRequest (1202)
+ *   COOP_MOCK_CH1_DELAY_MS  packets received on channel 1+ become readable this much later: the mod's bulk channel
+ *                        (world snapshots) then arrives after channel-0 traffic sent behind it, as on real Steam
  *
  * Friends: every other running instance registered in %TEMP%\coop_steam_mock (one file per user: pid, port,
  * invisible, name). Packets: framed over localhost TCP, ordered and lossless (lag/loss is the mod's own netSim).
@@ -48,6 +52,8 @@ typedef struct {
 
 typedef struct Packet {
 	uint64_t from;
+	int ch;
+	DWORD readyAt; /* GetTickCount: channel 1+ held back by COOP_MOCK_CH1_DELAY_MS */
 	uint32_t len;
 	uint8_t *data;
 	struct Packet *next;
@@ -57,6 +63,7 @@ static int inited;
 static uint64_t myId;
 static char myName[64];
 static int invisible;
+static DWORD ch1Delay;
 static SOCKET listener = INVALID_SOCKET;
 static char regDir[MAX_PATH], regFile[MAX_PATH];
 static Peer peers[MAX_PEERS];
@@ -68,6 +75,13 @@ static char friendNames[MAX_FRIENDS][64];
 static int friendInvisible[MAX_FRIENDS], nFriends;
 static char nameBuf[64];
 static FILE *mockLog;
+static uint64_t sessionRequests[16]; /* non-accepted senders waiting for their 1202 in RunCallbacks */
+static int nSessionRequests;
+
+static int strangersMode(void) {
+	char v[4];
+	return GetEnvironmentVariableA("COOP_MOCK_STRANGERS", v, sizeof v) && v[0] == '1';
+}
 
 static void mlog(const char *fmt, ...) {
 	if (!mockLog) return;
@@ -173,6 +187,7 @@ static void init(void) {
 	myId = GetEnvironmentVariableA("COOP_MOCK_STEAM_ID", v, sizeof v) ? _strtoui64(v, NULL, 10) : 76561190000000000ULL + pid;
 	if (!GetEnvironmentVariableA("COOP_MOCK_NAME", myName, sizeof myName)) snprintf(myName, sizeof myName, "Mock%lu", (unsigned long)pid);
 	invisible = GetEnvironmentVariableA("COOP_MOCK_INVISIBLE", v, sizeof v) && v[0] == '1';
+	ch1Delay = GetEnvironmentVariableA("COOP_MOCK_CH1_DELAY_MS", v, sizeof v) ? (DWORD)strtoul(v, NULL, 10) : 0;
 
 	char tmp[MAX_PATH];
 	GetTempPathA(sizeof tmp, tmp);
@@ -205,9 +220,11 @@ static void init(void) {
 	mlog("mock up: id=%llu name=%s port=%d invisible=%d", (unsigned long long)myId, myName, ntohs(a.sin_port), invisible);
 }
 
-static void enqueue(uint64_t from, const uint8_t *d, uint32_t n) {
+static void enqueue(uint64_t from, int ch, const uint8_t *d, uint32_t n) {
 	Packet *p = malloc(sizeof *p);
 	p->from = from;
+	p->ch = ch;
+	p->readyAt = GetTickCount() + (ch > 0 ? ch1Delay : 0);
 	p->len = n;
 	p->data = malloc(n ? n : 1);
 	memcpy(p->data, d, n);
@@ -216,7 +233,7 @@ static void enqueue(uint64_t from, const uint8_t *d, uint32_t n) {
 	qTail = p;
 }
 
-/* Frames: 'H' u64 id | 'D' u8 reliable u32 len bytes. */
+/* Frames: 'H' u64 id | 'D' u8 reliable u8 channel u32 len bytes. */
 static void parse(Peer *p) {
 	for (;;) {
 		if (p->rx.len < 1) return;
@@ -227,14 +244,20 @@ static void parse(Peer *p) {
 			mlog("hello from %llu", (unsigned long long)p->id);
 			bufTake(&p->rx, 9);
 		} else if (t == 'D') {
-			if (p->rx.len < 6) return;
+			if (p->rx.len < 7) return;
 			uint32_t n;
-			memcpy(&n, p->rx.p + 2, 4);
-			if (p->rx.len < 6 + (size_t)n) return;
-			int reliable = p->rx.p[1];
+			memcpy(&n, p->rx.p + 3, 4);
+			if (p->rx.len < 7 + (size_t)n) return;
+			int reliable = p->rx.p[1], ch = p->rx.p[2];
 			/* Steam: a stranger's unreliable packets are dropped until a session exists; reliable ones wait. */
-			if (reliable || isAccepted(p->id)) enqueue(p->id, p->rx.p + 6, n);
-			bufTake(&p->rx, 6 + (size_t)n);
+			if (reliable || isAccepted(p->id)) enqueue(p->id, ch, p->rx.p + 7, n);
+			/* Steam: a sender we haven't accepted raises P2PSessionRequest_t (1202). Once per sender until fired. */
+			if (!isAccepted(p->id)) {
+				int queued = 0;
+				for (int i = 0; i < nSessionRequests; i++) queued |= sessionRequests[i] == p->id;
+				if (!queued && nSessionRequests < 16) sessionRequests[nSessionRequests++] = p->id;
+			}
+			bufTake(&p->rx, 7 + (size_t)n);
 		} else {
 			mlog("bad frame %d from %llu", t, (unsigned long long)p->id);
 			dropPeer(p);
@@ -297,6 +320,7 @@ static Peer *connectTo(uint64_t id) {
 
 static void scanFriends(void) {
 	nFriends = 0;
+	if (strangersMode()) return;
 	char pat[MAX_PATH];
 	snprintf(pat, sizeof pat, "%s\\*.txt", regDir);
 	WIN32_FIND_DATAA fd;
@@ -338,7 +362,7 @@ EXPORT uint64_t SteamAPI_ISteamFriends_GetFriendByIndex(void *self, int i, int f
 EXPORT bool SteamAPI_ISteamFriends_GetFriendGamePlayed(void *self, uint64_t id, FriendGameInfo *out) {
 	init();
 	int port, inv;
-	if (!readEntry(id, NULL, &port, &inv, NULL) || inv) return false; /* Invisible hides the game, as on Steam */
+	if (!readEntry(id, NULL, &port, &inv, NULL) || inv || strangersMode()) return false; /* Invisible hides the game, as on Steam */
 	memset(out, 0, sizeof *out);
 	out->gameID = APP_ID;
 	return true;
@@ -352,6 +376,22 @@ EXPORT const char *SteamAPI_ISteamFriends_GetFriendPersonaName(void *self, uint6
 }
 
 EXPORT void SteamAPI_ISteamFriends_ActivateGameOverlay(void *self, const char *dialog) { mlog("overlay %s", dialog); }
+/* A Steam invite: the friend gets GameRichPresenceJoinRequested (337) with this connect string, as when they
+ * accept it with the game open. Written to their join file, which their RunCallbacks fires. */
+EXPORT bool SteamAPI_ISteamFriends_InviteUserToGame(void *self, uint64_t id, const char *connect) {
+	init();
+	int port, inv;
+	if (!readEntry(id, NULL, &port, &inv, NULL)) return false;
+	char path[MAX_PATH];
+	snprintf(path, sizeof path, "%s\\join_%llu.txt", regDir, (unsigned long long)id);
+	FILE *f = fopen(path, "w");
+	if (!f) return false;
+	fprintf(f, "%s\n", connect);
+	fclose(f);
+	mlog("invite to %llu", (unsigned long long)id); /* not the string: it carries the secret */
+	return true;
+}
+
 EXPORT bool SteamAPI_ISteamFriends_SetRichPresence(void *self, const char *k, const char *v) { mlog("presence %s=%s", k, v); return true; }
 EXPORT void SteamAPI_ISteamFriends_ClearRichPresence(void *self) { mlog("presence cleared"); }
 
@@ -362,17 +402,21 @@ EXPORT bool SteamAPI_ISteamNetworking_SendP2PPacket(void *self, uint64_t to, con
 	Peer *p = connectTo(to);
 	if (!p) return false;
 	accept_(to); /* sending to someone accepts their packets, as on Steam */
-	uint8_t h[6] = { 'D', (uint8_t)reliable };
-	memcpy(h + 2, &n, 4);
-	bufPush(&p->tx, h, 6);
+	uint8_t h[7] = { 'D', (uint8_t)reliable, (uint8_t)ch };
+	memcpy(h + 3, &n, 4);
+	bufPush(&p->tx, h, 7);
 	bufPush(&p->tx, d, n);
 	pump();
 	return true;
 }
 
-static Packet *nextDeliverable(Packet **prev) {
+/* Channels are separate queues, as on Steam: each in its own order, none waits for another. */
+static Packet *nextDeliverable(Packet **prev, int ch) {
 	Packet *pr = NULL;
+	DWORD now = GetTickCount();
 	for (Packet *p = qHead; p; pr = p, p = p->next) {
+		if (p->ch != ch) continue;
+		if ((int32_t)(now - p->readyAt) < 0) return NULL; /* held back: later ones on this channel wait too */
 		if (isAccepted(p->from)) {
 			*prev = pr;
 			return p;
@@ -384,7 +428,7 @@ static Packet *nextDeliverable(Packet **prev) {
 EXPORT bool SteamAPI_ISteamNetworking_IsP2PPacketAvailable(void *self, uint32_t *size, int ch) {
 	pump();
 	Packet *prev;
-	Packet *p = nextDeliverable(&prev);
+	Packet *p = nextDeliverable(&prev, ch);
 	if (!p) return false;
 	*size = p->len;
 	return true;
@@ -393,7 +437,7 @@ EXPORT bool SteamAPI_ISteamNetworking_IsP2PPacketAvailable(void *self, uint32_t 
 EXPORT bool SteamAPI_ISteamNetworking_ReadP2PPacket(void *self, void *buf, uint32_t cap, uint32_t *got, uint64_t *from, int ch) {
 	pump();
 	Packet *prev;
-	Packet *p = nextDeliverable(&prev);
+	Packet *p = nextDeliverable(&prev, ch);
 	if (!p) return false;
 	uint32_t n = p->len < cap ? p->len : cap;
 	memcpy(buf, p->data, n);
@@ -478,6 +522,16 @@ EXPORT void SteamAPI_RegisterCallback(CallbackBase *cb, int id) {
 
 EXPORT void SteamAPI_RunCallbacks(void) {
 	init();
+	pump();
+	for (int r = 0; r < nSessionRequests; r++) {
+		uint64_t remote = sessionRequests[r];
+		mlog("firing 1202: %llu", (unsigned long long)remote);
+		for (int i = 0; i < nCallbacks; i++) {
+			if (callbacks[i]->id == 1202) ((void (*)(void *, void *))callbacks[i]->vtbl[1])(callbacks[i], &remote);
+		}
+	}
+	nSessionRequests = 0;
+
 	char path[MAX_PATH];
 	snprintf(path, sizeof path, "%s\\join_%llu.txt", regDir, (unsigned long long)myId);
 	FILE *f = fopen(path, "r");
@@ -500,3 +554,6 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID r) {
 	}
 	return TRUE;
 }
+
+/* ISteamMatchmaking lobbies + ISteamUtils call results (the server browser). */
+#include "lobby_mock.c"

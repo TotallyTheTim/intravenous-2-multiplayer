@@ -11,6 +11,10 @@ version = re.search(r'VERSION = "([^"]+)"', main).group(1)
 release_main, n = re.subn(r"^\tDEBUG = true,", "\tDEBUG = false,", main, flags=re.M)
 if n != 1:
     sys.exit("could not switch DEBUG off in files/main.lua")
+# The desync log stays on while playtests need it (Tim, 2026-10-26: a PVP "ghost kill" only one side had logged).
+# --no-netlog switches it off: it rebuilds every NPC/door/item line 7.5 times a second (21 MB in one evening).
+if "--no-netlog" in sys.argv:
+    release_main = re.sub(r"^\tNET_LOG = true,", "\tNET_LOG = false,", release_main, flags=re.M)
 
 dist = root / "dist"
 if dist.exists():

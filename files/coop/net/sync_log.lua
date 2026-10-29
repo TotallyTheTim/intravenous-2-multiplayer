@@ -21,8 +21,8 @@
 
 local sl = {
 	TICK = 60, -- per second
-	SAMPLE = 8, -- ticks
-	KEY_EVERY = 38, -- samples (~5 s): a full line, so a reader can start anywhere
+	SAMPLE = 30, -- ticks (2 a second; 8 = 7.5/s cost joiners hitches long enough to drop their ownership, 2026-10-26)
+	KEY_EVERY = 10, -- samples (~5 s): a full line, so a reader can start anywhere
 	FLUSH = 1, -- seconds between disk writes
 	KEEP = 3, -- sessions kept in the file
 	active = false,
@@ -197,10 +197,49 @@ local function write(line)
 	sl.buf[#sl.buf + 1] = line .. "\n"
 end
 
+-- Files over CAP bytes keep only their newest KEEP_BYTES, cut at a line start (a 3-player evening reached 19 MB,
+-- too big to send, Tim 2026-10-26). Only at a level start or session start, where the read and rewrite can't
+-- stutter play.
+sl.CAP, sl.KEEP_BYTES = 5 * 1024 * 1024, 3 * 1024 * 1024
+
+local function capped(text)
+	if #text <= sl.CAP then
+		return text
+	end
+
+	local cut = text:find("\n", #text - sl.KEEP_BYTES, true) or #text - sl.KEEP_BYTES
+	local kept = text:sub(cut + 1)
+	-- Readers (tools/sync_diff.py) need a session header before any data: carry the cut session's along.
+	local header = ""
+
+	if not kept:find("^#S ") then
+		local s = 1
+
+		for at in text:sub(1, cut):gmatch("()\n#S ") do
+			s = at + 1
+		end
+
+		header = text:sub(1, cut):match("^#S [^\n]*\n", s) or ""
+	end
+
+	return header .. "#T older lines cut (file over " .. math.floor(sl.CAP / 1048576) .. " MB)\n" .. kept
+end
+
+local function capFile()
+	local fs = G.love.filesystem
+	local info = sl.file and fs.getInfo(sl.file)
+
+	if info and info.size and info.size > sl.CAP then
+		flush()
+		pcall(fs.write, sl.file, capped(fs.read(sl.file) or ""))
+	end
+end
+
 local function sample(tick)
 	if sl.world ~= game.worldObject then
 		sl.world = game.worldObject
 		sl.last, sl.samples = {}, 0
+		capFile()
 		write("#W " .. tick .. " " .. tostring(game.worldObject.mapID))
 	end
 
@@ -257,6 +296,8 @@ local function start()
 	if #starts >= sl.KEEP then
 		old = old:sub(starts[#starts - sl.KEEP + 2])
 	end
+
+	old = capped(old)
 
 	pcall(fs.write, sl.file, old .. string.format("#S %s %s %s p%d\n", G.os.date("%Y-%m-%d %H:%M:%S"), COOP.VERSION,
 		session.role, session.myId()))

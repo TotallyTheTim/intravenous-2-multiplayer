@@ -62,7 +62,17 @@ function objectSelector.attemptInteract(self, p, optIndex, ...)
 		-- Player bodies have different IDs on each side; their only option (revive) has its own message.
 		-- Dropped guns go by their network tag (coop/net/sync_players.lua): their IDs differ per machine.
 		if id and not P.api.isCoopPlayer(obj) then
-			session.send({ t = "int", id = id, wid = obj.coopWid, opt = optIndex or self.interactionIndex }, true)
+			local option = obj:getInteractOptions(p).options[optIndex or self.interactionIndex]
+
+			session.send({ t = "int", id = id, wid = obj.coopWid, opt = optIndex or self.interactionIndex,
+				oid = option and option.id }, true)
+		end
+
+		-- A breaker box is streamed by its owner ("boxes"). A joiner switching off the host's box: the host's replay
+		-- could be cut short (the copy was stood up as "stuck" mid-switch) and the host kept streaming "on", so the
+		-- light stayed on for everyone else. Whoever flips it owns it from then on.
+		if obj and obj.class == "breaker_box" then
+			own.claim(obj)
 		end
 	end
 
@@ -130,6 +140,7 @@ local function wrapDoorClass(class)
 				-- Every goon door action into the desync log ("#E npcdoor"), at most once per 2 s per goon and door: a goon
 				-- stuck at a door for ages (playtest 3) shows up as the same pair over and over.
 				if type(actorObj) == "table" and actorObj.NPC and door.getID and door:getID() and actorObj.getID and online() then
+					own.noteDoorAct(door, actorObj) -- the referee's sticky doors: a goon using it, not just passing
 					sw.npcDoorLog = sw.npcDoorLog or {}
 					local key = actorObj:getID() .. ">" .. door:getID()
 					local now = love.timer.getTime()
@@ -168,7 +179,7 @@ local function wrapDoorClass(class)
 					return orig(door, actorObj, ...)
 				end
 
-				own.claim(door) -- acting on it: ours from now on, the host confirms
+				own.claim(door, true) -- acting on it (key, unlock, lockpick, kick): ours from now on, the host confirms
 				session.send({ t = "dact", id = door:getID(), m = name }, true)
 				sw.inDact = true
 				local r = { pcall(orig, door, actorObj, ...) }
@@ -259,8 +270,9 @@ local function wrapDoorClass(class)
 				return origBullet(door, bullet, pos, ...)
 			end
 
-			-- The impact effects still play here.
-			local base = door.baseClass and door.baseClass.onHitBullet
+			-- The impact effects still play here. The wrapped class's parent, not the door's: on a subclass (keycard,
+			-- garage door) door.baseClass is this class, whose onHitBullet is this wrapper (stack overflow, 2026-10-26).
+			local base = class.baseClass and class.baseClass.onHitBullet
 
 			if base then
 				COOP.log.guard("door hit effects", base, door, bullet, pos, ...)
@@ -387,7 +399,21 @@ session.on("int", function(msg)
 	end
 
 	context.run(r, CONTROLLER, function()
-		local option = obj:getInteractOptions(r).options[msg.opt or 1]
+		-- The option by its ID (fixed per class), from a list built for the copy now: the cached list is whatever
+		-- this screen's player last saw, and its index pointed at another option or none (a box unlocked while this
+		-- screen's player was away still listed only "Pick lock", so a replayed flip started a lockpick on the copy).
+		local options = obj:getInteractOptions(r, true).options
+		local option = options[msg.opt or 1]
+
+		if msg.oid then
+			option = nil
+
+			for _, o in ipairs(options) do
+				if o.id == msg.oid then
+					option = o
+				end
+			end
+		end
 		local ok = option and (not option.actionCheck or option.actionCheck(obj, r))
 
 		if ok then
@@ -420,6 +446,45 @@ end)
 --   cams (unreliable, host -> client): { l = { {id, angle, turn dir, turn time, disrupted, broken}, ... } }
 sw.CAM_RATE = 1
 sw.camTimer = 0
+
+-- A grenade that breaks a smoke detector calls every security_monitor:onSmokeDetectorTriggered. The game does
+-- `interactor:getState():onSecuritySmokeDetector(...)` when interactor is set. A goon can still be the
+-- interactor with no state (left / mid hand-off / puppet), which crashed on map8 (9537:94, 2026-10-23).
+-- Same pattern on fire alarms. Skip that booth and try the next.
+do
+	local mon = G.objects.registeredByID.security_monitor
+
+	if mon then
+		local function guard(method, notify)
+			local orig = mon[method]
+
+			if not orig then
+				return
+			end
+
+			mon[method] = function(self, src)
+				local who = self.interactor
+
+				if not who then
+					return false
+				end
+
+				local st = who.getState and who:getState()
+
+				if not (st and st[notify]) then
+					return false
+				end
+
+				st[notify](st, src)
+
+				return true
+			end
+		end
+
+		guard("onSmokeDetectorTriggered", "onSecuritySmokeDetector")
+		guard("onFireAlarmTriggered", "onSecurityFireAlarm")
+	end
+end
 
 local function securityCameras()
 	if sw.camWorld ~= game.worldObject then
@@ -645,11 +710,19 @@ session.on("disrupt", function(msg)
 	end
 end)
 
--- Breaker boxes: power on/off is the owner's. A replayed flip could fail its angle check on the other side
--- (the copy stands a bit differently) and goons flip boxes back on only in their own world, so power drifted.
--- Each owner sends its boxes' state; viewers follow a difference they see twice in a row (a flip of their own is
--- still on its way for the first one).
---   boxes (unreliable, relayed, every CAM_RATE): { l = { {id, powered, gen}, ... } }
+-- Breaker boxes: power, lock and broken are one state, decided once where it changes and applied everywhere.
+-- Replays decided it on every screen before, and failed there: a replayed flip failed its angle check (the copy
+-- stands a bit differently), a teammate's copy lockpicks at its own speed and was stood up as "stuck" when its
+-- owner finished first, a replayed shot missed, goons flip boxes back on only in their own world. And only power
+-- was streamed: a box unlocked or shot on one screen stayed locked or whole on the other (>75% of playtests).
+-- Now teammates' copies and puppet goons never change a box; the world where it changed says so:
+--   boxset (reliable, relayed): { id, p = powered, k = locked, b = broken } this machine's player flipped, picked or
+--         shot it, or a goon simulated here flipped it. Everyone applies it (its owner too, which then streams it).
+--   boxes (unreliable, relayed, every CAM_RATE): { l = { {id, powered, gen, locked, broken}, ... } } each owner's
+--         boxes (late joiners, resets, a lost boxset); viewers follow a difference they see twice in a row (a
+--         boxset of their own is still on its way for the first one).
+local applyingBox = false
+
 local function breakerBoxes()
 	if sw.boxWorld ~= game.worldObject then
 		sw.boxWorld, sw.boxes, sw.boxMiss = game.worldObject, {}, {}
@@ -664,12 +737,147 @@ local function breakerBoxes()
 	return sw.boxes
 end
 
+local function boxState(b)
+	return b.powered and true or false, b.locked and true or false, b.broken and true or false
+end
+
+local function sendBox(b)
+	if applyingBox or not online() or own.loading() or not (b.getID and b:getID()) then
+		return
+	end
+
+	local p, k, br = boxState(b)
+
+	session.send({ t = "boxset", id = b:getID(), p = p, k = k, b = br }, true)
+end
+
+-- Through the game's own calls: lights, switch sprite, sparks.
+local function applyBox(b, p, k, br)
+	applyingBox = true
+	COOP.log.guard("breaker box state", function()
+		if br and not b.broken then
+			b:breakTaze()
+		elseif not br then
+			b.broken = nil -- a reset world
+		end
+
+		b:setLocked(k)
+
+		if not b.useless and (b.powered and true or false) ~= p then
+			if p then
+				b:flipOn()
+			else
+				b:flipOff()
+			end
+		end
+	end)
+	applyingBox = false
+end
+
+local boxClass = G.objects.registeredByID.breaker_box
+
+if boxClass then
+	for _, name in ipairs({ "flipOn", "flipOff" }) do
+		local orig = rawget(boxClass, name)
+
+		boxClass[name] = function(b, by, ...)
+			if applyingBox or not online() then
+				return orig(b, by, ...)
+			end
+
+			-- A teammate's copy (int replay) or a goon run elsewhere: its own world flips it and sends boxset.
+			-- flipSwitch still plays the copy's interact animation.
+			if type(by) == "table" and not own.simulatesHere(by) then
+				return
+			end
+
+			local r = { pcall(orig, b, by, ...) }
+
+			if not r[1] then
+				error(r[2], 0)
+			end
+
+			sendBox(b)
+
+			return unpack(r, 2)
+		end
+	end
+
+	-- The shooter's world decides (coop/net/hits.lua): a teammate's replayed bullet here only stops at the box.
+	local origHit = rawget(boxClass, "onHitBullet")
+
+	boxClass.onHitBullet = function(b, bullet, ...)
+		local att = bullet and bullet.getFirer and bullet:getFirer()
+
+		if online() and not applyingBox and not b.broken and COOP.net.hits.decide(b, nil, att) == "drop" then
+			return false
+		end
+
+		return origHit(b, bullet, ...)
+	end
+
+	local origBreak = rawget(boxClass, "breakTaze")
+
+	boxClass.breakTaze = function(b, ...)
+		local was = b.broken
+		local r = { pcall(origBreak, b, ...) }
+
+		if not r[1] then
+			error(r[2], 0)
+		end
+
+		if not was and b.broken then
+			sendBox(b)
+		end
+
+		return unpack(r, 2)
+	end
+end
+
+-- Lockpicked or lock broken (decomp player_lockpicking.lua:98, player_breaking_lock.lua:24): by this machine's
+-- player it goes out; a teammate's copy finishing here (maybe after its owner gave up) leaves the lock as it was.
+for _, id in ipairs({ "player_lockpicking", "player_breaking_lock" }) do
+	local st = G.npcStates.registeredByID[id]
+	local orig = st and rawget(st, "onFinishEnter")
+
+	if orig then
+		st.onFinishEnter = function(self, ...)
+			local b = self.object -- cleared when the state is left
+			local box = online() and b and b.class == "breaker_box"
+			local locked = box and b.locked
+			local r = { pcall(orig, self, ...) }
+
+			if not r[1] then
+				error(r[2], 0)
+			end
+
+			if box and self.actor == P[1] then
+				sendBox(b)
+			elseif box and P.api.isCoopPlayer(self.actor) then
+				b.locked = locked
+			end
+
+			return unpack(r, 2)
+		end
+	end
+end
+
+session.on("boxset", function(msg)
+	local b = online() and game.getObjectByID(msg.id)
+
+	if b and b.class == "breaker_box" then
+		applyBox(b, msg.p, msg.k, msg.b)
+	end
+end)
+
 local function sendBoxes()
 	local list = {}
 
 	for _, b in ipairs(breakerBoxes()) do
 		if b._isValid ~= false and own.isMine(b) then
-			list[#list + 1] = { b:getID(), b.powered and true or false, own.genOf(b:getID()) }
+			local p, k, br = boxState(b)
+
+			list[#list + 1] = { b:getID(), p, own.genOf(b:getID()), k, br }
 		end
 	end
 
@@ -694,13 +902,20 @@ session.on("boxes", function(msg)
 			b = nil
 		end
 
-		if b and b.class == "breaker_box" and not b.useless and not b.broken and (b.powered and true or false) ~= s[2] then
+		local p, k, br
+
+		if b and b.class == "breaker_box" then
+			p, k, br = boxState(b)
+		end
+
+		if p ~= nil and ((p ~= s[2] and not b.useless) or k ~= s[4] or br ~= s[5]) then
 			sw.boxMiss[s[1]] = (sw.boxMiss[s[1]] or 0) + 1
 
 			if sw.boxMiss[s[1]] >= 2 then
 				sw.boxMiss[s[1]] = nil
-				COOP.log.info("breaker box " .. tostring(s[1]) .. ": power " .. (s[2] and "on" or "off") .. " as its owner P" .. tostring(msg.n))
-				COOP.log.guard("breaker box power", s[2] and b.flipOn or b.flipOff, b)
+				COOP.log.info(string.format("breaker box %s: power %s, locked %s, broken %s as its owner P%s",
+					tostring(s[1]), tostring(s[2]), tostring(s[4]), tostring(s[5]), tostring(msg.n)))
+				applyBox(b, s[2], s[4], s[5])
 			end
 		else
 			sw.boxMiss[s[1]] = nil
@@ -735,12 +950,15 @@ G.world.changeWall = function(self, index, id, ...)
 end
 
 G.world.changeWalls = function(self, wallObj, id, ...)
+	-- Indexes before the real change: breakEverything clears them inside orig, and ipairs(nil) crashed
+	-- when a grenade broke a wall (map8, 2026-10-23).
+	local indexes = self == game.worldObject and wallObj and wallObj.getIndexes and wallObj:getIndexes()
 	local r = { origChangeWalls(self, wallObj, id, ...) }
 
-	if self == game.worldObject and wallObj and wallObj.getIndexes then
+	if indexes then
 		local list = {}
 
-		for _, index in ipairs(wallObj:getIndexes()) do
+		for _, index in ipairs(indexes) do
 			list[#list + 1] = { index, id }
 		end
 
@@ -782,6 +1000,7 @@ end)
 
 -- The game's own angle normalization, (-pi, pi] (engine/extramath.lua).
 local truncAngle = COOP.native.G.math.truncateRadians
+local angleOff = COOP.native.G.math.radianDifferenceSigned
 
 local function doorKind(obj)
 	if obj.garageAnimation then
@@ -869,6 +1088,15 @@ local function applyDoor(d, s, by)
 			d.angle = a
 			d:setPivot(a)
 		end
+
+		-- The game closes a door toward -moveAngDir (the direction of its own last swing), never from where the door
+		-- is: a copy only set open by the stream kept an old/nil direction and closed the long way round (the 270
+		-- degree doors). The open side is the sign of the offset from closed. Not mid-swing: that would reverse it.
+		local off = angleOff(a, math.rad(d.closedRotation or 0))
+
+		if not d.moving and math.abs(off) > 0.01 then
+			d.moveAngDir = off > 0 and 1 or -1
+		end
 	elseif s.k == "slide" then
 		local x, y = d.body:getPosition()
 
@@ -953,6 +1181,7 @@ own.register("door", {
 	load = function(d, s)
 		if validDoor(d) then
 			applyDoor(d, s)
+			sw.known[d] = s
 		end
 	end,
 })
@@ -994,6 +1223,11 @@ local function sendDoors(full, near)
 			end
 
 			local settling = t - (sw.doorFlagAt[d] or -math.huge) < sw.DOOR_SETTLE
+
+			-- Also this machine's own last word on it: after a hand-off away, watchPuppetDoors puts a puppet back to
+			-- sw.known, which still held whatever another owner sent before this machine took the door, and snapped it
+			-- to that old angle first (a door "swinging the wrong way": 90 -> 0 -> 180).
+			sw.known[d] = s
 
 			if full or not prev or not sameDoor(prev, s) or prev.g ~= s.g or (near and (settling or nearRemote(d))) then
 				sw.lastDoor[d] = s
@@ -1093,7 +1327,24 @@ G.game.save = function(...)
 
 	G.game.GAME_SAVE_IN_CHANNEL = { push = function() end }
 
+	-- Nor does it move this joiner's reset checkpoint (world:save stores it): only the host's "checkpoint" does
+	-- (snapshot.lua), at the moment the host saved. A joiner's own save (a cutscene's save-on-finish ending later
+	-- here, the level-start save, the pause menu) stored a later world than the host's, and the next reset then came
+	-- out different: "player 2's world differs (3315/... vs 3315/...)" and a full snapshot (playtest 2026-10-26).
+	local w = game.worldObject
+	local ownSave = w and rawget(w, "save")
+
+	if w then
+		w.save = function(self)
+			return self.saveData or {}
+		end
+	end
+
 	local ok, err = pcall(origSave, ...)
+
+	if w then
+		w.save = ownSave
+	end
 
 	G.game.GAME_SAVE_IN_CHANNEL = channel
 
@@ -1110,6 +1361,12 @@ if worldClass and worldClass.beginReset then
 	worldClass.beginReset = function(self, ...)
 		if isClient() and not sw.hostReset then
 			COOP.log.info("waiting for the host to reset")
+
+			-- A joiner's R / Restart level did nothing, silently.
+			if love.timer.getTime() - (sw.resetToastAt or -10) > 5 then
+				sw.resetToastAt = love.timer.getTime()
+				COOP.notify("Only the host can restart", 3)
+			end
 
 			return
 		end
@@ -1134,7 +1391,11 @@ session.onState(function(state)
 	-- The host left mid-level: its world is gone, so the client's copy is meaningless.
 	if state == "offline" and game.worldObject and G.game.quitToMainMenu and sw.wasClientInLevel then
 		sw.wasClientInLevel = false
-		COOP.notify("The host left the game", 6)
+
+		-- Kicked / denied / timed out already has its own toast from session ("Kicked by the host").
+		if not (session.REASONS and session.REASONS[session.stateReason]) then
+			COOP.notify("The host left the game", 6)
+		end
 
 		-- Mid-load, quitting tore the half-built world down under the loading coroutine (envLight nil, then
 		-- worldObject/tiles nil when it resumed): leaving or losing the host while its world loaded broke every
@@ -1155,6 +1416,216 @@ table.insert(COOP.frameFns, function()
 		if not session.role and game.worldObject then
 			G.game.quitToMainMenu()
 		end
+	end
+
+	if sw.menuAfterLoad and not loadRunning() then
+		sw.menuAfterLoad = nil
+
+		if game.worldObject then
+			sw.hostSentMenu = true
+			G.game.quitToMainMenu()
+		end
+	end
+end)
+
+-- Back to the main menu: a joiner leaves the session (it used to stay in a world nobody synced); the host takes
+-- everyone with it, and they stay connected for whatever it loads next.
+do
+	local origQuit = G.game.quitToMainMenu
+
+	local function quit(...)
+		sw.hostSentMenu, sw.introPick, sw.introAt, sw.pickWait, sw.hostDay = nil, nil, nil, nil, nil
+
+		return origQuit(...)
+	end
+
+	G.game.quitToMainMenu = function(...)
+		if session.role == "host" then
+			session.send({ t = "tomenu" }, true)
+		elseif session.role == "client" and not sw.hostSentMenu then
+			sw.wasClientInLevel = false -- or the offline handler quits a second time with "The host left"
+			session.leave("left")
+		end
+
+		-- Quitting under a running load removed the world the loading coroutine then resumed into (crash:
+		-- worldObject nil in game.load). Leave now, quit when the load is done.
+		if loadRunning() then
+			sw.deferQuit = session.role or "none"
+
+			return
+		end
+
+		return quit(...)
+	end
+
+	table.insert(COOP.frameFns, function()
+		local was = sw.deferQuit
+
+		if not was or loadRunning() then
+			return
+		end
+
+		sw.deferQuit = nil
+
+		-- A joiner that already joined again keeps that session's world (it replaces this one anyway).
+		if game.worldObject and (was == "host") == (session.role == "host") and (was == "host" or not session.role) then
+			quit()
+		end
+	end)
+end
+
+-- The level-start title card (level_intro_state) clears the screen to grey and draws only the GUI; it goes away,
+-- and game logic starts, when its text fades out. Online that fade sometimes never came (a joiner, a PVP rejoin):
+-- a grey screen with the HUD on top for the rest of the level. The time-of-day picker uses the same state and
+-- waits on the player, so it is left alone.
+do
+	local origStart, origPick = G.game.startLevelIntroStates, G.game.createEntryTimeSelection
+
+	G.game.startLevelIntroStates = function(...)
+		sw.introAt = love.timer.getTime()
+
+		return origStart(...)
+	end
+
+	-- Time of day: the pick decides the lighting, which goons are there at all (world.onEntryTimeSelected removes the
+	-- ones absent at that time) and their patrol routes. Both sides loaded the level alongside and each got its own
+	-- picker: a joiner picking night next to a daytime host kept goons the host doesn't have. The host's pick counts:
+	--   daytime (reliable, host -> all): { d }  sent as the host's world applies it (picker or carried over)
+	-- A joiner gets no picker; it waits (still in the intro state) and applies the host's pick through the game's own
+	-- path. Its carried-over time takes the host's too.
+	local PICK_TEXT = "Waiting for the host to choose the time of entry"
+
+	G.game.createEntryTimeSelection = function(...)
+		sw.introPick = true
+
+		if isClient() then
+			sw.pickWait = love.timer.getTime()
+			COOP.log.info("waiting for the host's time of entry")
+
+			return
+		end
+
+		return origPick(...)
+	end
+
+	local origSelected = G.world.onEntryTimeSelected
+
+	G.world.onEntryTimeSelected = function(self, day, ...)
+		if session.role == "host" and session.ready() then
+			session.send({ t = "daytime", d = day and true or false }, true)
+		elseif session.role == "client" and sw.hostDay ~= nil then
+			day = sw.hostDay
+		end
+
+		return origSelected(self, day, ...)
+	end
+
+	session.on("daytime", function(msg)
+		if session.isClient() then
+			sw.hostDay, sw.hostDayAt = msg.d, love.timer.getTime()
+			COOP.log.info("host picked " .. (msg.d and "day" or "night"))
+		end
+	end)
+
+	-- A new world is on its way: the last pick, and a wait for one, were about the old one. (A snapshot world is a
+	-- save with the host's pick in it: no picker there.)
+	session.on("preload", function()
+		sw.hostDay, sw.pickWait = nil, nil
+	end)
+
+	session.on("snapshot", function()
+		sw.pickWait = nil
+	end)
+
+	-- Host: its world still asks (or will, once it leaves its loading screen) for the time of day. A world sent to a
+	-- joiner now is the level before the pick: loaded from that save it gets no picker and keeps every goon.
+	function sw.pickAhead()
+		local w, ls = game.worldObject, G.loadingScreen
+
+		if sw.introPick then
+			return true
+		end
+
+		return w ~= nil and ls ~= nil and ls.finished and ls.loadingBar ~= nil and not ls.wasLoad and not G.game.transferEntryTime
+			and (w.entryTimeSelection or (w.mapConfig and w.mapConfig:getEntryTimeSelection())) and true or false
+	end
+
+	events:addFunctionReceiver({}, function()
+		sw.introPick = nil
+	end, G.game.EVENTS.ENTRY_TIME_SELECTED)
+
+	-- One frame after the picker would have opened (handleLevelEnter starts the intro state right after it).
+	table.insert(COOP.frameFns, function()
+		if sw.pickWait then
+			if not session.ready() or not game.worldObject then
+				sw.pickWait = nil
+			else
+				-- The load's coroutine could stay "running" after the screen was gone (a PVP start: the joiner sat on the
+				-- grey intro for good, 2026-10-26). A closed loading screen is enough; 3 s after the host's pick at most.
+				-- No word from the host in 20 s: pick here rather than hang (the host's snapshot corrects the world).
+				local t = love.timer.getTime()
+				local ls = G.loadingScreen
+				local screenUp = ls and ls.isActive and ls:isActive()
+				local day = sw.hostDay
+
+				if day ~= nil and (not loadRunning() or not screenUp or t - (sw.hostDayAt or t) > 3) then
+					sw.pickWait = nil
+					COOP.log.info("applying the host's time of entry: " .. (day and "day" or "night"))
+					COOP.log.guard("host's time of entry", G.game.onEntryTimeSelected, day)
+				elseif day == nil and type(sw.pickWait) == "number" and t - sw.pickWait > 20 then
+					sw.pickWait = nil
+					COOP.log.info("no time of entry from the host in 20 s: day")
+					COOP.log.guard("own time of entry", G.game.onEntryTimeSelected, true)
+				end
+			end
+		end
+
+		if sw.pickWait then
+			COOP.banner = COOP.banner or PICK_TEXT
+		elseif COOP.banner == PICK_TEXT then
+			COOP.banner = nil
+		end
+	end)
+
+	-- The host's world replacing a preload (worlds differed): the preload's intro card stayed up over a world loaded
+	-- from a save, which has no intro of its own - a grey screen until the rescue below (playtest 2026-10-26, P3's
+	-- log: preload 19:57:06, host's world 19:57:15, "stuck" 19:57:26). It goes as soon as the replacement arrives.
+	session.on("snapshot", function()
+		if G.game.INTRO_STATE_ACTIVE then
+			COOP.log.info("host's world replaces the preload: its intro card removed")
+			COOP.log.guard("intro card", G.game.stopLevelIntroStates)
+			sw.introAt, sw.introPick, sw.pickWait = nil, nil, nil
+		end
+	end)
+
+	table.insert(COOP.frameFns, function()
+		-- A joiner never gets a picker of its own (it waits above), so its pick flag mustn't hold this rescue off.
+		if not (G.game.INTRO_STATE_ACTIVE and sw.introAt and session.role) or (sw.introPick and not isClient()) then
+			return
+		end
+
+		local ls = G.loadingScreen
+		local screenUp = ls and ls.isActive and ls:isActive()
+
+		if love.timer.getTime() - sw.introAt > 6 and game.worldObject and not (loadRunning() and screenUp) then
+			sw.introAt = nil
+			COOP.log.info("level intro card stuck for 6 s: removed")
+			G.game.stopLevelIntroStates()
+			G.game.startGameLogic()
+		end
+	end)
+end
+
+session.on("tomenu", function()
+	if session.isHost() or not game.worldObject then
+		return
+	end
+
+	if loadRunning() then
+		sw.menuAfterLoad = true
+	else
+		sw.hostSentMenu = true
+		G.game.quitToMainMenu()
 	end
 end)
 
@@ -1403,8 +1874,6 @@ end
 -- Joiners report their own cutscene to the host (csstate); the host sends everyone one combined state:
 -- "someone (host or a joiner) is still in the cutscene" / "someone is still loading", so joiners wait for
 -- each other too.
-local WAIT_TEXT = "Waiting for teammates to finish the cutscene"
-local LOAD_TEXT = "Waiting for a teammate to load in"
 local FREEZE = {} -- game DT blocker key: the waiting side's world stands still (NPCs too) until all are ready
 
 sw.joinerCs = {} -- host: network ID -> { on, id } as that joiner last reported
@@ -1413,10 +1882,11 @@ sw.MAX_CS_WAIT = 90 -- seconds; never hold a player longer than this for the oth
 
 session.on("csstate", function(msg)
 	if session.isHost() then
-		sw.joinerCs[msg.n] = { on = msg.on and true or false, id = msg.id }
+		sw.joinerCs[msg.n] = { on = msg.on and true or false, id = msg.id, lo = msg.lo, dl = msg.dl }
 	else
 		sw.remoteCs = msg.on and true or false
 		sw.remoteLoad = msg.ld and true or false
+		sw.status = type(msg.st) == "table" and msg.st or nil
 	end
 end)
 
@@ -1454,7 +1924,18 @@ local function friendLoading()
 		return sw.remoteLoad and true or false
 	end
 
-	return session.isHost() and next(COOP.net.players.awaiting) ~= nil
+	if not session.isHost() then
+		return false
+	end
+
+	-- One whose world sync ran past its cap (snapshot.SYNC_CAP) is no longer waited for: it catches up.
+	for n in pairs(COOP.net.players.awaiting) do
+		if not COOP.net.snapshot.syncLate[n] then
+			return true
+		end
+	end
+
+	return false
 end
 
 function sw.anyCutscene()
@@ -1483,6 +1964,13 @@ end
 
 function sw.friendlyFireOff()
 	if not online() then
+		return false
+	end
+
+	-- PVP: the 5s grace after a loadout, and hub maps that never allow team damage, were spawn invulnerability.
+	local pvpOn = COOP.native and COOP.native.G and COOP.native.G.PVP
+
+	if pvpOn and pvpOn.match and pvpOn.phase == "live" then
 		return false
 	end
 
@@ -1515,11 +2003,25 @@ local function waitReason()
 		end
 	end
 
-	if sw.remoteCs then
+	local syncN = COOP.net.snapshot.syncingOther()
+
+	if syncN then
+		parts[#parts + 1] = "P" .. tostring(syncN) .. " syncing"
+	end
+
+	-- Joiner: who and why from the host's per-player status ("someone loading (host says)" was the host itself on its
+	-- "Press any key" screen, 2026-10-26).
+	for _, e in ipairs(session.isClient() and sw.status or {}) do
+		if e[2] ~= "ready" and e[1] ~= session.myId() then
+			parts[#parts + 1] = "P" .. tostring(e[1]) .. " " .. tostring(e[2]) .. " (host says)"
+		end
+	end
+
+	if sw.remoteCs and not sw.status then
 		parts[#parts + 1] = "someone in a cutscene (host says)"
 	end
 
-	if sw.remoteLoad then
+	if sw.remoteLoad and not sw.status then
 		parts[#parts + 1] = "someone loading (host says)"
 	end
 
@@ -1556,6 +2058,109 @@ end
 
 sw.setFrozen = setFrozen
 
+-- What each player is doing, for the waiting banner: the host builds it (its own state + what joiners report) and
+-- sends it with csstate. Joiners used to be told only "someone is loading / in a cutscene": a loadout pick read
+-- "finish the cutscene", and nobody knew who they waited for.
+local STATUS_TEXT = {
+	loading = "loading",
+	key = "on the loading screen",
+	loadout = "picking a loadout",
+	dialogue = "in a conversation",
+	cutscene = "watching the cutscene",
+}
+local STATUS_ORDER = { "loading", "key", "loadout", "dialogue", "cutscene" }
+
+local function dialogueOpen()
+	local dh = G.dialogueHandler
+
+	return dh and dh.currentDialogue ~= nil and not dh.currentDialogue.finished or false
+end
+
+-- The host itself not in the level yet: loading, on "press any key", or resetting. Joiners hold for this too (they
+-- loaded faster and walked around a world the host wasn't in yet).
+local function hostNotIn()
+	local ls = G.loadingScreen
+
+	if ls and (ls:isActive() or (ls.finished and not ls.REMOVED)) then
+		return ls:isActive() and not ls.finished and "loading" or "key"
+	end
+
+	if not game.worldObject or game.worldObject.isResetting then
+		return "loading"
+	end
+end
+
+local function hostStatus(nowCs)
+	local list = {}
+	local own = hostNotIn() or (G.loadoutSelectionMenu.loadoutMenuOpen and "loadout") or (dialogueOpen() and "dialogue")
+		or (nowCs and "cutscene") or nil
+
+	list[#list + 1] = { 1, own or "ready" }
+
+	for _, n in ipairs(session.peerIds()) do
+		local c = sw.joinerCs[n]
+		local what = COOP.net.players.awaiting[n] and "loading" or sw.loMenu[n] and "loadout"
+			or c and (c.lo and "loadout" or c.dl and "dialogue" or (c.on and (c.id == nil or c.id == sw.lastCsId) and "cutscene"))
+			or nil
+
+		list[#list + 1] = { n, what or "ready" }
+	end
+
+	return list
+end
+
+local function nameFor(n)
+	if n == session.myId() then
+		return COOP.T("You")
+	end
+
+	return session.playerName(n) or ("P" .. tostring(n))
+end
+
+-- Headline (the slowest other player and why) and one line per player.
+local function waitBanner()
+	local list = session.isHost() and sw.hostList or sw.status
+
+	if not list then
+		return nil
+	end
+
+	local who, why
+
+	for _, want in ipairs(STATUS_ORDER) do
+		for _, e in ipairs(list) do
+			if e[2] == want and e[1] ~= session.myId() then
+				who, why = e[1], want
+				break
+			end
+		end
+
+		if who then
+			break
+		end
+	end
+
+	if not who then
+		return nil
+	end
+
+	local lines = {}
+
+	for _, e in ipairs(list) do
+		local r, g, b = 0.85, 0.85, 0.85
+
+		if e[2] == "ready" then
+			r, g, b = 0.45, 0.9, 0.45
+		end
+
+		local text = e[2] == "ready" and COOP.T("ready") or COOP.T(STATUS_TEXT[e[2]] or e[2])
+
+		lines[#lines + 1] = { nameFor(e[1]) .. ": " .. text, r, g, b }
+	end
+
+	return COOP.T("Waiting for %s: %s", nameFor(who), COOP.T(STATUS_TEXT[why])), lines
+end
+
 local function paceCutscenes()
 	-- A cutscene the host started that this client hasn't been able to play yet counts as running here.
 	local cs = cutscene.state:getCutscene()
@@ -1566,21 +2171,31 @@ local function paceCutscenes()
 		sw.lastCsId = cs.configID
 	end
 
+	local lo, dl = G.loadoutSelectionMenu.loadoutMenuOpen and true or false, dialogueOpen()
+
 	if session.isClient() then
-		if nowCs ~= sw.localCs or nowId ~= sw.localCsId then
-			session.send({ t = "csstate", on = nowCs, id = nowId }, true)
+		if nowCs ~= sw.localCs or nowId ~= sw.localCsId or lo ~= sw.localLo or dl ~= sw.localDl then
+			session.send({ t = "csstate", on = nowCs, id = nowId, lo = lo, dl = dl }, true)
 		end
 	else
-		local on, ld = nowCs or friendInSameCutscene(), friendLoading()
+		local hostOut = hostNotIn() ~= nil
+		local on, ld = nowCs or friendInSameCutscene(), friendLoading() or hostOut
+		local list = hostStatus(nowCs)
 		local key = tostring(on) .. tostring(ld)
+
+		for _, e in ipairs(list) do
+			key = key .. e[1] .. e[2]
+		end
+
+		sw.hostList = list
 
 		if key ~= sw.sentCs then
 			sw.sentCs = key
-			session.send({ t = "csstate", on = on, ld = ld }, true)
+			session.send({ t = "csstate", on = on, ld = ld, st = list }, true)
 		end
 	end
 
-	sw.localCs, sw.localCsId = nowCs, nowId
+	sw.localCs, sw.localCsId, sw.localLo, sw.localDl = nowCs, nowId, lo, dl
 
 	local p = P[1]
 	local text = nil
@@ -1591,12 +2206,37 @@ local function paceCutscenes()
 	-- this side is in the level.
 	local ownLoad = G.loadingScreen and G.loadingScreen:isActive()
 
+	local waitWhy
+
+	-- A joiner whose world is being replaced by the host's ("Syncing with host..."): frozen like any other wait,
+	-- it walked around for 10-20 s in a world about to be thrown away (playtest 2026-10-26).
+	local syncing = isClient() and COOP.net.snapshot and COOP.net.snapshot.syncing
+	-- Another player's world being replaced (snapshot.startSync): everyone stands still until it is in, so nothing
+	-- happens in a world that player doesn't have yet.
+	local syncN = COOP.net.snapshot.syncingOther()
+
 	if not nowCs and not ownLoad and p and not p.dead and p == game.playerActor then
-		if friendLoading() then
-			text = LOAD_TEXT
+		if syncing then
+			waitWhy = "sync"
+		elseif syncN then
+			waitWhy = "syncother"
+		elseif friendLoading() then
+			waitWhy = "load"
 		elseif friendInSameCutscene() then
-			text = WAIT_TEXT
+			waitWhy = "cutscene"
 		end
+	end
+
+	-- Who and why, from the per-player status; the old generic lines if there is none yet.
+	local lines
+
+	if waitWhy == "sync" then
+		text = "Syncing with host..."
+	elseif waitWhy == "syncother" then
+		text = COOP.T("Syncing %s...", nameFor(syncN))
+	elseif waitWhy then
+		text, lines = waitBanner()
+		text = text or (waitWhy == "load" and "Waiting for a teammate to load in" or "Waiting for teammates to finish the cutscene")
 	end
 
 	-- The host leads (Tim, 2026-10-20): done with a cutscene, it skips the rest for a joiner still in it - every
@@ -1608,7 +2248,7 @@ local function paceCutscenes()
 	local dh = G.dialogueHandler
 	local hostBusy = (dh and dh.currentDialogue ~= nil and not dh.currentDialogue.finished) or G.loadoutSelectionMenu.loadoutMenuOpen
 
-	if text == WAIT_TEXT and session.isHost() and not hostBusy and love.timer.getTime() - (sw.skipNudgeAt or 0) > 1 then
+	if waitWhy == "cutscene" and session.isHost() and not hostBusy and love.timer.getTime() - (sw.skipNudgeAt or 0) > 1 then
 		sw.skipNudgeAt = love.timer.getTime()
 		session.send({ t = "csskip", id = sw.lastCsId }, true)
 	end
@@ -1638,9 +2278,9 @@ local function paceCutscenes()
 	end
 
 	if text then
-		COOP.banner = text
-	elseif COOP.banner == WAIT_TEXT or COOP.banner == LOAD_TEXT then
-		COOP.banner = nil
+		COOP.banner, COOP.bannerLines, sw.bannerText = text, lines, text
+	elseif sw.bannerText and COOP.banner == sw.bannerText then
+		COOP.banner, COOP.bannerLines, sw.bannerText = nil, nil, nil
 	end
 
 	setFrozen(text ~= nil)
@@ -1649,8 +2289,11 @@ end
 -- The door, camera and breaker box lists are cached per world, but the world exists before its objects are in:
 -- a list built during a load stayed empty, and after any host reload no door or camera was synced again for
 -- that level (doors open on one screen, closed on the other). Built again once a load is done.
+-- sw.known too: a reset in place keeps the same door objects, and watchPuppetDoors put every puppet door back to
+-- its owner's last pre-reset state (open, unlocked) in the reset world.
 local function dropObjectCaches()
 	sw.doorWorld, sw.camWorld, sw.boxWorld = nil, nil, nil
+	sw.known = setmetatable({}, { __mode = "k" })
 end
 
 for _, event in ipairs({ game.EVENTS.FINISHED_LOAD, game.EVENTS.MAP_LOADED, game.EVENTS.RESET_FINISHED }) do
@@ -1662,6 +2305,7 @@ end
 events:addFunctionReceiver({}, function()
 	sw.localCs, sw.remoteCs, sw.remoteLoad, sw.localCsId = nil, false, false, nil
 	sw.joinerCs, sw.sentCs = {}, nil
+	sw.status, sw.hostList = nil, nil
 
 	-- The wait can start inside the load (the new player exists, the host still lists us as loading): without
 	-- this release that player never got its input back.
@@ -1672,8 +2316,8 @@ events:addFunctionReceiver({}, function()
 	sw.waiting = false
 	setFrozen(false)
 
-	if COOP.banner == WAIT_TEXT or COOP.banner == LOAD_TEXT then
-		COOP.banner = nil
+	if sw.bannerText and COOP.banner == sw.bannerText then
+		COOP.banner, COOP.bannerLines, sw.bannerText = nil, nil, nil
 	end
 end, game.EVENTS.FINISHED_LOAD)
 
@@ -1814,7 +2458,8 @@ local origLoadMap = G.game.loadMap
 
 G.game.loadMap = function(...)
 	if isClient() and not sw.hostLoadMap then
-		COOP.banner = "Waiting for the host to continue"
+		-- A toast: as a banner it stayed up for the rest of the level while the joiner kept playing.
+		COOP.notify("Only the host can move the team to the next level", 3)
 
 		return
 	end
@@ -1826,10 +2471,12 @@ local origWorldFinish = G.world.finishLevel
 
 G.world.finishLevel = function(self, ...)
 	if isClient() then
-		COOP.banner = "Waiting for the host to continue"
+		COOP.notify("Only the host can finish the level - get the host to the exit", 3)
 
 		return
 	end
+
+	session.send({ t = "exitmsg" }, true)
 
 	return origWorldFinish(self, ...)
 end
@@ -1847,7 +2494,16 @@ local NO_LEVEL_TEXT = "Connected - waiting for the host to load a level"
 -- Host pause (its in-game menu stops its world): tell the client, which shows a banner. A client's own
 -- menu only pauses its own copy; the host's world keeps going.
 session.on("pause", function(msg)
-	COOP.banner = msg.on and "Host paused" or nil
+	if msg.on then
+		COOP.banner = "Host paused"
+	elseif COOP.banner == "Host paused" then
+		COOP.banner = nil -- only its own: unpausing wiped "Everyone is down" and the waiting banners
+	end
+end)
+
+-- The level ended the moment the host reached the exit, with no word to anyone.
+session.on("exitmsg", function(msg)
+	COOP.notify(COOP.T("%s reached the exit", session.playerName(msg.n) or COOP.T("The host")), 5)
 end)
 
 function sw.tick(dt)
@@ -1887,8 +2543,8 @@ function sw.tick(dt)
 				P[1]:setInputState(true)
 			end
 
-			if COOP.banner == WAIT_TEXT or COOP.banner == LOAD_TEXT then
-				COOP.banner = nil
+			if sw.bannerText and COOP.banner == sw.bannerText then
+				COOP.banner, COOP.bannerLines, sw.bannerText = nil, nil, nil
 			end
 		end
 
@@ -1941,6 +2597,47 @@ do
 				tostring(cameraObject and (cameraObject.getID and cameraObject:getID() or cameraObject.class) or "player")))
 
 			return origGameOver(text, cameraObject, ...)
+		end
+	end
+
+	-- NPCs whose death fails the mission (map10's spared targets): every hit and the death, with who and how. A
+	-- checkpoint reload kept ending in game over on ncguy_u_2 and the log couldn't say what killed it (2026-10-23).
+	local function who(a)
+		return a and tostring(a.getID and a:getID() or a.class) .. (a.coopSlot and (" P" .. a.coopSlot) or "") or "none"
+	end
+
+	for _, cls in ipairs({ actor, actor.registeredByID and actor.registeredByID.goon }) do
+		local origTake = cls and rawget(cls, "takeDamage")
+
+		if origTake then
+			cls.takeDamage = function(self, dmg, dtype, attacker, ...)
+				if not self.missionFailureOnDeath or self.dead then
+					return origTake(self, dmg, dtype, attacker, ...)
+				end
+
+				local before = self.health
+				local r = { origTake(self, dmg, dtype, attacker, ...) }
+
+				COOP.log.info(string.format("protected %s hit: %s dmg type %s by %s, hp %s -> %s%s", tostring(self:getID()),
+					tostring(dmg), tostring(dtype), who(attacker), tostring(before), tostring(self.health),
+					COOP.net.own and COOP.net.own.isPuppet and COOP.net.own.isPuppet(self) and " (puppet)" or ""))
+
+				return unpack(r)
+			end
+		end
+	end
+
+	local origFail = actor.verifyMissionFailure
+
+	if origFail then
+		function actor.verifyMissionFailure(self, ...)
+			if self.missionFailureOnDeath then
+				COOP.log.info(string.format("protected %s died: hp %s, network death %s, puppet %s, cutscene %s", tostring(self:getID()),
+					tostring(self.health), tostring(self.coopNetDeath), tostring(COOP.net.own and COOP.net.own.isPuppet and COOP.net.own.isPuppet(self)),
+					tostring(cutscene.state:getCutscene() ~= nil)))
+			end
+
+			return origFail(self, ...)
 		end
 	end
 

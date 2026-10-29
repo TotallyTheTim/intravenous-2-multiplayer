@@ -158,6 +158,28 @@ end
 hookFollow("follower_idle")
 hookFollow("follower_neutral")
 
+-- An alerted leader orders its follower around through the follower's alert_following state. On a machine that
+-- doesn't own the follower (or right after a hand-off reloaded it) the follower can be in another state without
+-- getWatchBack, and the game crashed in alert.lua (seen 2026-10-29, follower handed off 2.5 s before).
+do
+	local st = npcStates and npcStates.getData and npcStates:getData("goon_alert")
+	local orig = st and rawget(st, "advanceFollowerInstructions")
+
+	if orig then
+		st.advanceFollowerInstructions = function(self, follower, ...)
+			local fs = follower and follower.getState and follower:getState()
+
+			if not (fs and fs.getWatchBack and fs.getWatchDistance) then
+				return
+			end
+
+			return orig(self, follower, ...)
+		end
+	else
+		COOP.log.error("goon_alert.advanceFollowerInstructions not found; follower crash guard off")
+	end
+end
+
 local origTakeDamage = playerActor.takeDamage
 
 function playerActor.takeDamage(self, ...)

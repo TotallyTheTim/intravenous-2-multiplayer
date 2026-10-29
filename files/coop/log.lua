@@ -3,15 +3,28 @@
 local log = {
 	lines = {},
 	max = 14,
-	visible = COOP.DEBUG, -- F8 toggles; release builds start without the debug overlay
+	visible = false, -- only F8 opens it: players got it mid-game (test builds started with it, errors opened it)
 	errors = 0,
 }
 COOP.log = log
 
 -- Mirror the latest line into the window title: readable from outside the game (automation, crashes
 -- in the overlay itself).
-local function title(line)
-	pcall(love.window.setTitle, "Intravenous 2 [coop] " .. line)
+-- Test builds only: the harness reads the live status from the title; players saw it in the taskbar and on stream.
+-- At most every 0.5 s (a setTitle per log line cost frames in a busy level); force: the tick's status title, which
+-- carries the latest line anyway. A log line only gets through when that tick is late (stuck frame, crash).
+local titleAt = -math.huge
+local titleNew = {}
+
+local function title(line, force)
+	if COOP.DEBUG then
+		local t = love.timer.getTime()
+
+		if force or t - titleAt >= 0.5 then
+			titleAt = t
+			pcall(love.window.setTitle, "Intravenous 2 [coop] " .. line)
+		end
+	end
 end
 
 -- Everything also goes to <save dir>\coop_log.txt (%APPDATA%\intravenous2), so players can send it in.
@@ -44,8 +57,25 @@ local function toFile(line)
 	if held then
 		held[#held + 1] = line
 	else
-		pcall(G.love.filesystem.append, "coop_log.txt", line)
+		-- Batched: one open/append/close per line cost real time in bursts (hundreds of lines a second). Written
+		-- within FLUSH_EVERY, and errors right away (the line before a crash is the one that matters).
+		log.pending[#log.pending + 1] = line
+
+		if #log.pending > 50 or line:find(" ERR ", 9, true) then
+			log.flush()
+		end
 	end
+end
+
+log.pending, log.FLUSH_EVERY, log.flushedAt = {}, 0.25, 0
+
+function log.flush()
+	if #log.pending > 0 and G and G.love and G.love.filesystem then
+		pcall(G.love.filesystem.append, "coop_log.txt", table.concat(log.pending))
+		log.pending = {}
+	end
+
+	log.flushedAt = G and G.love and G.love.timer.getTime() or 0
 end
 
 local function rotateOnce()
@@ -66,14 +96,43 @@ local function push(prefix, msg)
 	table.insert(log.lines, prefix .. tostring(msg))
 	title(prefix .. tostring(msg))
 
+	-- The tick's title shows every line since its last one (the harness greps for marker lines like CONTINUED).
+	if COOP.DEBUG then
+		titleNew[#titleNew + 1] = prefix .. tostring(msg)
+
+		if #titleNew > 4 then
+			table.remove(titleNew, 1)
+		end
+	end
+
 	while #log.lines > log.max do
 		table.remove(log.lines, 1)
 	end
 end
 
+-- Up to TOASTS at once, newest at the bottom: one slot made every notice wipe the one before ("X joined" hid a
+-- join refusal's reason). The same text again only extends its time.
+log.TOASTS = 3
+COOP.toasts = {}
+
 function COOP.notify(text, seconds)
-	COOP.toast = { text = COOP.T(text), untilTime = love.timer.getTime() + (seconds or 4) }
+	local t, untilTime = COOP.T(text), love.timer.getTime() + (seconds or 4)
+
 	log.info(text)
+
+	for _, o in ipairs(COOP.toasts) do
+		if o.text == t then
+			o.untilTime = untilTime
+
+			return
+		end
+	end
+
+	table.insert(COOP.toasts, { text = t, untilTime = untilTime })
+
+	while #COOP.toasts > log.TOASTS do
+		table.remove(COOP.toasts, 1)
+	end
 end
 
 function log.info(msg)
@@ -83,7 +142,7 @@ end
 function log.error(msg)
 	log.errors = log.errors + 1
 	log.lastError = tostring(msg)
-	log.visible = true
+
 	push("ERR ", msg)
 end
 
@@ -176,13 +235,32 @@ function log.watchBoot()
 
 	-- love.quit runs on every orderly shutdown (window closed too). The game has none: a logging one, returning
 	-- nothing so the quit goes ahead. No "QUIT" line at all before a close means the process died (native crash).
+	-- Closing the window also says goodbye: without it the others heard nothing until the 60 s timeout.
+	local function bye()
+		local s = COOP.net and COOP.net.session
+
+		if s and s.role then
+			pcall(s.leave, "left")
+		end
+	end
+
 	if G.love.quit == nil then
 		G.love.quit = function()
+			log.flush()
 			COOP.boot("QUIT: game shutting down normally (window closed or quit)")
 			pcall(G.love.filesystem.append, "coop_log.txt", G.os.date("%H:%M:%S ") .. "QUIT: game shutting down normally\n")
+			bye()
 		end
 	else
 		traced(G.love, "quit", "love.quit")
+
+		local orig = G.love.quit
+
+		G.love.quit = function(...)
+			bye()
+
+			return orig(...)
+		end
 	end
 end
 
@@ -191,11 +269,19 @@ local titleTimer = 0
 -- Called from the per-frame tick: keeps the window title on the live status line.
 function log.tick(dt)
 	rotateOnce()
+
+	if #log.pending > 0 and G.love.timer.getTime() - log.flushedAt >= log.FLUSH_EVERY then
+		log.flush()
+	end
+
 	titleTimer = titleTimer - dt
 
 	if titleTimer <= 0 then
 		titleTimer = 0.5
-		title(log.status() .. " | " .. tostring(log.lines[#log.lines]) .. " | draws=" .. log.drawCalls .. " errs=" .. log.errors .. " " .. tostring(log.lastError or ""))
+		local lines = #titleNew > 0 and table.concat(titleNew, " | ") or tostring(log.lines[#log.lines])
+
+		titleNew = {}
+		title(log.status() .. " | " .. lines .. " | draws=" .. log.drawCalls .. " errs=" .. log.errors .. " " .. tostring(log.lastError or ""), true)
 	end
 end
 
@@ -251,6 +337,61 @@ do
 			log.error("game cursor unavailable, using the system cursor: " .. tostring(err))
 		end
 	end
+end
+
+-- Player-facing text in the game's look (as the PVP mod draws it): the pixel font, whole-number scale for the
+-- screen size, a drop shadow instead of a grey bar. Cached per string; the cache is dropped when it grows, so
+-- texts with changing numbers can't pile up.
+local textCache, textCount = {}, 0
+
+function log.textScale()
+	local _, h = love.graphics.getDimensions()
+
+	return math.max(1, math.floor(h / 540 + 0.25))
+end
+
+local function textOf(str)
+	local t = textCache[str]
+
+	if t then
+		return t
+	end
+
+	if textCount > 300 then
+		textCache, textCount = {}, 0
+	end
+
+	local font
+
+	pcall(function()
+		font = G.fonts.get("pixellari22")
+	end)
+
+	font = COOP.wideFont(font or love.graphics.newFont(18), str)
+	t = love.graphics.newText(font, str)
+	textCache[str], textCount = t, textCount + 1
+
+	return t
+end
+
+-- Centred at cx, top at y, scale k, shrunk to fit maxW pixels. Returns the height drawn.
+function log.drawText(str, cx, y, k, r, g, b, a, maxW)
+	local gr = love.graphics
+	local t = textOf(str)
+	local tw, th = t:getWidth(), t:getHeight()
+
+	if maxW and tw * k > maxW then
+		k = math.max(0.5, maxW / tw)
+	end
+
+	local x = math.floor(cx - tw * k / 2)
+
+	gr.setColorRaw(0, 0, 0, 0.85 * (a or 1))
+	gr.draw(t, x + k, math.floor(y) + k, 0, k, k)
+	gr.setColorRaw(r or 1, g or 1, b or 1, a or 1)
+	gr.draw(t, x, math.floor(y), 0, k, k)
+
+	return th * k
 end
 
 local origFrameFinished = render.onFrameFinished
@@ -314,7 +455,14 @@ function render.onFrameFinished(self, ...)
 			local y = 8
 
 			g.setColorRaw(0, 0, 0, 0.6)
-			g.rectangle("fill", 4, 4, 620, 18 * (#log.lines + 1) + 8)
+			g.rectangle("fill", 4, 4, 620, 18 * (#log.lines + 2) + 8)
+			g.setColorRaw(1, 0.85, 0.3, 1)
+			local hint = COOP.T("Press F8 again to close the debug view")
+
+			g.setFont(COOP.wideFont(log.font, hint)) -- the default font has no Cyrillic
+			g.print(hint, 10, y)
+			g.setFont(log.font)
+			y = y + 18
 			g.setColorRaw(0.6, 1, 0.6, 1)
 			g.print("[coop] " .. log.status(), 10, y)
 
@@ -345,23 +493,32 @@ function render.onFrameFinished(self, ...)
 	end
 
 	-- Short player-facing notices (COOP.notify): connection events etc., top of the screen.
-	if COOP.toast and love.timer.getTime() < COOP.toast.untilTime then
+	local now = love.timer.getTime()
+
+	for i = #COOP.toasts, 1, -1 do
+		if now >= COOP.toasts[i].untilTime then
+			table.remove(COOP.toasts, i)
+		end
+	end
+
+	if #COOP.toasts > 0 then
 		drawGuard("toast", function()
 			local g = love.graphics
+			local w, h = g.getDimensions()
+			local k = log.textScale()
+			local y = math.floor(h * 0.07)
 
 			g.push("all")
 			g.origin()
 			g.setCanvas()
 			g.setShader()
-			log.toastFont = log.toastFont or g.newFont(20)
-			g.setFont(COOP.wideFont(log.toastFont, COOP.toast.text))
 
-			local w = love.graphics.getDimensions()
+			for _, o in ipairs(COOP.toasts) do
+				local a = math.min(1, (o.untilTime - now) * 2) -- fades out over its last half second
 
-			g.setColorRaw(0, 0, 0, 0.65)
-			g.rectangle("fill", 0, 60, w, 36)
-			g.setColorRaw(1, 1, 1, 1)
-			g.printf(COOP.toast.text, 10, 66, w - 20, "center")
+				y = y + log.drawText(o.text, w / 2, y, k, 1, 1, 1, a, w * 0.8) + 4 * k
+			end
+
 			g.pop()
 		end)
 	end
@@ -371,22 +528,21 @@ function render.onFrameFinished(self, ...)
 		drawGuard("banner", function()
 			local g = love.graphics
 
+			local w, h = g.getDimensions()
+			local k = log.textScale()
+			local y = math.floor(h * 0.28)
+
 			g.push("all")
 			g.origin()
 			g.setCanvas()
 			g.setShader()
-			log.bannerFont = log.bannerFont or g.newFont(28)
+			y = y + log.drawText(COOP.T(COOP.banner), w / 2, y, k + 1, 1, 1, 1, 1, w * 0.9) + 6 * k
 
-			local text = COOP.T(COOP.banner)
+			-- One line per player under it (COOP.bannerLines = { { text, r, g, b }, ... }): who is doing what.
+			for _, l in ipairs(COOP.bannerLines or {}) do
+				y = y + log.drawText(l[1], w / 2, y, k, l[2], l[3], l[4], 1, w * 0.9) + 2 * k
+			end
 
-			g.setFont(COOP.wideFont(log.bannerFont, text))
-
-			local w, h = love.graphics.getDimensions()
-
-			g.setColorRaw(0, 0, 0, 0.6)
-			g.rectangle("fill", 0, h * 0.4 - 10, w, 54)
-			g.setColorRaw(1, 1, 1, 1)
-			g.printf(text, 0, h * 0.4, w, "center")
 			g.pop()
 		end)
 	end

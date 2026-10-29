@@ -35,6 +35,7 @@ local RELAY = {
 	hp = true, bleed = true, bleedset = true, revstart = true, revend = true, rev = true, hit = true, hand = true,
 	took = true, npcs = true, ndie = true, nfire = true, ntalk = true, nrem = true, nchk = true,
 	doors = true, cams = true, boxes = true, boxset = true, cambreak = true, caught = true, lomenu = true, dbreak = true, knife = true, npose = true,
+	mfail = true,
 	pdmg = true, -- pvp mod: damage that was actually applied, so every screen's round board matches
 }
 

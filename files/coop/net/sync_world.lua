@@ -2596,6 +2596,17 @@ do
 			COOP.log.info(string.format("game over: %q, camera on %s", tostring(text),
 				tostring(cameraObject and (cameraObject.getID and cameraObject:getID() or cameraObject.class) or "player")))
 
+			-- A failed mission (an NPC with missionFailureOnDeath: Steve's takeDamage, verifyMissionFailure) is everyone's:
+			-- a joiner's punch on Steve failed it on that joiner only, the host never got a game over and nobody could
+			-- reset (2026-10-28). Sent by the world that simulates the NPC; once per 3 s (gas calls this every frame).
+			local now = love.timer.getTime()
+
+			if cameraObject and cameraObject.missionFailureOnDeath and online() and not sw.mfailApplying
+				and own.simulatesHere(cameraObject) and now - (sw.mfailSentAt or -10) > 3 then
+				sw.mfailSentAt = now
+				session.send({ t = "mfail", id = own.ref(cameraObject) }, true)
+			end
+
 			return origGameOver(text, cameraObject, ...)
 		end
 	end
@@ -2635,11 +2646,24 @@ do
 				COOP.log.info(string.format("protected %s died: hp %s, network death %s, puppet %s, cutscene %s", tostring(self:getID()),
 					tostring(self.health), tostring(self.coopNetDeath), tostring(COOP.net.own and COOP.net.own.isPuppet and COOP.net.own.isPuppet(self)),
 					tostring(cutscene.state:getCutscene() ~= nil)))
+
 			end
 
 			return origFail(self, ...)
 		end
 	end
+
+	session.on("mfail", function(msg)
+		local npc = own.deref(msg.id)
+
+		COOP.log.info("mission failed on P" .. tostring(msg.n) .. ": " .. tostring(npc and npc:getID()))
+
+		if npc then
+			sw.mfailApplying = true
+			COOP.log.guard("mission failure", G.game.goToGameOverState, nil, npc)
+			sw.mfailApplying = false
+		end
+	end)
 
 	events:addFunctionReceiver({}, function()
 		COOP.log.info("reset started (" .. (session.isHost() and "host" or session.isClient() and "joiner" or "offline") .. ")")

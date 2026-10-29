@@ -339,6 +339,24 @@ do
 	end
 end
 
+-- Game bug: sound.manager.play stores the source actor in the pooled channel (setPositionData) before it checks
+-- the volume. A sound too far away to hear never plays, so remove() never clears that parent: the channel keeps the
+-- actor, and through actor.worldObject the whole level, after a save load (31 of 39 old NPCs + the old world were
+-- still alive after reload + full GC; a level is ~200 MB of Lua). Drop the parent of a sound that didn't start.
+do
+	local origPlay = sound.manager.play
+
+	function sound.manager.play(self, ...)
+		local c, played = origPlay(self, ...)
+
+		if c and not c.processing then
+			c.parent = nil
+		end
+
+		return c, played
+	end
+end
+
 -- Player-facing text in the game's look (as the PVP mod draws it): the pixel font, whole-number scale for the
 -- screen size, a drop shadow instead of a grey bar. Cached per string; the cache is dropped when it grows, so
 -- texts with changing numbers can't pile up.

@@ -1015,6 +1015,8 @@ local function referee(full)
 
 				local silent = own.SILENT_BY[name] or own.SILENT
 
+				-- ponytail: every entity x every player each RATE (goons may raycast per player), O(players x entities) on
+				-- the host: fine at 8, heavy at 64. Upgrade: skip candidates past MAX_RANGE with a spatial grid first.
 				for _, c in ipairs(cands) do
 					if (c.quiet or 0) < silent then
 						scores[c.n] = own.score(kind, e, c)

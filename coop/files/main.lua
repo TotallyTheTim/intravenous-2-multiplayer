@@ -3,11 +3,15 @@
 -- here and shares state through the COOP global (mod files share one env table).
 
 COOP = {
-	VERSION = "0.5.45",
+	VERSION = "0.5.46",
 	WORKSHOP_ID = "3814521793",
 	DEBUG = true, -- test build: agent bridge, overlay, F6/F7/F11 helpers, localhost menu (package.py sets false)
 	NET_LOG = true, -- desync state log (coop_sync_states_p<n>.txt) + handshake TRACE lines
 	PS_RATE = 12, -- player position updates per second; read at every send, other mods may change it (PVP: 60)
+	-- Hard cap on players per session (host + joiners): slot tables, net IDs, lobby choices, enet peers all follow it.
+	-- Must match on every machine (it ships with VERSION). Tested at 2-4; 8 is the target; up to 64 runs but the
+	-- host relays every joiner's stream to every other joiner (O(n^2) bandwidth) and ownership is O(players x NPCs).
+	MAX_PLAYERS = 8,
 	players = {},      -- slot -> playerActor; slot 1 is always the game's own player
 	sources = {},      -- slot -> input source
 	net = {},

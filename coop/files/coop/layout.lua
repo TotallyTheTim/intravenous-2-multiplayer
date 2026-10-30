@@ -28,7 +28,8 @@ layout.ZONES = {
 	topright = { anchor = "tr", x = 8, y = 8, w = 460, h = 270 }, -- kill feed, then toasts
 	centre = { anchor = "tc", y = 201, w = 533, h = 332 }, -- banner, own status, PVP countdown / winner / board
 	card = { anchor = "tr", x = 8, y = 8, w = 300, bottom = 53, below = "topright", fit = true }, -- PVP loadout / damage card
-	mates = { frame = true, w = 106, y = 300, grow = "up", hud = true }, -- teammate boxes, join requests; the frame sprite's body is 106 of its 112 px
+	mates = { frame = true, w = 106, y = 300, miniY = 50, grow = "up", hud = true }, -- teammate boxes, join requests; the frame sprite's body is 106 of its 112 px
+	-- mini (set by coop/pointer.lua with more than 4 players): the top moves up to miniY so 64 one-line bars fit
 	chat = { anchor = "tl", x = 11, y = 227, w = 383, h = 193, grow = "up", above = "mates" },
 	bottomright = { anchor = "br", x = 8, y = 11, w = 400, h = 40, grow = "up", hud = true }, -- lives
 }
@@ -79,7 +80,7 @@ local function rect(z, W, H)
 			end
 		end
 
-		local y = math.floor(S(z.y))
+		local y = math.floor(S(z.mini and z.miniY or z.y))
 
 		return frame.x, y, math.ceil(SH(z.w)), bottom - SH(4) - y
 	end

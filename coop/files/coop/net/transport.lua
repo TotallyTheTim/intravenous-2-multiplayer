@@ -6,7 +6,9 @@
 
 local transport = {
 	PORT = 27961,
-	MAX_PEERS = 8, -- enet slots; the session enforces its own max players
+	-- enet slots: every joiner plus room for ones being refused or waiting for approval (session.MAX_PENDING); the
+	-- session enforces its own max players. enet's own ceiling is 4095.
+	MAX_PEERS = COOP.MAX_PLAYERS + 8,
 	lobbyAccepted = {}, -- host: SteamID keys let in through public lobby membership (transport hostAccept)
 	-- enet: 0 reliable ordered (all gameplay events), 1 unreliable (state streams), 2 reliable bulk (world copies).
 	-- Bulk has its own channel so a big transfer never holds gameplay back; gameplay itself stays on one channel

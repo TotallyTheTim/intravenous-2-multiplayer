@@ -289,6 +289,13 @@ function debug.probe(tag)
 		"errs=" .. COOP.log.errors,
 	}
 
+	-- P1-P4 always (the harness reads them); higher slots only while someone is in them.
+	for slot = 5, COOP.MAX_PLAYERS do
+		if COOP.players[slot] then
+			fields[#fields + 1] = "P" .. slot .. "=" .. pstate(COOP.players[slot])
+		end
+	end
+
 	local line = "PROBE " .. table.concat(fields, " ")
 
 	if COOP.agent and COOP.agent.pid then

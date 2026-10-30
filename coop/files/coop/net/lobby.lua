@@ -162,10 +162,10 @@ function lobby.host(maxPlayers, data)
 		return true
 	end
 
-	local max = math.max(2, math.min(4, tonumber(maxPlayers) or 4))
+	local max = COOP.net.session.clampMax(maxPlayers)
 
 	lobby.creating, lobby.cancel, lobby.data = true, false, {}
-	await(S.SteamAPI_ISteamMatchmaking_CreateLobby(mm, LOBBY_PUBLIC, max), "coop_LobbyCreated", CB_LOBBY_CREATED, function(r)
+	await(S.SteamAPI_ISteamMatchmaking_CreateLobby(mm, LOBBY_PUBLIC, COOP.MAX_PLAYERS), "coop_LobbyCreated", CB_LOBBY_CREATED, function(r)
 		lobby.creating = false
 
 		if not r or r.result ~= RESULT_OK then
@@ -235,7 +235,7 @@ local function readGame(id)
 		return COOP.net.session.cleanName(str(S.SteamAPI_ISteamMatchmaking_GetLobbyData(mm, id, k)), maxBytes or 32)
 	end
 
-	local max = math.max(2, math.min(4, tonumber(get("max")) or 4))
+	local max = COOP.net.session.clampMax(get("max"))
 	local n = tonumber(get("n")) or S.SteamAPI_ISteamMatchmaking_GetNumLobbyMembers(mm, id)
 
 	return {

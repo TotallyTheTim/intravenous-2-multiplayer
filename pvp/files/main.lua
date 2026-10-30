@@ -8,7 +8,7 @@
 -- where they actually were a short moment ago. A miss on that check still hurts, at CHIP of the damage.
 -- Outlines stay off for the match. The off-screen line shows for 1 second out of every 6.
 
-local VERSION = "0.1.34"
+local VERSION = "0.1.35"
 local native = mapEditor:getMapConfigFileData("boot.lua")
 local G = native and native.G
 
@@ -125,7 +125,9 @@ local BODY = 22 -- half a player's width (a player is 38 wide); the rewind check
 local LEAD_MAX = 0.6 -- seconds of position history the hit check may look back over
 local HIT_SLACK = 48 -- how far the victim may have been from where the shooter saw them (puppet smoothing)
 local PAGE = 7
-local SPAWNS = 8 -- editor objects player_spawn_1 .. player_spawn_8
+local SPAWNS = 8 -- editor objects player_spawn_1 .. player_spawn_8 (more players than spots share them, pvp.assign)
+local SHARE_OFFSET = 64 -- a second player on a spot stands this far off it
+local BOARD_ROWS = 8 -- round board rows; more players fold into "+N more"
 local STRIP_FOR = 12 -- seconds after a (re)load in which loose items are removed (later drops stay)
 local PLACE_FOR = 8 -- seconds the intro is allowed to drag a player off their spot before we put them back
 local SHOW = 1 -- seconds the off-screen line is visible
@@ -1174,7 +1176,15 @@ function pvp.assign(spots, ids)
 	for i, n in ipairs(ids) do
 		local s = spots[idx[order[i]]]
 
-		if not s and spots[1] then
+		-- More players than spots: double up on the drawn spots in turn, SHARE_OFFSET apart (ponytail: can land in a
+		-- wall or in sight of the spot's owner; maps with fewer spots than players are the ceiling here).
+		if not s and #idx > 0 then
+			local k = order[i] - 1
+			local base = spots[idx[k % #idx + 1]]
+			local a = math.floor(k / #idx) * 2.4
+
+			s = { x = base.x + math.cos(a) * SHARE_OFFSET, y = base.y + math.sin(a) * SHARE_OFFSET }
+		elseif not s and spots[1] then
 			local a = (i - 1) / math.max(1, #ids) * math.pi * 2
 
 			s = { x = spots[1].x + math.cos(a) * 220, y = spots[1].y + math.sin(a) * 220 }
@@ -1198,6 +1208,20 @@ do
 	local b = pvp.assign(spots, { 1, 2 })
 
 	assert(a[1].x ~= b[1].x and a[2].x ~= b[2].x)
+
+	-- 8 players, 3 spots: everyone placed, nobody on the same point.
+	local many = pvp.assign({ { x = 100, y = 100 }, { x = 1000, y = 100 }, { x = 100, y = 1000 }, ordered = true }, { 1, 2, 3, 4, 5, 6, 7, 8 })
+	local seen = {}
+
+	assert(#many == 8)
+
+	for _, s in ipairs(many) do
+		local key = math.floor(s.x) .. "," .. math.floor(s.y)
+
+		assert(not seen[key])
+		seen[key] = true
+	end
+
 	pvp.lastSpawn = nil
 end
 
@@ -1934,9 +1958,25 @@ function pvp.drawBoard()
 		return
 	end
 
-	local lines = {}
+	local lines, more = {}, #rows - BOARD_ROWS
 
 	lines[#lines + 1] = T("Round over")
+
+	-- Too many to list: the best BOARD_ROWS (wins, then damage dealt), the rest as "+N more".
+	if more > 0 then
+		table.sort(rows, function(a, b)
+			local wa, wb = pvp.entry(a.n).wins or 0, pvp.entry(b.n).wins or 0
+
+			if wa ~= wb then
+				return wa > wb
+			end
+
+			return a.dealt > b.dealt or (a.dealt == b.dealt and a.n < b.n)
+		end)
+		for i = #rows, BOARD_ROWS + 1, -1 do
+			rows[i] = nil
+		end
+	end
 
 	for _, row in ipairs(rows) do
 		local e = pvp.entry(row.n)
@@ -1948,6 +1988,10 @@ function pvp.drawBoard()
 			lines[#lines + 1] = T("%s    dealt %d    taken %d    wins %d    $%d", row.name, math.floor(row.dealt + 0.5),
 				math.floor(row.taken + 0.5), e.wins, e.money)
 		end
+	end
+
+	if more > 0 then
+		lines[#lines + 1] = T("+%d more", more)
 	end
 
 	-- Last row of the centre stack, under the winner line.

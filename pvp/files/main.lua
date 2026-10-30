@@ -8,7 +8,7 @@
 -- where they actually were a short moment ago. A miss on that check still hurts, at CHIP of the damage.
 -- Outlines stay off for the match. The off-screen line shows for 1 second out of every 6.
 
-local VERSION = "0.1.32"
+local VERSION = "0.1.34"
 local native = mapEditor:getMapConfigFileData("boot.lua")
 local G = native and native.G
 
@@ -442,6 +442,14 @@ local function now()
 	return G.love.timer.getTime()
 end
 
+-- The co-op mod's screen layout (coop/layout.lua: zones that keep clear of the game's HUD); nil with a co-op too
+-- old to have it, and then nothing of ours is drawn on screen.
+local function layoutOf()
+	local c = coop()
+
+	return c and c.layout
+end
+
 local function each(list, fn)
 	if not list then
 		return
@@ -649,7 +657,8 @@ function pvp.weaponOf(attacker, src, kind)
 	local b = pvp.bullet
 
 	if type(b) == "table" and SRC_WEAPON[b.class] then
-		return SRC_WEAPON[b.class]
+		-- A shard carries the weapon of the blast that threw it (pvp.blastWid): a mine's shards are shrapnel too.
+		return b.pvpWid or SRC_WEAPON[b.class]
 	end
 
 	if kind == DT.FIRE then
@@ -1818,68 +1827,52 @@ function pvp.drawFeed()
 		return
 	end
 
-	local g = G.love.graphics
-	local depth = g.getStackDepth()
+	-- Top right ("topright" zone), one label per kill, the toasts stack under them.
+	local L = layoutOf()
 
-	pcall(function()
-		local sw, sh = g.getDimensions()
-		-- Big text, unless a card is up on the right (the feed ran down over it) or a line would reach the round board in
-		-- the middle (long names plus "MOTION MINE" did): then the plain size.
-		local big = math.max(1, math.floor(sh / 540 + 0.25))
-		local m = math.floor(12 * sh / 1080)
-		local cardUp = pvp.damageCardUp() or pvp.kitCardUp()
-		local y = m + math.floor(40 * sh / 1080)
+	if not L then
+		return
+	end
 
-		g.push("all")
-		g.origin()
-		g.setCanvas()
-		g.setShader()
-		g.setScissor()
+	local k = L.small()
+	local _, _, zoneW = L.rect("topright")
+	local padX, padY = L.PAD_X, L.PAD_Y
 
-		for _, e in ipairs(pvp.feed) do
-			local a = math.min(1, (pvp.FEED_FOR - (t0 - e.t)) * 2)
-			-- right to left: victim, weapon, killer
-			local parts = {
-				{ nameOf(e.vic), rgbOf(e.vic) },
-				{ "  " .. tostring(pvp.weaponName(e.w) or e.wn or T("down")):upper() .. "  ", 0.75, 0.75, 0.75 },
-			}
+	for _, e in ipairs(pvp.feed) do
+		local a = math.min(1, (pvp.FEED_FOR - (t0 - e.t)) * 2)
+		-- right to left: victim, weapon, killer
+		local parts = {
+			{ nameOf(e.vic), { rgbOf(e.vic) } },
+			{ "  " .. tostring(pvp.weaponName(e.w) or e.wn or T("down")):upper() .. "  ", { 0.75, 0.75, 0.75 } },
+		}
 
-			if e.by and e.by ~= e.vic then
-				parts[#parts + 1] = { nameOf(e.by), rgbOf(e.by) }
-			end
-
-			local x = sw - m
-			local lh = 0
-			local k, wide = big, 0
-
-			for _, p in ipairs(parts) do
-				wide = wide + textOf(p[1]):getWidth()
-			end
-
-			if cardUp or wide * k > sw * 0.36 then
-				k = 1
-			end
-
-			for _, p in ipairs(parts) do
-				local txt = textOf(p[1])
-				local w = txt:getWidth() * k
-
-				x = x - w
-				g.setColorRaw(0, 0, 0, 0.85 * a)
-				g.draw(txt, x + k, y + k, 0, k, k)
-				g.setColorRaw(p[2], p[3], p[4], a)
-				g.draw(txt, x, y, 0, k, k)
-				lh = math.max(lh, txt:getHeight() * k)
-			end
-
-			y = y + lh + 2 * k
+		if e.by and e.by ~= e.vic then
+			parts[#parts + 1] = { nameOf(e.by), { rgbOf(e.by) } }
 		end
 
-		g.pop()
-	end)
+		local wide, lh = 0, 0
 
-	while g.getStackDepth() > depth do
-		g.pop()
+		for _, p in ipairs(parts) do
+			local t = L.textOf(p[1])
+
+			wide, lh = wide + t:getWidth(), math.max(lh, t:getHeight())
+		end
+
+		-- A long line (long names plus "MOTION MINE") shrinks to the zone instead of running across the screen.
+		local kk = math.min(k, (zoneW - padX * 2 * k) / math.max(1, wide))
+		local pw, ph = wide * kk + padX * 2 * kk, lh * kk + padY * 2 * kk
+
+		L.add("topright", ph, 10, function(x, y, w)
+			local bx = x + w - pw
+			local tx = bx + pw - padX * kk
+
+			L.panel(bx, y, pw, ph, a, "stripe")
+
+			for _, p in ipairs(parts) do
+				tx = tx - L.textOf(p[1]):getWidth() * kk
+				L.text(p[1], tx, y + padY * kk, kk, p[2], a)
+			end
+		end)
 	end
 end
 
@@ -1957,51 +1950,40 @@ function pvp.drawBoard()
 		end
 	end
 
-	local g = G.love.graphics
-	local depth = g.getStackDepth()
-	local ok, err = pcall(function()
-		local sw = g.getDimensions()
-		local drawn = {}
+	-- Last row of the centre stack, under the winner line.
+	local L = layoutOf()
 
-		for _, line in ipairs(lines) do
-			drawn[#drawn + 1] = textOf(line)
+	if not L then
+		return
+	end
+
+	local k = L.small()
+	local _, _, zoneW = L.rect("centre")
+	local pad, gap = 8 * k, 3 * k
+	local w, lh = 0, 0
+
+	for _, line in ipairs(lines) do
+		local t = L.textOf(line)
+
+		w, lh = math.max(w, t:getWidth()), math.max(lh, t:getHeight())
+	end
+
+	-- Wide rows (four names with money) shrink to the zone.
+	k = math.min(k, (zoneW - pad * 2) / math.max(1, w))
+
+	local pw, ph = w * k + pad * 2, #lines * lh * k + (#lines - 1) * gap + pad * 2
+
+	L.add("centre", ph, 50, function(x, y, zw)
+		local bx = x + (zw - pw) / 2
+		local ty = y + pad
+
+		L.panel(bx, y, pw, ph, 1, "ticks")
+
+		for i, line in ipairs(lines) do
+			L.text(line, bx + pad, ty, k, i == 1 and "accent" or "white")
+			ty = ty + lh * k + gap
 		end
-
-		local w, h = 0, 0
-
-		for _, t in ipairs(drawn) do
-			w = math.max(w, t:getWidth())
-			h = h + t:getHeight() + 6
-		end
-
-		local x, y = (sw - w) / 2 - 16, 48
-
-		g.push("all")
-		g.origin()
-		g.setCanvas()
-		g.setShader()
-		g.setScissor()
-		g.setColorRaw(0, 0, 0, 0.72)
-		g.rectangle("fill", x, y, w + 32, h + 16)
-		g.setColorRaw(1, 1, 1, 1)
-
-		local ty = y + 8
-
-		for _, t in ipairs(drawn) do
-			g.draw(t, x + 16, ty)
-			ty = ty + t:getHeight() + 6
-		end
-
-		g.pop()
 	end)
-
-	while g.getStackDepth() > depth do
-		g.pop()
-	end
-
-	if not ok then
-		error(err, 0)
-	end
 end
 
 local CARD_W = 420 -- the right-edge cards (kit, damage report), before scaling
@@ -2024,40 +2006,19 @@ function pvp.drawWinner()
 		text = T("Draw")
 	end
 
-	local g = G.love.graphics
-	local depth = g.getStackDepth()
+	-- Centre stack, above the round board; the card sits in its own zone on the right now.
+	local L = layoutOf()
 
-	pcall(function()
-		local sw, sh = g.getDimensions()
-		local t = textOf(text)
-		-- Centred in the space left of the damage report card (it ran under the card on a 1080p screen).
-		local right = pvp.damageCardUp() and sw - (CARD_W + 48) * math.max(0.75, sh / 1080) or sw
-		local s = math.max(big and 3 or 2, math.floor(sh / (big and 180 or 360)))
-
-		s = math.max(1, math.min(s, math.floor((right - 32) / t:getWidth())))
-
-		local x, y = (right - t:getWidth() * s) / 2, sh * 0.42 - t:getHeight() * s / 2
-
-		g.push("all")
-		g.origin()
-		g.setCanvas()
-		g.setShader()
-		g.setScissor()
-		g.setColorRaw(0, 0, 0, 0.85)
-		g.draw(t, x + s, y + s, 0, s, s)
-		if big then
-			g.setColorRaw(1, 0.82, 0.1, 1)
-		else
-			g.setColorRaw(1, 1, 1, 1)
-		end
-
-		g.draw(t, x, y, 0, s, s)
-		g.pop()
-	end)
-
-	while g.getStackDepth() > depth do
-		g.pop()
+	if not L then
+		return
 	end
+
+	local k = L.k() + (big and 1 or 0)
+	local _, _, zoneW = L.rect("centre")
+
+	L.add("centre", L.labelHeight(text, k, zoneW), 40, function(x, y, w)
+		L.label(text, x, y, w, k, big and "gold" or "white", "centre", 1, "ticks")
+	end)
 end
 
 function pvp.drawCount()
@@ -2089,30 +2050,18 @@ function pvp.drawCount()
 		return
 	end
 
-	local g = G.love.graphics
-	local depth = g.getStackDepth()
-	local ok = pcall(function()
-		local sw, sh = g.getDimensions()
-		local t = textOf(text)
-		local w, h = t:getWidth(), t:getHeight()
+	local L = layoutOf()
 
-		g.push("all")
-		g.origin()
-		g.setCanvas()
-		g.setShader()
-		g.setScissor()
-		g.setColorRaw(1, 1, 1, 1)
-		g.draw(t, (sw - w) / 2, sh * 0.28)
-		g.pop()
-	end)
-
-	while g.getStackDepth() > depth do
-		g.pop()
-	end
-
-	if not ok then
+	if not L then
 		return
 	end
+
+	local k = L.k()
+	local _, _, zoneW = L.rect("centre")
+
+	L.add("centre", L.labelHeight(text, k, zoneW), 30, function(x, y, w)
+		L.label(text, x, y, w, k, "accent", "centre", 1, "ticks")
+	end)
 end
 
 -- A card on the right edge, COD style: a title, then rows { label, name, sub, art, icon, right }. label is the small
@@ -2233,39 +2182,39 @@ end
 -- A card on the right edge. rows: { head } a section bar like the title, or { label, name, sub, art, icon, right,
 -- color, dim }: label (grey) over the art, then the name line (icon and right-hand text at its end), then sub.
 function pvp.drawCard(title, rows, titleIcon)
+	local L = layoutOf()
+
+	if not L then
+		return
+	end
+
 	local g = G.love.graphics
-	local depth = g.getStackDepth()
-	local ok, err = pcall(function()
-		local sw, sh = g.getDimensions()
-		local w, pad, lh = CARD_W, 12, textOf("Ag"):getHeight()
-		local bar = lh + pad * 2 - 4
-		local heights, total = {}, bar + 4
+	local _, sh = g.getDimensions()
+	local w, pad, lh = CARD_W, 12, textOf("Ag"):getHeight()
+	local bar = lh + pad * 2 - 4
+	local heights, total = {}, bar + 4
 
-		for i, r in ipairs(rows) do
-			heights[i] = r.head and bar
-				or pad * 2 + lh * ((r.label and 1 or 0) + 1 + (r.sub and 1 or 0)) + (r.art and ART_H + 6 or 0)
-			total = total + heights[i] + 4
-		end
+	for i, r in ipairs(rows) do
+		heights[i] = r.head and bar
+			or pad * 2 + lh * ((r.label and 1 or 0) + 1 + (r.sub and 1 or 0)) + (r.art and ART_H + 6 or 0)
+		total = total + heights[i] + 4
+	end
 
-		total = total - 4
+	total = total - 4
 
-		-- Under the kill feed (top right) and never past the bottom: a tall card shrinks.
-		local top = math.floor(sh * 0.2)
-		local k = math.min(math.max(0.75, sh / 1080), (sh - top - 16) / total)
-		local x0 = sw - (w + 24) * k
+	-- The corner brackets sit 6 px outside the card: 12 extra each way.
+	local kBase = math.max(0.75, sh / 1080)
+	local pr, pg, pb = L.color("panel")
 
-		g.push("all")
-		g.origin()
-		g.setCanvas()
-		g.setShader()
-		g.setScissor()
-		g.setBlendMode("alpha")
-		g.setStencilTest()
-		g.translate(math.floor(x0), math.floor(math.max(top, (sh - total * k) / 2)))
+	-- Right edge under the kill feed ("card" zone); a card taller than the room left shrinks to it.
+	L.add("card", (total + 12) * kBase, 10, function(zx, zy, zw, zh)
+		local k = math.min(kBase, zh / (total + 12), zw / (w + 12))
+
+		g.translate(math.floor(zx + zw - (w + 6) * k), math.floor(zy + 6 * k))
 		g.scale(k, k)
 
 		local function drawBar(y, text)
-			g.setColorRaw(0.1, 0.1, 0.12, 0.95)
+			g.setColorRaw(pr, pg, pb, 0.95)
 			g.rectangle("fill", 0, y, w, bar)
 			fitText(g, text, pad, y + pad - 2, w - pad * 2, 1, 1, 1, 1)
 		end
@@ -2291,7 +2240,7 @@ function pvp.drawCard(title, rows, titleIcon)
 				local ty = y + pad
 
 				-- Near-opaque: at 0.72 a bright floor behind part of the card read as the row ending there.
-				g.setColorRaw(0.12, 0.12, 0.14, 0.88)
+				g.setColorRaw(pr * 0.5, pg * 0.5, pb * 0.5, 0.9)
 				g.rectangle("fill", 0, y, w, heights[i])
 
 				if r.label then
@@ -2357,17 +2306,7 @@ function pvp.drawCard(title, rows, titleIcon)
 				g.rectangle("fill", cx - (cx < 0 and 0 or th), cy + dy, th, len)
 			end
 		end
-
-		g.pop()
 	end)
-
-	while g.getStackDepth() > depth do
-		g.pop()
-	end
-
-	if not ok then
-		error(err, 0)
-	end
 end
 
 local function nameStr(v, fallback)
@@ -3977,18 +3916,37 @@ function pvp.drawFlag()
 			g.polygon("fill", sx, sy - 40 * k, sx + 22 * k, sy - 33 * k, sx, sy - 26 * k)
 		end
 
-		-- Top of the screen: how long until the flag goes live.
-		if not active then
-			local bw, bh = math.min(360, sw * 0.3), 10
-			local bx, by = (sw - bw) / 2, 16
-			local t = textOf(T("Flag in %d", math.ceil(FLAG_AT - since)))
+		g.pop()
 
-			g.setColorRaw(0, 0, 0, 0.7)
-			g.rectangle("fill", bx - 2, by - 2, bw + 4, bh + 4)
-			g.setColorRaw(1, 0.85, 0.2, 1)
-			g.rectangle("fill", bx, by, bw * since / FLAG_AT, bh)
-			g.setColorRaw(1, 1, 1, 1)
-			g.draw(t, (sw - t:getWidth()) / 2, by + bh + 6)
+		local L = layoutOf()
+
+		-- Top of the screen ("topcentre" zone): how long until the flag goes live, a bar filling under the count.
+		if not active and L then
+			local txt = T("Flag in %d", math.ceil(FLAG_AT - since))
+			local ks = L.small()
+			local ph = L.labelHeight(txt, ks)
+			local part = since / FLAG_AT
+
+			L.add("topcentre", ph, 10, function(x, y, w)
+				local ar, ag, ab = L.color("accent")
+				local tw = L.textOf(txt):getWidth() * ks
+
+				L.panel(x, y, w, ph)
+				g.setColorRaw(ar, ag, ab, 0.45)
+				g.rectangle("fill", x, y, w * part, ph)
+				L.text(txt, x + (w - tw) / 2, y + L.PAD_Y * ks, ks, "white")
+			end)
+		end
+
+		-- Who holds the flag: a bar over it, and a line in the centre stack.
+		local function say(txt, color)
+			if L then
+				local kk = L.k()
+
+				L.add("centre", L.labelHeight(txt, kk), 31, function(x, y, w)
+					L.label(txt, x, y, w, kk, color, "centre")
+				end)
+			end
 		end
 
 		if f and hold and not pvp.scored then
@@ -3996,23 +3954,20 @@ function pvp.drawFlag()
 			local bw, bh = 60 * k, 6 * k
 			local bx, by = sx - bw / 2, sy - 52 * k
 
+			g.push("all")
+			g.origin()
+			g.setCanvas()
+			g.setShader()
+			g.setScissor()
 			g.setColorRaw(0, 0, 0, 0.7)
 			g.rectangle("fill", bx, by, bw, bh)
 			g.setColorRaw(1, 0.85, 0.2, 1)
 			g.rectangle("fill", bx, by, bw * part, bh)
-
-			local t = textOf(T("%s is taking the flag", nameOf(c.players.api.netId(hold.p))))
-
-			g.setColorRaw(1, 1, 1, 1)
-			g.draw(t, (sw - t:getWidth()) / 2, sh * 0.2)
+			g.pop()
+			say(T("%s is taking the flag", nameOf(c.players.api.netId(hold.p))), "white")
 		elseif f and active and since - FLAG_AT < 4 then
-			local t = textOf(T("The flag is up!"))
-
-			g.setColorRaw(1, 0.85, 0.2, 1)
-			g.draw(t, (sw - t:getWidth()) / 2, sh * 0.2)
+			say(T("The flag is up!"), "gold")
 		end
-
-		g.pop()
 	end)
 
 	while g.getStackDepth() > depth do
@@ -4770,7 +4725,8 @@ local function install()
 		end
 	end
 
-	local function tagFire(cls, name, wid)
+	-- pvp[field] = wid (or wid(self)) while cls[name] runs.
+	local function tagDuring(cls, name, field, wid)
 		local orig = cls and cls[name]
 
 		if not orig then
@@ -4778,13 +4734,13 @@ local function install()
 		end
 
 		cls[name] = function(self, ...)
-			local was = pvp.fireTag
+			local was = pvp[field]
 
-			pvp.fireTag = type(wid) == "function" and wid(self) or wid
+			pvp[field] = type(wid) == "function" and wid(self) or wid
 
 			local r = { pcall(orig, self, ...) }
 
-			pvp.fireTag = was
+			pvp[field] = was
 
 			if not r[1] then
 				error(r[2], 0)
@@ -4795,10 +4751,29 @@ local function install()
 	end
 
 	-- Every fire starts in one of these (co-op sync_throw.lua); a frag's incendiary shards call the flare's createFire.
-	tagFire(G.objects.registeredByID.molotov_thrown, "resolveExplosion", "molotov")
-	tagFire(G.objects.registeredByID.flare_projectile, "createFire", function(self)
-		return self.class == "shrapnel" and "frag" or "flare_gun"
+	tagDuring(G.objects.registeredByID.molotov_thrown, "resolveExplosion", "fireTag", "molotov")
+	tagDuring(G.objects.registeredByID.flare_projectile, "createFire", "fireTag", function(self)
+		return self.class == "shrapnel" and (self.pvpWid or "frag") or "flare_gun"
 	end)
+
+	-- Shrapnel: the motion mine is a frag_grenade subclass, so its blast also throws the frag's 30 shards, and a
+	-- shard is a pooled "shrapnel" bullet with no gun: every shard read as a frag, so a mine's damage and kills were
+	-- listed as a frag grenade (the blast itself is 100 at the centre; the shards often land the kill). Each blast
+	-- stamps the shards it throws (createShrapnel sets their firer) with its own weapon id.
+	tagDuring(G.objects.registeredByID.frag_grenade, "performBlast", "blastWid", function(self)
+		return SRC_WEAPON[self.class]
+	end)
+
+	local shrapnelCls = G.objects.registeredByID.shrapnel
+	local origShardFirer = shrapnelCls and shrapnelCls.setFirer
+
+	if origShardFirer then
+		function shrapnelCls.setFirer(self, ...)
+			self.pvpWid = pvp.blastWid
+
+			return origShardFirer(self, ...)
+		end
+	end
 
 	local fireCls = G.objects.registeredByID.fire_spreading
 	local origStartFire = fireCls and fireCls.startSpreading
@@ -5511,9 +5486,9 @@ local function install()
 
 	local origFrame = render.onFrameFinished
 
+	-- The zone (world space) is drawn right away, under everything. The rest goes into the co-op layout's zones
+	-- (c.layout, coop/layout.lua) before the co-op wrap (origFrame) flushes them, so both mods' lines share one stack.
 	function render.onFrameFinished(self, ...)
-		local r = origFrame(self, ...)
-
 		if pvp.match then
 			c.log.guard("pvp zone", pvp.drawZone)
 			c.log.guard("pvp flag", pvp.drawFlag)
@@ -5525,7 +5500,7 @@ local function install()
 			c.log.guard("pvp feed", pvp.drawFeed)
 		end
 
-		return r
+		return origFrame(self, ...)
 	end
 
 	-- Host-only button in the co-op lobby (older co-op without the list: no button).

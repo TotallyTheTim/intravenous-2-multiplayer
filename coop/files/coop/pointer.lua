@@ -22,12 +22,15 @@ local pointer = {
 	COLOR = { 0.25, 0.9, 1, 0.95 }, -- offline (local co-op): no roster colour
 	-- Team box, in HUD scale units (_SH): the game's HUD panel puts its health bar at 6,3 and 78x8
 	-- (hud_frame.lua setup). The gun sits right of the bar, always on the bar's row (Tim): it gets everything up to
-	-- ICON_EDGE from the box's right edge, at most ICON_H high, and the row grows to its height.
+	-- ICON_EDGE from the box's right edge, standing upright (rotated) over the name and bar rows so it comes out bigger.
 	BAR_X = 6,
 	BAR_Y = 3,
 	BAR_W = 78,
 	BAR_H = 8,
-	ICON_H = 16,
+	BODY_W = 106, -- the frame sprite (hud_full, 112 wide) is transparent right of this: the panel's visible width
+	WELL_W = 89, -- hud_full's top left corner: the bracket well around the health and armor bars, drawn behind ours
+	WELL_H = 20,
+	ROW_H = 14, -- the well's inside: health bar, gap, armor bar
 	ICON_EDGE = 2,
 	BAR_GAP = 4, -- above the HUD panel
 	NAME_LINES = 2, -- a longer name wraps onto this many lines, the last one cut with "..."
@@ -563,20 +566,34 @@ local function nameLabel(mate, w)
 	return L
 end
 
--- The game's health bar sprite (hud_health.lua draws "hud_health_bar" cut to the health fraction). Our own quad on
--- its texture: the HUD's copies (…_rt) belong to this screen's own bar.
-local hpQuad, hpSprite
+-- The HUD frame's own sprites (hud_frame.lua, hud_health.lua): the bracket well cut from the top left of the frame
+-- (hud_full), the health bar cut to the health fraction (hud_health_bar) and the light cap at its end
+-- (hud_health_border). Our own quads on their texture: the HUD's copies (…_rt) belong to this screen's own bar.
+local hud
 
-local function healthSprite()
-	if hpQuad == nil then
+local function hudSprites()
+	if hud == nil then
 		local ql = COOP.native.G.quadLoader
-		local s = ql and ql:getQuadStructure("hud_health_bar")
+		local full = ql and ql:getQuadStructure("hud_full")
 
-		hpSprite = s
-		hpQuad = s and love.graphics.newQuad(s.x, s.y, s.w, s.h, s.imgW, s.imgH) or false
+		hud = false
+
+		if full then
+			local function quad(name)
+				local s = ql:getQuadStructure(name)
+
+				return s and { s = s, q = love.graphics.newQuad(s.x, s.y, s.w, s.h, s.imgW, s.imgH) }
+			end
+
+			hud = {
+				well = { s = full, q = love.graphics.newQuad(full.x, full.y, pointer.WELL_W, pointer.WELL_H, full.imgW, full.imgH) },
+				bar = quad("hud_health_bar"),
+				cap = quad("hud_health_border"),
+			}
+		end
 	end
 
-	return hpQuad and hpSprite, hpQuad
+	return hud
 end
 
 -- The gun's HUD icon as the ammo panel draws it (hud_ammo_display.lua doUpdateIcon / draw): the icon with its
@@ -599,20 +616,6 @@ local function weaponIcon(w)
 	if s then
 		return s.texture, s.quad, s.w, s.h
 	end
-end
-
-local function switcherOpen(me)
-	local G = COOP.native.G
-
-	for _, mod in ipairs({ "game/player/player_weapon_selection_fade_out_state", "game/player/player_ammo_selection_state" }) do
-		local ok, st = pcall(G.require, mod)
-
-		if ok and st and st.isActive and st:isActive() then
-			return true
-		end
-	end
-
-	return me.weaponSelection ~= nil
 end
 
 -- Bleed-out pulse: slow while there's time, faster the closer to 0 (once a second at full, ~3x a second at the
@@ -720,59 +723,51 @@ end
 -- its health bar where and as big as the panel's own, the gun icon right of it. Down: a status line under the
 -- name, and the health bar becomes the bleed-out bar (draining, pulsing).
 -- Host: someone asking to join (public game, Join Game without a code) gets a box where teammates' boxes go,
--- "Tim wants to join" and where to answer, in gold. Same size and style as a teammate's box. Returns its top.
-local function drawJoinRequest(entry, frame, below)
+-- "Tim wants to join" and where to answer, in gold. Same size and style as a teammate's box.
+-- Both boxes return their height and a draw(bx, by): the layout (coop/layout.lua, "mates" zone) stacks them.
+local function joinRequestBox(entry, boxW)
 	local G = COOP.native.G
 	local g = love.graphics
 	local sh = G._SH or function(v) return v end
 	local u = math.max(1, math.floor(sh(1)))
 	local edge = math.max(2, math.floor(sh(2)))
-	local boxW = frame.w
 	local innerW = boxW - sh(pointer.BAR_X) * 2
 	local name = COOP.T("%s wants to join", tostring(entry.name or "?"))
 	local hint = COOP.T("Pause menu > Players")
 	local nameText = textObject(pointer.barFont(name), name, innerW, pointer.NAME_LINES)
 	local hintText = textObject(pointer.barFont(hint), hint, innerW, 1)
 	local boxH = sh(pointer.BAR_Y) * 2 + nameText:getHeight() + sh(2) + hintText:getHeight()
-	local bx, by = frame.x, below - sh(pointer.BAR_GAP) - boxH
-	local x, y = bx + sh(pointer.BAR_X), by + sh(pointer.BAR_Y)
-	local glow = 0.75 + 0.25 * math.sin(love.timer.getTime() * 4)
 
-	g.setColorRaw(rgb(22, 22, 30, 235))
-	g.rectangle("fill", bx, by, boxW, boxH)
-	g.setColorRaw(rgb(52, 52, 64))
-	g.setLineWidth(1)
-	g.rectangle("line", bx + 0.5, by + 0.5, boxW - 1, boxH - 1)
-	g.setColorRaw(1, 0.83 * glow, 0.3 * glow, 1)
-	g.rectangle("fill", bx, by, edge, boxH)
-	drawShadowed(nameText, x, y, u, 1, 0.83, 0.3, 1)
-	drawShadowed(hintText, x, y + nameText:getHeight() + sh(2), u, 0.7, 0.7, 0.7, 1)
+	return boxH, function(bx, by)
+		local x, y = bx + sh(pointer.BAR_X), by + sh(pointer.BAR_Y)
+		local glow = 0.75 + 0.25 * math.sin(love.timer.getTime() * 4)
 
-	return by
+		g.setColorRaw(COOP.layout.color("hud"))
+		g.rectangle("fill", bx, by, boxW, boxH)
+		g.setColorRaw(1, 0.83 * glow, 0.3 * glow, 1)
+		g.rectangle("fill", bx, by, edge, boxH)
+		drawShadowed(nameText, x, y, u, 1, 0.83, 0.3, 1)
+		drawShadowed(hintText, x, y + nameText:getHeight() + sh(2), u, 0.7, 0.7, 0.7, 1)
+	end
 end
 
-local function drawOneBar(mate, frame, below)
+local function mateBox(mate, boxW)
 	local G = COOP.native.G
 	local g = love.graphics
 	local sh = G._SH or function(v) return v end
 	local u = math.max(1, math.floor(sh(1)))
 	local edge = math.max(2, math.floor(sh(2)))
-	local boxW = frame.w
-	local innerW = boxW - sh(pointer.BAR_X) * 2
 	local barW, barH = sh(pointer.BAR_W), sh(pointer.BAR_H)
 	local status, bleedFrac, out = bleedStatus(mate)
 	local bleeding = status and not out
 	-- Bleeding out: no text ("BLEEDING OUT - 56 s" got cut off); the bar drains and a drop pulses where the gun was.
 	status = out and status or nil
 	local tex, iq, iw, ih = weaponIcon(mate.weapon)
-	local slotX = sh(pointer.BAR_X) + barW + sh(2) -- from the box's left edge
-	local slotW, slotH = frame.w - slotX - sh(pointer.ICON_EDGE), sh(pointer.ICON_H)
-	local k = tex and iw > 0 and ih > 0 and math.min(slotW / iw, slotH / ih)
-
-	k = k and (k >= 1 and math.floor(k) or k) -- whole-number upscales keep the pixel art sharp
-
-	local dropS = bleeding and math.min(slotW, slotH) * 0.4
-	local rowH = math.max(barH, k and ih * k or 0, dropS and dropS * 2 or 0)
+	local slotX = sh(pointer.WELL_W) -- from the box's left edge: right of the bar well's bracket
+	local slotW = boxW - slotX - sh(pointer.ICON_EDGE)
+	local innerW = slotX - sh(pointer.BAR_X) - sh(2) -- text stops short of the gun column
+	local rowH = sh(pointer.ROW_H)
+	local dropS = bleeding and math.min(slotW, rowH) * 0.4
 	local label = nameLabel(mate, innerW)
 	local textH = label.text:getHeight()
 	local statusText = status and textObject(pointer.barFont(status), status, innerW, pointer.STATUS_LINES)
@@ -782,82 +777,97 @@ local function drawOneBar(mate, frame, below)
 	local score = zmod and zmod.isMap and zmod.isMap() and zmod.scoreOf and tostring(zmod.scoreOf(mate))
 	local scoreObj = score and textObject(G.fonts.get(pointer.FONT), score)
 	local scoreH = score and scoreObj:getHeight() + sh(2) or 0
-	local boxH = sh(pointer.BAR_Y) + textH + sh(2) + scoreH + statusH + rowH + sh(pointer.BAR_Y)
-	local bx, by = frame.x, below - sh(pointer.BAR_GAP) - boxH
-	local x, y = bx + sh(pointer.BAR_X), by + sh(pointer.BAR_Y)
-	local frac = (bleeding or status) and bleedFrac or math.max(0, math.min(1, (mate.health or 0) / math.max(1, mate.maxHealth or 1)))
-	local glow = bleeding and pulse(mate, bleedFrac) or 1
+	local slotH = textH + sh(2) + scoreH + statusH + rowH -- the gun stands upright over all the rows
+	local boxH = sh(pointer.BAR_Y) + slotH + sh(pointer.BAR_Y)
+	local k = tex and iw > 0 and ih > 0 and math.min(slotW / ih, slotH / iw)
 
-	-- box like the HUD panel, left edge in the teammate's pointer colour
-	g.setColorRaw(rgb(22, 22, 30, 235))
-	g.rectangle("fill", bx, by, boxW, boxH)
-	g.setColorRaw(rgb(52, 52, 64))
-	g.setLineWidth(1)
-	g.rectangle("line", bx + 0.5, by + 0.5, boxW - 1, boxH - 1)
-	g.setColorRaw(colorOf(mate, 1))
-	g.rectangle("fill", bx, by, edge, boxH)
+	k = k and (k >= 1 and math.floor(k) or k) -- whole-number upscales keep the pixel art sharp
 
-	if mate.dead then
-		drawShadowed(label.text, x, y, u, 0.6, 0.6, 0.6, 1)
-	else
-		drawShadowed(label.text, x, y, u, rgb(209, 198, 173))
-	end
+	return boxH, function(bx, by)
+		local x, y = math.floor(bx + sh(pointer.BAR_X)), by + sh(pointer.BAR_Y)
+		local frac = (bleeding or status) and bleedFrac or math.max(0, math.min(1, (mate.health or 0) / math.max(1, mate.maxHealth or 1)))
+		local glow = bleeding and pulse(mate, bleedFrac) or 1
 
-	local rowY = y + textH + sh(2)
+		-- the HUD frame's body colour, opaque like it, with its bracket well behind the bar row at the HUD's scale;
+		-- left edge in the teammate's pointer colour
+		local hs = hudSprites()
+		local ss = barW / pointer.BAR_W -- sprite px to screen px, as the HUD scales its own
+		local rowY = y + textH + sh(2) + scoreH + statusH
 
-	if score then
-		drawShadowed(scoreObj, x, rowY, u, 0.9, 0.15, 0.12, 1)
-		rowY = rowY + scoreH
-	end
+		g.setColorRaw(COOP.layout.color("hud"))
+		g.rectangle("fill", bx, by, boxW, boxH)
 
-	if status then
-		if out then
-			drawShadowed(statusText, x, rowY, u, 0.6, 0.6, 0.6, 1)
-		else
-			drawShadowed(statusText, x, rowY, u, 0.8 + 0.2 * glow, 0.13 + 0.25 * glow, 0.13 + 0.25 * glow, 1)
-		end
-
-		rowY = rowY + statusH
-	end
-
-	-- health bar: the HUD's sprite cut to the fraction on the real HUD's dark grey track (no border: Tim);
-	-- bleeding out, the same bar drains with the budget and pulses
-	local barY = math.floor(rowY + (rowH - barH) / 2)
-	local s, quad = healthSprite()
-	local v = 0.45 + 0.55 * glow
-
-	g.setColorRaw(rgb(41, 43, 53)) -- #292b35, the real HUD's track
-	g.rectangle("fill", x, barY, barW, barH)
-
-	if frac > 0 then
-		if s then
-			quad:setViewport(s.x, s.y, s.w * frac, s.h, s.imgW, s.imgH)
-			g.setColorRaw(v, v, v, 1)
-			g.draw(s.texture, quad, x, barY, 0, barW / s.w, barH / s.h)
-		else
-			g.setColorRaw(v * 0.8, v * 0.125, v * 0.125, 1)
-			g.rectangle("fill", x, barY, barW * frac, barH)
-		end
-	end
-
-	-- right of the bar: a pulsing drop while bleeding out, else the gun in hand
-	if bleeding then
-		pointer.drawDrop(bx + slotX + slotW / 2, rowY + rowH / 2, dropS, glow)
-	elseif k then
-		if mate.dead then
-			g.setColorRaw(0.5, 0.5, 0.5, 0.8)
-		else
+		if hs then
 			g.setColorRaw(1, 1, 1, 1)
+			g.draw(hs.well.s.texture, hs.well.q, bx, rowY - sh(pointer.BAR_Y), 0, ss, ss)
 		end
 
-		g.draw(tex, iq, math.floor(bx + slotX + (slotW - iw * k) / 2), math.floor(rowY + (rowH - ih * k) / 2), 0, k, k)
-	end
+		g.setColorRaw(colorOf(mate, 1))
+		g.rectangle("fill", bx, by, edge, boxH)
 
-	return by
+		if mate.dead then
+			drawShadowed(label.text, x, y, u, 0.6, 0.6, 0.6, 1)
+		else
+			drawShadowed(label.text, x, y, u, rgb(209, 198, 173))
+		end
+
+		rowY = y + textH + sh(2)
+
+		if score then
+			drawShadowed(scoreObj, x, rowY, u, 0.9, 0.15, 0.12, 1)
+			rowY = rowY + scoreH
+		end
+
+		if status then
+			if out then
+				drawShadowed(statusText, x, rowY, u, 0.6, 0.6, 0.6, 1)
+			else
+				drawShadowed(statusText, x, rowY, u, 0.8 + 0.2 * glow, 0.13 + 0.25 * glow, 0.13 + 0.25 * glow, 1)
+			end
+
+			rowY = rowY + statusH
+		end
+
+		-- health bar as the HUD draws its own (hud_health.lua): the bar sprite cut to the fraction in the well, the
+		-- light cap at its end while it's partly full; bleeding out, the same bar drains with the budget and pulses
+		local barY = math.floor(rowY)
+		local v = 0.45 + 0.55 * glow
+
+		if frac > 0 then
+			if hs and hs.bar then
+				local s = hs.bar.s
+
+				hs.bar.q:setViewport(s.x, s.y, s.w * frac, s.h, s.imgW, s.imgH)
+				g.setColorRaw(v, v, v, 1)
+				g.draw(s.texture, hs.bar.q, x, barY, 0, ss, ss)
+
+				if hs.cap and frac < 1 then
+					g.draw(hs.cap.s.texture, hs.cap.q, x + sh(pointer.BAR_W * frac - 1), barY, 0, ss, ss)
+				end
+			else
+				g.setColorRaw(v * 0.8, v * 0.125, v * 0.125, 1)
+				g.rectangle("fill", x, barY, barW * frac, barH)
+			end
+		end
+
+		-- right column: a pulsing drop on the bar row while bleeding out, else the gun in hand standing upright
+		-- (muzzle up) in the column's middle
+		if bleeding then
+			pointer.drawDrop(bx + slotX + slotW / 2, rowY + rowH / 2, dropS, glow)
+		elseif k then
+			if mate.dead then
+				g.setColorRaw(0.5, 0.5, 0.5, 0.8)
+			else
+				g.setColorRaw(1, 1, 1, 1)
+			end
+
+			g.draw(tex, iq, math.floor(bx + slotX + slotW / 2), math.floor(y + slotH / 2), math.pi / 2, k, k, iw / 2, ih / 2)
+		end
+	end
 end
 
--- This screen's own player is down: the camera follows a teammate, so the own bleed-out shows as one line at
--- the top centre, pulsing like the boxes.
+-- This screen's own player is down: the camera follows a teammate, so the own bleed-out shows as lines in the
+-- centre stack (coop/layout.lua), pulsing like the boxes.
 function pointer.drawOwnStatus()
 	local me = COOP.players[1]
 
@@ -874,37 +884,23 @@ function pointer.drawOwnStatus()
 		return
 	end
 
-	local G = COOP.native.G
-	local g = love.graphics
-	local ok, font = pcall(G.fonts.get, "pixellari24")
+	local layout = COOP.layout
+	local big, small = layout.k(), layout.small()
 
-	font = ok and font or G.fonts.get(pointer.FONT)
-
-	local small = G.fonts.get(pointer.FONT)
-	local w = g.getDimensions()
-	local y = math.floor(g.getHeight() * 0.18)
-
-	-- one centred line with a drop shadow
-	local function line(f, text, r, gr, b)
-		f = COOP.wideFont(f, text)
-
-		local t = textObject(f, text)
-		local x = math.floor((w - f:getWidth(text)) / 2)
-
-		g.setColorRaw(0, 0, 0, 0.8)
-		g.draw(t, x + 2, y + 2)
-		g.setColorRaw(r, gr, b, 1)
-		g.draw(t, x, y)
-		y = y + f:getHeight() + 4
+	-- one centred label; the status itself big, the hints under it small
+	local function line(k, text, r, gr, b)
+		layout.add("centre", layout.labelHeight(text, k), 20, function(x, y, w)
+			layout.label(text, x, y, w, k, { r, gr, b }, "centre", 1, k == big and "ticks" or nil)
+		end)
 	end
 
 	if status then
 		local glow = out and 1 or pulse(me, frac)
 
 		if out then
-			line(font, status, 0.7, 0.7, 0.7)
+			line(big, status, 0.7, 0.7, 0.7)
 		else
-			line(font, status, 0.8 + 0.2 * glow, 0.13 + 0.3 * glow, 0.13 + 0.3 * glow)
+			line(big, status, 0.8 + 0.2 * glow, 0.13 + 0.3 * glow, 0.13 + 0.3 * glow)
 		end
 	end
 
@@ -925,7 +921,7 @@ function pointer.drawOwnStatus()
 
 	-- Spectating (coop/spectate.lua): whom, and how to switch - only when there is someone to switch to.
 	if watching then
-		line(font, COOP.T("Spectating %s", watching), 0.82, 0.78, 0.68)
+		line(big, COOP.T("Spectating %s", watching), 0.82, 0.78, 0.68)
 	end
 
 	if tip then
@@ -966,23 +962,12 @@ function pointer.drawLives()
 		return
 	end
 
-	local g = love.graphics
-	local G = COOP.native.G
-	local ok, font = pcall(G.fonts.get, "pixellari24")
+	local layout = COOP.layout
+	local k = layout.small()
 
-	font = ok and font or G.fonts.get(pointer.FONT)
-
-	font = COOP.wideFont(font, text)
-
-	local t = textObject(font, text)
-	local w, h = g.getDimensions()
-	local m = math.floor(16 * h / 1080)
-	local x, y = w - font:getWidth(text) - m, h - font:getHeight() - m
-
-	g.setColorRaw(0, 0, 0, 0.8)
-	g.draw(t, x + 2, y + 2)
-	g.setColorRaw(0.85, 0.2, 0.2, 1)
-	g.draw(t, x, y)
+	layout.add("bottomright", layout.labelHeight(text, k), 10, function(x, y, w)
+		layout.label(text, x, y, w, k, "red", "right")
+	end)
 end
 
 function pointer.drawBar()
@@ -996,26 +981,29 @@ function pointer.drawBar()
 
 	pointer.drawLives()
 
-	local me = game.playerActor
-	local frame = me and me.hudFrame
+	-- The "mates" zone sits on the HUD frame and only shows with this screen's own HUD up, out of the way of the
+	-- weapon/ammo switcher (coop/layout.lua hudUp); it has no rect without the frame.
+	local layout = COOP.layout
+	local _, _, boxW = layout.rect("mates")
 
-	-- Only with this screen's own HUD up, and out of the way of the weapon/ammo switcher.
-	if not me or not frame or not frame:isValid() or not frame.isVisible or switcherOpen(me) then
+	if not boxW then
 		return
 	end
-
-	local below = frame.y
 
 	for _, mate in ipairs(mates()) do
 		-- while you're down the camera follows a teammate; your own bleed-out is the centred line instead
 		if mate ~= COOP.players[1] then
-			below = drawOneBar(mate, frame, below)
+			local h, draw = mateBox(mate, boxW)
+
+			layout.add("mates", h, 10, draw)
 		end
 	end
 
 	if requests then
 		for _, entry in ipairs(session.pending) do
-			below = drawJoinRequest(entry, frame, below)
+			local h, draw = joinRequestBox(entry, boxW)
+
+			layout.add("mates", h, 20, draw)
 		end
 	end
 end

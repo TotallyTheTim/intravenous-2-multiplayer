@@ -281,7 +281,6 @@ end
 -- Always the game's Roboto (readable, has Cyrillic), sized so an average character is CHAR_W of the screen width
 -- (~10.5 px at 1920). One font per screen width.
 chat.CHAR_W = 0.0055
-chat.WIDTH = 0.6 -- of the screen
 local fontW, font = nil, nil
 local SAMPLE = "The quick brown fox jumps over the lazy dog"
 
@@ -308,58 +307,25 @@ function chat.draw()
 		return
 	end
 
+	local layout = COOP.layout
 	local g = love.graphics
 	local w = g.getDimensions()
 	local f = chatFont(w)
-	local maxW = math.floor(w * chat.WIDTH)
 	local lh = f:getHeight()
 	local d = math.max(1, math.floor(lh / 20)) -- shadow offset and padding unit
+	local _, _, zoneW = layout.rect("chat")
+	local maxW = zoneW - 4 * d -- the backing panel adds 2d each side
 	local now = love.timer.getTime()
-	local x, y = 4 * d, 4 * d
+	local rows, total = {}, 0
 
-	-- The game caches setFont (engine/extralove.lua): pop() alone restores the real font but not the cache, and the
-	-- next frame's setFont(f) was then skipped, drawing the chat in the game's pixel font. Set it back by hand.
-	local prevFont = g.getFont()
-
-	g.push("all")
-	g.origin()
-	g.setCanvas()
-	g.setShader()
-	g.setFont(f)
-
-	-- All white, no outline. Only the name gets a shadow in the player's colour: a very dark colour stays readable.
+	-- Open: the whole history (the last LOG_LINES lines), faded ones included. Closed: only lines still fading out.
 	local function row(lead, name, body, a, bright, dark, yellow)
 		local _, wrapped = f:getWrap(lead .. name .. body, maxW)
 
-		g.setColorRaw(0, 0, 0, 0.45 * a)
-		g.rectangle("fill", x - 2 * d, y, maxW + 4 * d, #wrapped * lh)
-
-		local nx = x + f:getWidth(lead)
-
-		if name ~= "" then
-			local r, gg, b = rgb(dark)
-
-			g.setColorRaw(r, gg, b, a)
-			g.print(name, nx + d, y + d)
-		end
-
-		g.setColorRaw(1, 1, yellow and 0.33 or 1, a)
-
-		for j, l in ipairs(wrapped) do
-			g.print(l, x, y + (j - 1) * lh)
-		end
-
-		if name ~= "" then
-			local r, gg, b = rgb(bright)
-
-			g.setColorRaw(r, gg, b, a)
-			g.print(name, nx, y)
-		end
-
-		y = y + #wrapped * lh
+		rows[#rows + 1] = { lead = lead, name = name, wrapped = wrapped, a = a, bright = bright, dark = dark, yellow = yellow }
+		total = total + #wrapped * lh
 	end
 
-	-- Open: the whole history (the last LOG_LINES lines), faded ones included. Closed: only lines still fading out.
 	for _, l in ipairs(lines) do
 		local a = chat.open and 1 or math.min(1, chat.SHOW - (now - l.at))
 
@@ -378,8 +344,53 @@ function chat.draw()
 		row("", "", "> " .. chat.text .. cursor, 1)
 	end
 
-	g.setFont(prevFont)
-	g.pop()
+	if #rows == 0 then
+		return
+	end
+
+	-- Left column under the game's phone dialogue, newest line at the bottom (the zone grows up).
+	layout.add("chat", total, 10, function(zx, y)
+		local x = zx + 2 * d
+
+		-- The game caches setFont (engine/extralove.lua): pop() alone restores the real font but not the cache, and the
+		-- next frame's setFont(f) was then skipped, drawing the chat in the game's pixel font. Set it back by hand.
+		local prevFont = g.getFont()
+
+		g.setFont(f)
+
+		-- All white, no outline. Only the name gets a shadow in the player's colour: a very dark colour stays readable.
+		for _, r in ipairs(rows) do
+			local a = r.a
+
+			layout.panel(zx, y, maxW + 4 * d, #r.wrapped * lh, 0.7 * a)
+
+			local nx = x + f:getWidth(r.lead)
+
+			if r.name ~= "" then
+				local cr, cg, cb = rgb(r.dark)
+
+				g.setColorRaw(cr, cg, cb, a)
+				g.print(r.name, nx + d, y + d)
+			end
+
+			g.setColorRaw(1, 1, r.yellow and 0.33 or 1, a)
+
+			for j, l in ipairs(r.wrapped) do
+				g.print(l, x, y + (j - 1) * lh)
+			end
+
+			if r.name ~= "" then
+				local cr, cg, cb = rgb(r.bright)
+
+				g.setColorRaw(cr, cg, cb, a)
+				g.print(r.name, nx, y)
+			end
+
+			y = y + #r.wrapped * lh
+		end
+
+		g.setFont(prevFont)
+	end)
 end
 
 return chat

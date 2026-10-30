@@ -357,59 +357,9 @@ do
 	end
 end
 
--- Player-facing text in the game's look (as the PVP mod draws it): the pixel font, whole-number scale for the
--- screen size, a drop shadow instead of a grey bar. Cached per string; the cache is dropped when it grows, so
--- texts with changing numbers can't pile up.
-local textCache, textCount = {}, 0
-
+-- Player-facing text: the pixel font at a whole-number scale, on the layout's panels (coop/layout.lua).
 function log.textScale()
-	local _, h = love.graphics.getDimensions()
-
-	return math.max(1, math.floor(h / 540 + 0.25))
-end
-
-local function textOf(str)
-	local t = textCache[str]
-
-	if t then
-		return t
-	end
-
-	if textCount > 300 then
-		textCache, textCount = {}, 0
-	end
-
-	local font
-
-	pcall(function()
-		font = G.fonts.get("pixellari22")
-	end)
-
-	font = COOP.wideFont(font or love.graphics.newFont(18), str)
-	t = love.graphics.newText(font, str)
-	textCache[str], textCount = t, textCount + 1
-
-	return t
-end
-
--- Centred at cx, top at y, scale k, shrunk to fit maxW pixels. Returns the height drawn.
-function log.drawText(str, cx, y, k, r, g, b, a, maxW)
-	local gr = love.graphics
-	local t = textOf(str)
-	local tw, th = t:getWidth(), t:getHeight()
-
-	if maxW and tw * k > maxW then
-		k = math.max(0.5, maxW / tw)
-	end
-
-	local x = math.floor(cx - tw * k / 2)
-
-	gr.setColorRaw(0, 0, 0, 0.85 * (a or 1))
-	gr.draw(t, x + k, math.floor(y) + k, 0, k, k)
-	gr.setColorRaw(r or 1, g or 1, b or 1, a or 1)
-	gr.draw(t, x, math.floor(y), 0, k, k)
-
-	return th * k
+	return COOP.layout.k()
 end
 
 local origFrameFinished = render.onFrameFinished
@@ -510,8 +460,10 @@ function render.onFrameFinished(self, ...)
 		end)
 	end
 
-	-- Short player-facing notices (COOP.notify): connection events etc., top of the screen.
+	-- Short player-facing notices (COOP.notify): connection events etc. Top right, under the PVP kill feed.
+	local layout = COOP.layout
 	local now = love.timer.getTime()
+	local k, small = layout.k(), layout.small()
 
 	for i = #COOP.toasts, 1, -1 do
 		if now >= COOP.toasts[i].untilTime then
@@ -519,25 +471,11 @@ function render.onFrameFinished(self, ...)
 		end
 	end
 
-	if #COOP.toasts > 0 then
-		drawGuard("toast", function()
-			local g = love.graphics
-			local w, h = g.getDimensions()
-			local k = log.textScale()
-			local y = math.floor(h * 0.07)
+	for _, o in ipairs(COOP.toasts) do
+		local a = math.min(1, (o.untilTime - now) * 2) -- fades out over its last half second
 
-			g.push("all")
-			g.origin()
-			g.setCanvas()
-			g.setShader()
-
-			for _, o in ipairs(COOP.toasts) do
-				local a = math.min(1, (o.untilTime - now) * 2) -- fades out over its last half second
-
-				y = y + log.drawText(o.text, w / 2, y, k, 1, 1, 1, a, w * 0.8) + 4 * k
-			end
-
-			g.pop()
+		layout.add("topright", layout.labelHeight(o.text, small), 20, function(x, y, w)
+			layout.label(o.text, x, y, w, small, "white", "right", a, "stripe")
 		end)
 	end
 
@@ -547,27 +485,22 @@ function render.onFrameFinished(self, ...)
 
 	-- With the Multiplayer panel open the panel shows it instead (the banner covered the panel).
 	if COOP.banner and not (COOP.menu and COOP.menu.isOpen()) then
-		drawGuard("banner", function()
-			local g = love.graphics
+		local text = COOP.T(COOP.banner)
 
-			local w, h = g.getDimensions()
-			local k = log.textScale()
-			local y = math.floor(h * 0.28)
-
-			g.push("all")
-			g.origin()
-			g.setCanvas()
-			g.setShader()
-			y = y + log.drawText(COOP.T(COOP.banner), w / 2, y, k + 1, 1, 1, 1, 1, w * 0.9) + 6 * k
-
-			-- One line per player under it (COOP.bannerLines = { { text, r, g, b }, ... }): who is doing what.
-			for _, l in ipairs(COOP.bannerLines or {}) do
-				y = y + log.drawText(l[1], w / 2, y, k, l[2], l[3], l[4], 1, w * 0.9) + 2 * k
-			end
-
-			g.pop()
+		layout.add("centre", layout.labelHeight(text, k), 10, function(x, y, w)
+			layout.label(text, x, y, w, k, "white", "centre", 1, "ticks")
 		end)
+
+		-- One line per player under it (COOP.bannerLines = { { text, r, g, b }, ... }): who is doing what.
+		for _, l in ipairs(COOP.bannerLines or {}) do
+			layout.add("centre", layout.labelHeight(l[1], small), 11, function(x, y, w)
+				layout.label(l[1], x, y, w, small, { l[2], l[3], l[4] }, "centre")
+			end)
+		end
 	end
+
+	-- Everything queued in the zones this frame (both mods'), in one go.
+	drawGuard("layout", layout.flush)
 
 	return origFrameFinished(self, ...)
 end

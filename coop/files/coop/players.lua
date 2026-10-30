@@ -36,7 +36,7 @@ function players.actorFor(n)
 		return P[1]
 	end
 
-	for slot = 2, 4 do
+	for slot = 2, COOP.MAX_PLAYERS do
 		if P[slot] and P[slot].coopNet == n then
 			return P[slot]
 		end
@@ -44,14 +44,20 @@ function players.actorFor(n)
 end
 
 function players.anyRemoteSource()
-	return (COOP.sources[2] or COOP.sources[3] or COOP.sources[4]) ~= nil
+	for slot = 2, COOP.MAX_PLAYERS do
+		if COOP.sources[slot] then
+			return true
+		end
+	end
+
+	return false
 end
 
 -- Remote players' actors (slots 2..).
 function players.remotes()
 	local list = {}
 
-	for slot = 2, 4 do
+	for slot = 2, COOP.MAX_PLAYERS do
 		if P[slot] then
 			list[#list + 1] = P[slot]
 		end
@@ -72,7 +78,7 @@ end
 function players.others()
 	local list = {}
 
-	for slot = 1, 4 do
+	for slot = 1, COOP.MAX_PLAYERS do
 		local p = P[slot]
 
 		if p and p ~= game.playerActor then
@@ -86,7 +92,7 @@ end
 function players.all()
 	local list = {}
 
-	for slot = 1, 4 do
+	for slot = 1, COOP.MAX_PLAYERS do
 		if P[slot] then
 			list[#list + 1] = P[slot]
 		end
@@ -108,7 +114,7 @@ function players.alive()
 end
 
 function players.isCoopPlayer(p)
-	return p ~= nil and (p == P[1] or p == P[2] or p == P[3] or p == P[4])
+	return type(p) == "table" and p.coopSlot ~= nil and P[p.coopSlot] == p
 end
 
 -- playerActor.init binds several class-level singletons to the instance being built and claims the
@@ -517,7 +523,7 @@ local function tickOthers(dt)
 	if players.pendingSpawn and (game.levelTime or 0) > players.SPAWN_DELAY then
 		players.pendingSpawn = false
 
-		for slot = 2, 4 do
+		for slot = 2, COOP.MAX_PLAYERS do
 			if COOP.sources[slot] and not P[slot] then
 				players.spawn(slot)
 			end
@@ -1026,7 +1032,7 @@ events:addFunctionReceiver(players, function()
 end, game.EVENTS.RESET_STARTED)
 
 events:addFunctionReceiver(players, function()
-	for slot = 2, 4 do
+	for slot = 2, COOP.MAX_PLAYERS do
 		players.despawn(slot)
 	end
 
@@ -1055,7 +1061,7 @@ end, game.EVENTS.PLAYER_SET)
 events:addFunctionReceiver(players, function()
 	local removed = players.primaryActor
 
-	for slot = 4, 1, -1 do
+	for slot = COOP.MAX_PLAYERS, 1, -1 do
 		local p = P[slot]
 
 		if p and p ~= removed then

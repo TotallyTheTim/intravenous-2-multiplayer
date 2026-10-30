@@ -12,7 +12,7 @@ local session = {
 	handlers = {},
 	stateHooks = {},
 	playerHooks = {},
-	maxPlayers = 4, -- host setting (2-4)
+	maxPlayers = 4, -- host setting (2..COOP.MAX_PLAYERS)
 	roster = {}, -- n -> { n, name, color, key (host only) }
 	keyToId = {}, -- host: transport peer key -> n
 	myAssignedId = nil, -- joiner: ID the host gave us
@@ -21,8 +21,53 @@ local session = {
 	pendingHooks = {},
 	APPROVAL_WAIT = 120, -- s a joiner waits for the host's answer before giving up
 	MAX_PENDING = 8,
-	DEFAULT_COLORS = { "#40e6ff", "#ff9a3c", "#5cff4a", "#ff4fd8" }, -- by network ID
+	colorSeed = 0, -- hue (degrees) of the first auto colour; the host picks it per session, the roster carries it
+	AUTO_S = 0.65, AUTO_V = 1, -- auto colours: fixed saturation and value, readable on the dark HUD
 }
+
+-- A max-players value from settings, a menu or the wire, as 2..COOP.MAX_PLAYERS (missing: 8, a sane default even
+-- when the cap is raised further).
+function session.clampMax(v)
+	return math.max(2, math.min(COOP.MAX_PLAYERS, math.floor(tonumber(v) or 8)))
+end
+
+-- HSV (hue in degrees, s and v 0..1) as "#rrggbb".
+function session.hsvHex(h, s, v)
+	h = (h % 360) / 60
+
+	local c = v * s
+	local x = c * (1 - math.abs(h % 2 - 1))
+	local r, g, b = unpack(({ { c, x, 0 }, { x, c, 0 }, { 0, c, x }, { 0, x, c }, { x, 0, c }, { c, 0, x } })[math.floor(h) % 6 + 1])
+	local m = v - c
+
+	return string.format("#%02x%02x%02x", math.floor((r + m) * 255 + 0.5), math.floor((g + m) * 255 + 0.5), math.floor((b + m) * 255 + 0.5))
+end
+
+-- Auto colour of the i-th of count players: hues spread evenly round the wheel from the seed (2 players 180 degrees
+-- apart; 64 are 5.6 degrees apart, close but distinct).
+function session.spreadColor(i, count, seed)
+	return session.hsvHex((seed or 0) + (i - 1) * 360 / math.max(1, count), session.AUTO_S, session.AUTO_V)
+end
+
+-- Auto colour of network ID n in the current roster: i = its place among the IDs in, count = how many are in. Every
+-- screen has the same roster and seed, so the same colours; they shift when someone joins or leaves. A colour the
+-- player picked (roster colour) overrides it (session.playerColor).
+function session.autoColor(n)
+	n = tonumber(n) or 0
+
+	local i, count = 1, 0
+
+	for m in pairs(session.roster) do
+		count = count + 1
+
+		if m < n then
+			i = i + 1
+		end
+	end
+
+	return session.spreadColor(i, session.roster[n] and count or count + 1, session.colorSeed)
+end
+
 COOP.net.session = session
 
 local transport = COOP.net.transport
@@ -205,7 +250,7 @@ end
 function session.playerColor(n)
 	local e = session.roster[n]
 
-	return e and e.color or session.DEFAULT_COLORS[n] or "#ffffff"
+	return e and e.color or session.autoColor(n)
 end
 
 -- This player's identity, from the Multiplayer settings (coop/menu.lua), Steam name as fallback.
@@ -217,7 +262,7 @@ function session.myIdentity()
 
 	return {
 		name = session.cleanName(name ~= "" and name or steamName, 96),
-		color = s.color, -- nil: the default colour for whatever ID we get
+		color = s.color, -- nil: auto (session.autoColor)
 	}
 end
 
@@ -225,7 +270,7 @@ local function rosterForWire()
 	local list = {}
 
 	for n, e in pairs(session.roster) do
-		list[#list + 1] = { n = n, name = e.name, color = e.color }
+		list[#list + 1] = { n = n, name = e.name, color = e.color, seed = n == 1 and session.colorSeed or nil }
 	end
 
 	return list
@@ -233,13 +278,13 @@ end
 
 -- Name or colour changed in the Multiplayer panel. The host's roster is what everyone shows, so the host
 -- updates it and sends it round; a joiner asks the host ("ident").
---   ident (reliable, joiner -> host): { name, color = "#rrggbb" or nil for the slot's default }
+--   ident (reliable, joiner -> host): { name, color = "#rrggbb" or nil for auto }
 function session.updateIdentity()
 	local me = session.myIdentity()
 
 	if session.isHost() and session.roster[1] then
 		session.roster[1].name = session.cleanName(me.name, 96)
-		session.roster[1].color = me.color or session.DEFAULT_COLORS[1]
+		session.roster[1].color = me.color
 		session.send({ t = "roster", roster = rosterForWire() }, true)
 	elseif session.isClient() and session.myAssignedId then
 		session.send({ t = "ident", name = me.name, color = me.color }, true)
@@ -274,7 +319,7 @@ function session.send(msg, reliable, to, bulk, channel)
 end
 
 -- kind: "steam" (friends over Steam P2P) or "enet" (address; localhost testing / LAN).
--- opts: { maxPlayers = 2..4 }
+-- opts: { maxPlayers = 2..COOP.MAX_PLAYERS }
 function session.host(kind, opts)
 	kind = kind or "enet"
 
@@ -295,8 +340,9 @@ function session.host(kind, opts)
 	local me = session.myIdentity()
 
 	session.role, session.kind = "host", kind
-	session.maxPlayers = math.max(2, math.min(4, tonumber(opts and opts.maxPlayers or (COOP.settings or {}).maxPlayers) or 4))
-	session.roster = { [1] = { n = 1, name = me.name, color = me.color or session.DEFAULT_COLORS[1] } }
+	session.maxPlayers = session.clampMax(opts and opts.maxPlayers or (COOP.settings or {}).maxPlayers)
+	session.colorSeed = love.math.random(0, 359) -- love.math is seeded at startup; plain math.random isn't
+	session.roster = { [1] = { n = 1, name = me.name, color = me.color } }
 	session.keyToId = {}
 	-- trusted: let in once this hosting (code or approval), rejoins skip the approval. kicked: approval even with a code.
 	session.pending, session.trusted, session.kicked = {}, {}, {}
@@ -520,7 +566,7 @@ function admit(msg, key)
 	local name = session.cleanName(msg.name, 96)
 
 	name = name ~= "" and name or ("Player " .. n)
-	local color = type(msg.color) == "string" and msg.color:match("^#%x%x%x%x%x%x$") or session.DEFAULT_COLORS[n]
+	local color = type(msg.color) == "string" and msg.color:match("^#%x%x%x%x%x%x$") or nil
 	local entry = { n = n, name = name, color = color, key = key, sid = playerKey(msg, name, n) }
 
 	session.roster[n], session.keyToId[key] = entry, n
@@ -557,6 +603,7 @@ local function applyRoster(list)
 
 	for _, e in ipairs(list or {}) do
 		session.roster[e.n] = { n = e.n, name = session.cleanName(e.name, 96), color = e.color }
+		session.colorSeed = e.n == 1 and tonumber(e.seed) or session.colorSeed -- the host's entry carries it
 	end
 
 	for n, e in pairs(session.roster) do
@@ -580,7 +627,7 @@ end
 session.on("welcome", function(msg)
 	if session.isClient() then
 		session.myAssignedId = msg.id
-		session.maxPlayers = tonumber(msg.max) or session.maxPlayers -- shown in the lobby
+		session.maxPlayers = msg.max and session.clampMax(msg.max) or session.maxPlayers -- shown in the lobby
 		applyRoster(msg.roster)
 
 		if msg.ol ~= nil or msg.ff ~= nil or msg.lives ~= nil then
@@ -612,7 +659,7 @@ session.on("ident", function(msg)
 		local name = session.cleanName(msg.name, 96)
 
 		e.name = name ~= "" and name or e.name
-		e.color = type(msg.color) == "string" and msg.color:match("^#%x%x%x%x%x%x$") or session.DEFAULT_COLORS[msg.n]
+		e.color = type(msg.color) == "string" and msg.color:match("^#%x%x%x%x%x%x$") or nil
 		session.send({ t = "roster", roster = rosterForWire() }, true)
 	end
 end)

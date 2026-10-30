@@ -90,6 +90,36 @@ end
 -- Kicking takes two clicks: X arms it ("Kick?"), a second click within KICK_CONFIRM seconds kicks. A stray click
 -- on a small button shouldn't throw a friend out.
 menu.KICK_CONFIRM = 4
+-- Lobby rows the panel has room for. A host allowing more players gets the people who are in (up to this many) and
+-- one "+N more" line instead of a row per open slot; players past it can't be kicked from the panel (ponytail:
+-- no scrolling list yet, add one if sessions past 8 get real use).
+menu.LOBBY_ROWS = 8
+
+-- Max-players values the host can pick: every one from lo (players already in, at least 2) to hi when they fit one
+-- row of buttons (8), else lo, the steps in between and hi (still at most 8).
+menu.MAX_STEPS = { 4, 8, 16, 24, 32, 48 }
+
+function menu.maxChoices(lo, hi)
+	lo = math.max(2, lo)
+
+	local list = { lo }
+
+	for _, n in ipairs(hi - lo < 8 and {} or menu.MAX_STEPS) do
+		if n > lo and n < hi then
+			list[#list + 1] = n
+		end
+	end
+
+	for n = lo + 1, hi - lo < 8 and hi or lo do
+		list[#list + 1] = n
+	end
+
+	if hi > lo and list[#list] ~= hi then
+		list[#list + 1] = hi
+	end
+
+	return list
+end
 
 local function armedKick()
 	return menu.kickArmed and love.timer.getTime() - menu.kickArmedAt < menu.KICK_CONFIRM and menu.kickArmed or nil
@@ -102,7 +132,7 @@ local function sessionKey()
 		tostring(game.worldObject ~= nil), tostring(COOP.banner),
 		tostring(COOP.rules.ff), tostring(COOP.rules.outlines), tostring(COOP.rules.lives) }
 
-	for n = 1, 4 do
+	for n = 1, COOP.MAX_PLAYERS do
 		parts[#parts + 1] = session.roster[n] and "+" or "-"
 	end
 
@@ -119,8 +149,10 @@ local function rowText(n, e)
 	return e.name .. (n == 1 and T("  (host)") or "") .. (n == session.myId() and T("  (you)") or "")
 end
 
-local function rowColor(e)
-	return rgb(type(e.color) == "string" and e.color:match("^#%x%x%x%x%x%x$") or "#ffffff")
+local function rowColor(n)
+	local hex = session.playerColor(n)
+
+	return rgb(type(hex) == "string" and hex:match("^#%x%x%x%x%x%x$") or "#ffffff")
 end
 
 gui.register("CoopMenuFrame", {
@@ -159,7 +191,7 @@ gui.register("CoopMenuFrame", {
 				end
 
 				if e then
-					row.swatch.drawColor = rowColor(e)
+					row.swatch.drawColor = rowColor(n)
 				end
 
 				if e and row.ping then
@@ -215,15 +247,15 @@ local function status()
 		return RED, T(session.wasIn and "Disconnected: %s" or "Couldn't connect: %s", T(session.stateReason))
 	end
 
-	return GREY, T("Play the campaign together with up to 3 friends. Host a game, or join a friend's.")
+	return GREY, T("Play the campaign together with up to %d friends. Host a game, or join a friend's.", COOP.MAX_PLAYERS - 1)
 end
 
--- Your colour as others see it: the saved one, or Auto = the colour of your player slot. myId is 0 while
--- connecting (no slot yet): slot 1's colour until the host assigns one.
+-- Your colour as others see it: the saved one, or Auto = your place in the lobby's even hue spread
+-- (session.autoColor). myId is 0 while connecting (no slot yet): slot 1's colour until the host assigns one.
 local function autoColor()
 	local myN = session.role and session.myId()
 
-	return session.DEFAULT_COLORS[myN] or session.DEFAULT_COLORS[1]
+	return session.autoColor(myN ~= 0 and myN or 1)
 end
 
 -- Which screen a view name means right now: a step that no longer fits the session state falls back to the
@@ -284,40 +316,53 @@ function menu.open(view)
 
 		frame.coopRows = {}
 
+		local compact = session.maxPlayers > menu.LOBBY_ROWS
+		local shown, more = 0, 0
+
 		for n = 1, session.maxPlayers do
 			local e = session.roster[n]
 
-			label(tostring(n), 14, GREY)
-
-			if e then
-				local r = { swatch = ui.swatch(34, ui.y + 4, 26, 22, "#ffffff"), text = rowText(n, e) }
-
-				r.swatch.drawColor = rowColor(e)
-				r.label = label(r.text, 70)
-				frame.coopRows[n] = r
-
-				if host and n ~= session.myId() then
-					if armed == n then
-						button("Kick?", W - 90, 80, function()
-							menu.kickArmed = nil
-
-							if session.kick then
-								session.kick(n)
-							end
-						end).coopId = "kickConfirm" .. n
-						ui.swatch(W - 90, ui.y + 31, 80, 3, RED)
-					else
-						r.ping = label("", W - 120, GREY, "pixellari18")
-						button("X", W - 40, 30, function()
-							menu.kickArmed, menu.kickArmedAt = n, love.timer.getTime()
-						end).coopId = "kick" .. n
-					end
-				end
+			if compact and (not e or shown >= menu.LOBBY_ROWS) then
+				more = more + (e and 1 or 0)
 			else
-				label("open slot", 70, GREY)
-			end
+				shown = shown + 1
+				label(tostring(n), 14, GREY)
 
-			row(host and 34 or 30)
+				if e then
+					local r = { swatch = ui.swatch(34, ui.y + 4, 26, 22, "#ffffff"), text = rowText(n, e) }
+
+					r.swatch.drawColor = rowColor(n)
+					r.label = label(r.text, 70)
+					frame.coopRows[n] = r
+
+					if host and n ~= session.myId() then
+						if armed == n then
+							button("Kick?", W - 90, 80, function()
+								menu.kickArmed = nil
+
+								if session.kick then
+									session.kick(n)
+								end
+							end).coopId = "kickConfirm" .. n
+							ui.swatch(W - 90, ui.y + 31, 80, 3, RED)
+						else
+							r.ping = label("", W - 120, GREY, "pixellari18")
+							button("X", W - 40, 30, function()
+								menu.kickArmed, menu.kickArmedAt = n, love.timer.getTime()
+							end).coopId = "kick" .. n
+						end
+					end
+				else
+					label("open slot", 70, GREY)
+				end
+
+				row(host and 34 or 30)
+			end
+		end
+
+		if compact then
+			label(T("+%d more, %d open slots", more, session.maxPlayers - count()), 14, GREY)
+			row(30)
 		end
 
 		row(10)
@@ -606,11 +651,11 @@ function menu.open(view)
 			row(40)
 		end
 
-		-- Fewer slots than players already in isn't offered.
+		-- Fewer slots than players already in isn't offered. Past 8 choices (one row) a spread of steps up to the cap.
 		local players = {}
 
-		for n = math.max(2, count()), 4 do
-			players[#players + 1] = { tostring(n), n }
+		for _, n in ipairs(menu.maxChoices(count(), COOP.MAX_PLAYERS)) do
+			players[#players + 1] = { tostring(n), n, 40 }
 		end
 
 		choices("Max players", players, session.maxPlayers, function(v)

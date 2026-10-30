@@ -26,8 +26,8 @@ local RU = {
 	["In game with %s."] = "Вы в игре. Хост: %s.",
 	["Connected! Waiting for %s to load a level."] = "Подключено! Ждём, пока хост %s загрузит уровень.",
 	["Couldn't connect: %s"] = "Не удалось подключиться: %s",
-	["Play the campaign together with up to 3 friends. Host a game, or join a friend's."] =
-		"Проходите кампанию вместе с тремя друзьями. Создайте игру или присоединитесь к другу.",
+	["Play the campaign together with up to %d friends. Host a game, or join a friend's."] =
+		"Проходите кампанию вместе с друзьями (до %d). Создайте игру или присоединитесь к другу.",
 	["Attempting to connect to %s"] = "Подключение к %s",
 	["Cancel"] = "Отмена",
 	["Host settings"] = "Настройки хоста",
@@ -55,6 +55,7 @@ local RU = {
 		"'Авто' даёт цвет вашего номера игрока: голубой, оранжевый, зелёный или розовый.",
 	["Lobby  %d/%d"] = "Лобби  %d/%d",
 	["open slot"] = "свободно",
+	["+%d more, %d open slots"] = "+%d ещё, свободно: %d",
 	["Host rules"] = "Правила хоста",
 	["Friendly fire %s   Outlines %s   Lives %s"] = "Друж. огонь: %s  Контуры: %s  Жизни: %s",
 	["on"] = "вкл",

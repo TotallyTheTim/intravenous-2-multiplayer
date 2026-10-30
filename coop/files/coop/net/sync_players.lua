@@ -11,6 +11,10 @@ local sp = {
 	-- ps per second: COOP.PS_RATE, read at every send so another mod can change it (PVP may want 60). 30 Hz was a
 	-- third of all traffic (netcap.py, 2026-10-28); between packets the copy walks on the streamed move axes.
 	PS_RATE = 12,
+	-- Past PS_FULL_UPTO players the rate drops as PS_FULL_UPTO / players, never under PS_MIN: the host relays every
+	-- joiner's ps to every other joiner, so its upload grows with players^2 (8 players at 12 Hz: 6 Hz each).
+	PS_FULL_UPTO = 4,
+	PS_MIN = 4,
 	SNAP_DIST = 64, -- farther than this from the reported position: teleport
 	LERP = 15, -- otherwise close the gap at this rate per second (0.25 a frame at 60 fps, as before)
 	LEAD_MAX = 0.25, -- aim at position + velocity * (packet age + half the round trip), at most this many seconds
@@ -1357,7 +1361,7 @@ do
 	end
 end
 
--- Local slots of remote players: network ID -> slot (2..4), stable while that player stays.
+-- Local slots of remote players: network ID -> slot (2..COOP.MAX_PLAYERS), stable while that player stays.
 sp.slots = {}
 sp.slotKeys = {}
 
@@ -1417,7 +1421,7 @@ local function syncSlots()
 		present[n] = true
 
 		if not sp.slots[n] then
-			for slot = 2, 4 do
+			for slot = 2, COOP.MAX_PLAYERS do
 				if not COOP.sources[slot] and not P[slot] then
 					sp.slots[n] = slot
 					sp.slotKeys[n] = session.isHost() and sp.carryKey(n) or nil -- still known once the roster forgot n
@@ -1668,6 +1672,13 @@ events:addFunctionReceiver({}, function()
 	sp.states = {}
 end, game.EVENTS.RESET_FINISHED)
 
+-- ps per second with this many players in the session (see PS_FULL_UPTO).
+function sp.psRate(count)
+	local rate = math.max(1, tonumber(COOP.PS_RATE) or sp.PS_RATE)
+
+	return math.max(math.min(rate, sp.PS_MIN), rate * math.min(1, sp.PS_FULL_UPTO / math.max(1, count)))
+end
+
 function sp.tick(dt)
 	if not sp.online() then
 		sp.states = {}
@@ -1680,7 +1691,7 @@ function sp.tick(dt)
 	sp.timer = sp.timer - dt
 
 	if sp.timer <= 0 then
-		sp.timer = 1 / math.max(1, tonumber(COOP.PS_RATE) or sp.PS_RATE)
+		sp.timer = 1 / sp.psRate(#session.peerIds() + 1)
 		sendState()
 	end
 

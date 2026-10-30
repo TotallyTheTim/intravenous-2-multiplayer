@@ -92,7 +92,7 @@ local function loadSettings()
 
 	s.name = COOP.net.session.cleanName(s.name, 96) -- the box allows 24 characters, up to 4 bytes each
 	s.color = s.color and s.color:match("^#%x%x%x%x%x%x$") or nil
-	s.maxPlayers = math.max(2, math.min(4, tonumber(s.maxPlayers) or 4))
+	s.maxPlayers = COOP.net.session.clampMax(s.maxPlayers)
 	s.ff = s.ff ~= "0"
 	s.outlines = s.outlines ~= "0"
 	s.lives = menu.livesOption(tonumber(s.lives))
@@ -107,7 +107,7 @@ function menu.saveSettings()
 	COOP.log.guard("save settings", G.love.filesystem.write, menu.SETTINGS_FILE, text)
 end
 
-COOP.settings = { name = "", maxPlayers = 4, ff = true, outlines = true, lives = -1 }
+COOP.settings = { name = "", maxPlayers = COOP.net.session.clampMax(nil), ff = true, outlines = true, lives = -1 }
 
 -- Host rules: friendly fire, player outlines, lives per player (coop/revive.lua). Hosting or offline, they are this
 -- player's settings; a joiner plays by the host's and can't change them.
@@ -154,7 +154,7 @@ end
 session.on("rules", function(msg)
 	if session.role == "client" then
 		setRules(msg.ff, msg.ol, tonumber(msg.lives))
-		session.maxPlayers = tonumber(msg.max) or session.maxPlayers
+		session.maxPlayers = msg.max and session.clampMax(msg.max) or session.maxPlayers
 		COOP.log.info(string.format("host rules: friendly fire %s, outlines %s, lives %s", msg.ff and "on" or "off",
 			msg.ol and "on" or "off", tonumber(msg.lives) == -1 and "infinite" or tostring(msg.lives)))
 	end

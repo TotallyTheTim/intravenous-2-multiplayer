@@ -36,6 +36,11 @@ local pointer = {
 	NAME_LINES = 2, -- a longer name wraps onto this many lines, the last one cut with "..."
 	STATUS_LINES = 3,
 	FONT = "pixellari_world_13",
+	-- More than MINI_OVER players: each teammate is one bar MINI_H HUD units tall (10 px at 1080p), 1 px border in
+	-- their colour, name over it; the bars shrink to the zone (never below MINI_MIN px), the rest is cut off.
+	MINI_OVER = 4,
+	MINI_H = 5.6,
+	MINI_MIN = 4,
 }
 COOP.pointer = pointer
 
@@ -970,6 +975,101 @@ function pointer.drawLives()
 	end)
 end
 
+-- Minimized mode: bar height and how many bars show for n bars in `room` px, `nominal` px each.
+local function miniBars(n, room, nominal)
+	local h = math.max(pointer.MINI_MIN, math.min(nominal, math.floor(room / math.max(1, n))))
+
+	return h, math.max(0, math.min(n, math.floor(room / h)))
+end
+
+pointer.miniBars = miniBars -- tests
+
+-- 64 bars: 10 px at 1080p (zone ~650-730 px), 6-7 px at 720p (~430-490 px), 13 px at 1440p.
+for _, c in ipairs({ { 64, 649, 10, 10, 64 }, { 64, 432, 7, 6, 64 }, { 64, 486, 7, 7, 64 }, { 5, 649, 10, 10, 5 }, { 64, 100, 7, 4, 25 } }) do
+	local h, shown = miniBars(c[1], c[2], c[3])
+
+	assert(h == c[4] and shown == c[5] and h * shown <= c[2], "miniBars " .. table.concat(c, " "))
+end
+
+-- Pixellari at the bar's own height (the game's sizes are all too tall for a 10 px bar); Roboto for non-ASCII
+-- names via COOP.wideFont, as on the full boxes.
+local miniFonts = {}
+
+local function miniFont(size)
+	if miniFonts[size] == nil then
+		local ok, f = pcall(COOP.native.G.love.graphics.newFont, "fonts/Pixellari.ttf", size)
+
+		if ok then
+			f:setFilter("nearest", "nearest", 0)
+		end
+
+		miniFonts[size] = ok and f or false
+	end
+
+	return miniFonts[size] or COOP.native.G.fonts.get(pointer.FONT)
+end
+
+-- Name cut to the bar (whole UTF-8 characters, see fit), rebuilt only when the name, tag or width changes.
+local miniLabels = setmetatable({}, { __mode = "k" })
+
+local function miniLabel(mate, w, size, tag)
+	local name = nameOf(mate)
+	local L = miniLabels[mate]
+
+	if L and L.name == name and L.w == w and L.size == size and L.tag == tag then
+		return L
+	end
+
+	local font = COOP.wideFont(miniFont(size), name)
+	local tagText = tag and textObject(miniFont(size), tag)
+	local room = w - (tagText and tagText:getWidth() + size or 0)
+
+	L = { name = name, w = w, size = size, tag = tag, tagText = tagText, text = textObject(font, fit(font, name, math.max(0, room))) }
+	miniLabels[mate] = L
+
+	return L
+end
+
+-- One bar: player colour border, the HUD's health red cut to health (bleeding out: the bleed-out budget, pulsing),
+-- name left and a short tag right ("OUT", "(paused)"). The fill and the empty bar are both dark, so the name is
+-- light with the HUD's dark shadow and reads at every health level.
+local function drawMiniBar(mate, x, y, w, h)
+	local g = love.graphics
+	local status, bleedFrac, out = bleedStatus(mate)
+	local bleeding = status and not out
+	local n = COOP.players.api.netId(mate)
+	local ms = n and COOP.net.players.states[n]
+	local tag = out and status or (ms and ms.fz) and COOP.T("(paused)") or nil
+	local frac = status and bleedFrac or math.max(0, math.min(1, (mate.health or 0) / math.max(1, mate.maxHealth or 1)))
+	local v = bleeding and 0.45 + 0.55 * pulse(mate, bleedFrac) or 1
+	local pad = math.max(1, math.floor(h / 4))
+
+	g.setColorRaw(colorOf(mate, 1))
+	g.rectangle("fill", x, y, w, h)
+	g.setColorRaw(COOP.layout.color("hud"))
+	g.rectangle("fill", x + 1, y + 1, w - 2, h - 2)
+
+	if frac > 0 and not mate.dead or bleeding then
+		g.setColorRaw(v * 183 / 255, v * 38 / 255, v * 38 / 255, 1) -- hud_health_bar #b72626
+		g.rectangle("fill", x + 1, y + 1, math.floor((w - 2) * frac + 0.5), h - 2)
+	end
+
+	if h < 6 then
+		return -- no readable text this small
+	end
+
+	local L = miniLabel(mate, w - pad * 2, h, tag)
+	local ty = y + math.floor((h - L.text:getHeight()) / 2)
+	local c = mate.dead and not bleeding and 0.6 or 1
+
+	for _, t in ipairs({ { L.text, x + pad }, L.tagText and { L.tagText, x + w - pad - L.tagText:getWidth() } or nil }) do
+		g.setColorRaw(20 / 255, 21 / 255, 21 / 255, 1)
+		g.draw(t[1], math.floor(t[2]) + 1, ty + 1)
+		g.setColorRaw(c, c * 0.95, c * 0.85, 1)
+		g.draw(t[1], math.floor(t[2]), ty)
+	end
+end
+
 function pointer.drawBar()
 	local session = COOP.net.session
 	-- A host alone still sees join requests (the boxes otherwise need a teammate).
@@ -984,13 +1084,39 @@ function pointer.drawBar()
 	-- The "mates" zone sits on the HUD frame and only shows with this screen's own HUD up, out of the way of the
 	-- weapon/ammo switcher (coop/layout.lua hudUp); it has no rect without the frame.
 	local layout = COOP.layout
-	local _, _, boxW = layout.rect("mates")
+	local list = mates()
+	local mini = #COOP.players.api.all() > pointer.MINI_OVER
+
+	layout.ZONES.mates.mini = mini
+
+	local _, _, boxW, zoneH = layout.rect("mates")
 
 	if not boxW then
 		return
 	end
 
-	for _, mate in ipairs(mates()) do
+	if mini then
+		local shown = {}
+
+		for _, mate in ipairs(list) do
+			if mate ~= COOP.players[1] then
+				shown[#shown + 1] = mate
+			end
+		end
+
+		local barH, count = miniBars(#shown, zoneH, math.max(1, math.floor((COOP.native.G._SH or function(v) return v end)(pointer.MINI_H) + 0.5)))
+
+		if count > 0 then
+			-- one layout item for all bars: no gap between them (the zone's gap is per item)
+			layout.add("mates", barH * count, 10, function(bx, by)
+				for i = 1, count do
+					drawMiniBar(shown[i], bx, by + (i - 1) * barH, boxW, barH)
+				end
+			end)
+		end
+	end
+
+	for _, mate in ipairs(mini and {} or list) do
 		-- while you're down the camera follows a teammate; your own bleed-out is the centred line instead
 		if mate ~= COOP.players[1] then
 			local h, draw = mateBox(mate, boxW)

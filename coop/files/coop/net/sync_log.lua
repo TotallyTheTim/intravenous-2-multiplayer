@@ -127,7 +127,7 @@ local function collect()
 		cur["o" .. oid] = "p" .. n .. "," .. v(own.gen[oid]) .. "," .. (w and ("p" .. w.n) or "")
 	end
 
-	for slot = 1, 4 do
+	for slot = 1, COOP.MAX_PLAYERS do
 		local p = P[slot]
 		local n = p and P.api.netId(p)
 

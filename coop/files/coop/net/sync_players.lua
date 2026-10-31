@@ -77,8 +77,12 @@ function sp.source(n)
 			local s = sp.states[n]
 
 			if s then
+				-- A cutscene step turned this copy (sync_world pose hold): it keeps that angle until the scene ends.
+				local held = COOP.net.world and COOP.net.world.poseLook and COOP.net.world.poseLook(n)
+				local look = held or s.look
+
 				out.axes.leftx, out.axes.lefty = s.mx, s.my
-				out.axes.rightx, out.axes.righty = math.cos(s.look), math.sin(s.look)
+				out.axes.rightx, out.axes.righty = math.cos(look), math.sin(look)
 			end
 
 			return true
@@ -284,8 +288,33 @@ session.on("wep", function(msg)
 		end
 	end
 
+	-- A gun the copy never got: a cutscene's (give_cutscene_weapon / give_weapon arm game.playerActor only, so the
+	-- owner holds cutscene_mk23 and its copy here stayed empty-handed, Tim 2026-10-31). Made the way the scene makes
+	-- it, and dropped again once the owner holds something else.
+	if not w and msg.id and weapons.registeredByID and weapons.registeredByID[msg.id] then
+		w = COOP.log.guard("copy gets the owner's gun", function()
+			local gun = weapons:instantiate(msg.id)
+
+			gun.coopFromStream = true
+			context.run(r, KEYBOARD, r.addWeapon, r, gun, false, true)
+
+			return gun
+		end)
+	end
+
 	if not w then
 		return
+	end
+
+	for _, other in ipairs(r.weapons) do
+		if other.coopFromStream and other ~= w then
+			COOP.log.guard("copy drops a streamed gun", function()
+				context.run(r, KEYBOARD, r.removeWeapon, r, other, false)
+				other:remove()
+			end)
+
+			break
+		end
 	end
 
 	context.run(r, KEYBOARD, function()
@@ -629,7 +658,12 @@ local function inventoryKey(p)
 	local parts = {}
 
 	for _, w in ipairs(p.weapons or {}) do
-		parts[#parts + 1] = tostring(w:getID()) .. "/" .. tostring(w.getAmmoType and w:getAmmoType())
+		-- A cutscene's gun (give_cutscene_weapon: cutscene_mk23) isn't gear: its "loadout" made every copy reload the
+		-- owner's saved gear (removeWeapons + loadInterLevelData) and dropped the copy's gun for the whole scene
+		-- (runs 10-11: copy "none" during the walk). The copy gets it through "wep" instead.
+		if not tostring(w:getID()):find("^cutscene_") then
+			parts[#parts + 1] = tostring(w:getID()) .. "/" .. tostring(w.getAmmoType and w:getAmmoType())
+		end
 	end
 
 	return table.concat(parts, ",")

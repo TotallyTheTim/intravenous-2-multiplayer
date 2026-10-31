@@ -174,16 +174,24 @@ local function heartbeat(frames, worst)
 
 	table.sort(parts)
 
+	local tx = {}
+
+	for t, b in pairs(s and s.tx or {}) do
+		tx[#tx + 1] = t .. "=" .. b
+	end
+
+	table.sort(tx)
+
 	if s then
-		s.counts = {}
+		s.counts, s.tx = {}, {}
 	end
 
 	local text = string.format("%s frame=%d fps=%d worst_dt=%.3f lua_kb=%d tex_mb=%.0f images=%d canvases=%d fonts=%d "
-		.. "draws=%d frameFns=%d level=%s session=%s/%s P1=%s msgs: %s | last: %s",
+		.. "draws=%d frameFns=%d level=%s session=%s/%s P1=%s msgs: %s tx_bytes: %s | last: %s",
 		G.os.date("%H:%M:%S"), frames, G.love.timer.getFPS(), worst, G.collectgarbage("count"), st.texturememory / 1048576,
 		st.images, st.canvases, st.fonts, st.drawcalls, #COOP.frameFns, tostring(game.worldObject ~= nil),
 		tostring(s and s.role), tostring(s and s.state), tostring(p and p.state and p.state.id),
-		table.concat(parts, " "), tostring(log.lines[#log.lines]))
+		table.concat(parts, " "), table.concat(tx, " "), tostring(log.lines[#log.lines]))
 
 	pcall(G.love.filesystem.write, "coop_alive_" .. tostring(COOP.agent and COOP.agent.pid) .. ".txt", text)
 end

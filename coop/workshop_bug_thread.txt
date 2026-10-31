@@ -35,4 +35,4 @@ Crash? (yes/no):
 [*]Friends only show in the Join list if their Steam status is Online and they show as "In-Game: Intravenous 2".
 [*]Gamepad players can't switch spectate target.
 [/list]
-[i]Last updated: v0.5.46[/i]
+[i]Last updated: v0.5.48[/i]

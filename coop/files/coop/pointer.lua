@@ -34,7 +34,6 @@ local pointer = {
 	ICON_EDGE = 2,
 	BAR_GAP = 4, -- above the HUD panel
 	NAME_LINES = 2, -- a longer name wraps onto this many lines, the last one cut with "..."
-	STATUS_LINES = 3,
 	FONT = "pixellari_world_13",
 	-- More than MINI_OVER players: each teammate is one bar MINI_H HUD units tall (10 px at 1080p), 1 px border in
 	-- their colour, name over it; the bars shrink to the zone (never below MINI_MIN px), the rest is cut off.
@@ -694,18 +693,25 @@ function pointer.drawMarker(p, x, y, k)
 	local s = pointer.MARKER_SIZE * k
 
 	if out then
-		g.setColorRaw(0.75, 0.75, 0.72, 0.95)
-		g.circle("fill", x, y, s * 0.6)
-		g.rectangle("fill", x - s * 0.32, y + s * 0.3, s * 0.64, s * 0.42)
-		g.setColorRaw(0.1, 0.1, 0.1, 1)
-		g.circle("fill", x - s * 0.22, y - s * 0.05, s * 0.15)
-		g.circle("fill", x + s * 0.22, y - s * 0.05, s * 0.15)
-		g.rectangle("fill", x - s * 0.05, y + s * 0.15, s * 0.1, s * 0.12)
+		pointer.drawSkull(x, y, s)
 
 		return
 	end
 
 	pointer.drawDrop(x, y, s, pulse(p, frac))
+end
+
+-- A grey skull `s` big centred on x, y: a bled-out teammate (world marker, HUD box, mini bar).
+function pointer.drawSkull(x, y, s)
+	local g = love.graphics
+
+	g.setColorRaw(0.75, 0.75, 0.72, 0.95)
+	g.circle("fill", x, y, s * 0.6)
+	g.rectangle("fill", x - s * 0.32, y + s * 0.3, s * 0.64, s * 0.42)
+	g.setColorRaw(0.1, 0.1, 0.1, 1)
+	g.circle("fill", x - s * 0.22, y - s * 0.05, s * 0.15)
+	g.circle("fill", x + s * 0.22, y - s * 0.05, s * 0.15)
+	g.rectangle("fill", x - s * 0.05, y + s * 0.15, s * 0.1, s * 0.12)
 end
 
 -- A blood drop `s` big centred on x, y, brightness following `glow` (the bleed-out pulse).
@@ -765,8 +771,8 @@ local function mateBox(mate, boxW)
 	local barW, barH = sh(pointer.BAR_W), sh(pointer.BAR_H)
 	local status, bleedFrac, out = bleedStatus(mate)
 	local bleeding = status and not out
-	-- Bleeding out: no text ("BLEEDING OUT - 56 s" got cut off); the bar drains and a drop pulses where the gun was.
-	status = out and status or nil
+	-- No status text (it made the box huge): bleeding out, the bar drains and a drop pulses where the gun was; out,
+	-- a skull stands there instead.
 	local tex, iq, iw, ih = weaponIcon(mate.weapon)
 	local slotX = sh(pointer.WELL_W) -- from the box's left edge: right of the bar well's bracket
 	local slotW = boxW - slotX - sh(pointer.ICON_EDGE)
@@ -775,14 +781,12 @@ local function mateBox(mate, boxW)
 	local dropS = bleeding and math.min(slotW, rowH) * 0.4
 	local label = nameLabel(mate, innerW)
 	local textH = label.text:getHeight()
-	local statusText = status and textObject(pointer.barFont(status), status, innerW, pointer.STATUS_LINES)
-	local statusH = status and statusText:getHeight() + sh(2) or 0
 	-- Zombie maps: the score sits between the name and the HP bar, so the box grows by one line.
 	local zmod = G.ZOMBIES
 	local score = zmod and zmod.isMap and zmod.isMap() and zmod.scoreOf and tostring(zmod.scoreOf(mate))
 	local scoreObj = score and textObject(G.fonts.get(pointer.FONT), score)
 	local scoreH = score and scoreObj:getHeight() + sh(2) or 0
-	local slotH = textH + sh(2) + scoreH + statusH + rowH -- the gun stands upright over all the rows
+	local slotH = textH + sh(2) + scoreH + rowH -- the gun stands upright over all the rows
 	local boxH = sh(pointer.BAR_Y) + slotH + sh(pointer.BAR_Y)
 	local k = tex and iw > 0 and ih > 0 and math.min(slotW / ih, slotH / iw)
 
@@ -797,7 +801,7 @@ local function mateBox(mate, boxW)
 		-- left edge in the teammate's pointer colour
 		local hs = hudSprites()
 		local ss = barW / pointer.BAR_W -- sprite px to screen px, as the HUD scales its own
-		local rowY = y + textH + sh(2) + scoreH + statusH
+		local rowY = y + textH + sh(2) + scoreH
 
 		g.setColorRaw(COOP.layout.color("hud"))
 		g.rectangle("fill", bx, by, boxW, boxH)
@@ -823,15 +827,6 @@ local function mateBox(mate, boxW)
 			rowY = rowY + scoreH
 		end
 
-		if status then
-			if out then
-				drawShadowed(statusText, x, rowY, u, 0.6, 0.6, 0.6, 1)
-			else
-				drawShadowed(statusText, x, rowY, u, 0.8 + 0.2 * glow, 0.13 + 0.25 * glow, 0.13 + 0.25 * glow, 1)
-			end
-
-			rowY = rowY + statusH
-		end
 
 		-- health bar as the HUD draws its own (hud_health.lua): the bar sprite cut to the fraction in the well, the
 		-- light cap at its end while it's partly full; bleeding out, the same bar drains with the budget and pulses
@@ -859,6 +854,8 @@ local function mateBox(mate, boxW)
 		-- (muzzle up) in the column's middle
 		if bleeding then
 			pointer.drawDrop(bx + slotX + slotW / 2, rowY + rowH / 2, dropS, glow)
+		elseif out then
+			pointer.drawSkull(bx + slotX + slotW / 2, y + slotH / 2, math.min(slotW, slotH) * 0.35)
 		elseif k then
 			if mate.dead then
 				g.setColorRaw(0.5, 0.5, 0.5, 0.8)
@@ -1039,7 +1036,7 @@ local function drawMiniBar(mate, x, y, w, h)
 	local bleeding = status and not out
 	local n = COOP.players.api.netId(mate)
 	local ms = n and COOP.net.players.states[n]
-	local tag = out and status or (ms and ms.fz) and COOP.T("(paused)") or nil
+	local tag = not out and (ms and ms.fz) and COOP.T("(paused)") or nil
 	local frac = status and bleedFrac or math.max(0, math.min(1, (mate.health or 0) / math.max(1, mate.maxHealth or 1)))
 	local v = bleeding and 0.45 + 0.55 * pulse(mate, bleedFrac) or 1
 	local pad = math.max(1, math.floor(h / 4))
@@ -1054,11 +1051,15 @@ local function drawMiniBar(mate, x, y, w, h)
 		g.rectangle("fill", x + 1, y + 1, math.floor((w - 2) * frac + 0.5), h - 2)
 	end
 
+	if out then
+		pointer.drawSkull(x + w - pad - h / 2, y + h / 2, h * 0.7)
+	end
+
 	if h < 6 then
 		return -- no readable text this small
 	end
 
-	local L = miniLabel(mate, w - pad * 2, h, tag)
+	local L = miniLabel(mate, w - pad * 2 - (out and h or 0), h, tag)
 	local ty = y + math.floor((h - L.text:getHeight()) / 2)
 	local c = mate.dead and not bleeding and 0.6 or 1
 

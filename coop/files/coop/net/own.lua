@@ -783,6 +783,8 @@ local function clearLine(e, c)
 	return clear
 end
 
+own.clearLine = clearLine -- also the cutscene spot check (sync_world): no wall between two points
+
 local AIM_CONE = math.rad(30)
 
 -- Features of goon e for candidate c (see the block comment above). los/head only when asked (a raycast each).

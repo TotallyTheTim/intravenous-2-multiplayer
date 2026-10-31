@@ -496,27 +496,118 @@ function players.killHUD(p)
 	p.hudFrame = nil
 end
 
--- Players don't collide with each other (they still do with everything else): story cutscenes snap "the
--- player" onto fixed spots and could wedge both into one seat. Box2D: fixtures sharing a negative group
--- index never collide. Re-applied every frame because the game resets filter data on some state changes.
--- Roadmap (low prio): restore player-player collision outside cutscenes.
+-- Players collide with each other in free play (group 0, as vanilla) and pass through each other while any
+-- cutscene runs (here or on a teammate's machine): a cutscene walk is a straight setPos every frame with no
+-- timeout, so a body it can't shove (a puppet pulled back to its stream) would hang the scene for good, and
+-- snaps put everyone on one spot. Box2D: fixtures sharing a negative group index never collide. The mode also
+-- holds for a moment after anything that stacks bodies (revive, cutscene join teleport, cutscene cleanup) so
+-- overlapping players separate without a shove into a wall.
+-- Bullet-proof too while off: bullet.rayCastCallback (and shrapnel) pick targets by the actor's own
+-- P_CATEGORY field, not the fixture filter, so dropping BULLET_HITABLE from the instance makes every shot
+-- pass through that player: a scripted cutscene shot can't hit a teammate standing in the line, nor be
+-- stopped by one. The game re-applies the fixture filter from the instance fields on some state changes
+-- (actor.initHitbox / setPhysicsFilterData), so the instance fields carry the mode and the fixture is checked
+-- every frame.
 players.NO_COLLIDE_GROUP = -21
+players.noCollideUntil = 0
+players.COLLIDE_GRACE = 1.5 -- seconds after a revive / join teleport / cutscene cleanup
+-- When the mode ends, each player keeps passing through teammates (bullets hit again) until it is LINGER_DIST
+-- from where it stood, so players a cutscene left shoulder to shoulder don't shove each other into walls.
+players.LINGER_DIST = 100
+players.linger = setmetatable({}, { __mode = "k" }) -- player -> { x, y } where the mode ended
+local wasOff = false
+-- NPCs join the group while the mode is on: a scripted NPC walk (map18_4 ending_base: Steve walks up next to the
+-- host's end spot, where a teammate stands) was held up for ages by a teammate's body (Tim, 2026-10-31).
+-- fixture -> its own group index, put back when the mode ends.
+local npcGroups = setmetatable({}, { __mode = "k" })
 
-local function noPlayerCollision()
-	for _, p in ipairs(players.all()) do
-		if p.body and not p.body:isDestroyed() then
-			for _, f in ipairs(p.body:getFixtures()) do
-				if f:getGroupIndex() ~= players.NO_COLLIDE_GROUP then
-					f:setGroupIndex(players.NO_COLLIDE_GROUP)
+local function npcCollision(off)
+	if off then
+		local w = game.worldObject
+
+		for _, npc in ipairs(w and w.getNPCs and w:getNPCs() or {}) do
+			if npc.body and not npc.body:isDestroyed() then
+				for _, f in ipairs(npc.body:getFixtures()) do
+					if npcGroups[f] == nil then
+						npcGroups[f] = f:getGroupIndex()
+						f:setGroupIndex(players.NO_COLLIDE_GROUP)
+					end
 				end
 			end
+		end
+	elseif next(npcGroups) then
+		for f, g in pairs(npcGroups) do
+			if not f:isDestroyed() then
+				f:setGroupIndex(g)
+			end
+
+			npcGroups[f] = nil
 		end
 	end
 end
 
+local BULLET_HITABLE = COOP.native.G.world.PHYS_CATEGORIES.BULLET_HITABLE
+local GHOST_CATEGORY = playerActor.P_CATEGORY - BULLET_HITABLE
+
+function players.suspendCollision(seconds)
+	players.noCollideUntil = math.max(players.noCollideUntil, love.timer.getTime() + (seconds or players.COLLIDE_GRACE))
+end
+
+function players.collisionOff()
+	if love.timer.getTime() < players.noCollideUntil or cutscene.state:getCutscene() ~= nil then
+		return true
+	end
+
+	local sw = COOP.net and COOP.net.world
+
+	return sw ~= nil and sw.anyCutscene()
+end
+
+local function applyCollisionMode()
+	local off = players.collisionOff()
+	local cat = off and GHOST_CATEGORY or nil -- nil: back to the class value
+
+	for _, p in ipairs(players.all()) do
+		if wasOff and not off then
+			players.linger[p] = { x = p.x, y = p.y }
+		end
+
+		local l = not off and players.linger[p]
+
+		if l and (p.dead or (p.x - l.x) ^ 2 + (p.y - l.y) ^ 2 > players.LINGER_DIST ^ 2) then
+			players.linger[p], l = nil, nil
+		end
+
+		local group = (off or l) and players.NO_COLLIDE_GROUP or 0
+
+		if rawget(p, "P_CATEGORY") ~= cat then
+			p.P_CATEGORY, p.P_GROUP = cat, off and group or nil
+		end
+
+		if not off and rawget(p, "P_GROUP") ~= (l and group or nil) then
+			p.P_GROUP = l and group or nil
+		end
+
+		if p.body and not p.body:isDestroyed() then
+			for _, f in ipairs(p.body:getFixtures()) do
+				if f:getGroupIndex() ~= group then
+					f:setGroupIndex(group)
+				end
+			end
+		end
+	end
+
+	npcCollision(off and cutscene.state:getCutscene() ~= nil)
+	wasOff = off
+end
+
+events:addFunctionReceiver({}, function()
+	players.suspendCollision(players.COLLIDE_GRACE)
+end, cutscene.EVENTS.CLEANUP_DONE)
+
 -- Runs after the primary's own update (main_state only updates game.playerActor).
 local function tickOthers(dt)
-	noPlayerCollision()
+	applyCollisionMode()
 
 	COOP.input.poll(dt)
 
@@ -888,6 +979,7 @@ function players.revive(p, x, y)
 
 	data.dead = false
 	data.x, data.y = x or p.x, y or p.y
+	players.suspendCollision() -- the body comes back SPAWN_OFFSET from a teammate, inside its hitbox if it moved
 	-- The save holds the current state, player_dead: loading it would put the "revived" player straight
 	-- back into it (and player_dead.onEntered sets game.gameOver, which blocks dialogue and input).
 	data.state = nil

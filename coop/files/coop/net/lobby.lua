@@ -42,6 +42,7 @@ if ffi and steam.available then
 		uint64_t SteamAPI_ISteamMatchmaking_JoinLobby(void*, uint64_t);
 		void SteamAPI_ISteamMatchmaking_LeaveLobby(void*, uint64_t);
 		bool SteamAPI_ISteamMatchmaking_SetLobbyData(void*, uint64_t, const char*, const char*);
+		bool SteamAPI_ISteamMatchmaking_SetLobbyMemberLimit(void*, uint64_t, int);
 		const char* SteamAPI_ISteamMatchmaking_GetLobbyData(void*, uint64_t, const char*);
 		uint64_t SteamAPI_ISteamMatchmaking_GetLobbyOwner(void*, uint64_t);
 		int SteamAPI_ISteamMatchmaking_GetNumLobbyMembers(void*, uint64_t);
@@ -123,6 +124,14 @@ local function setData(k, v)
 
 	if lobby.data[k] ~= v and S.SteamAPI_ISteamMatchmaking_SetLobbyData(mm, lobby.id, k, v) then
 		lobby.data[k] = v
+
+		-- The member limit follows the host's max, so Steam refuses the extra joiner before the session has to
+		-- (pcall: a steam_mock built without it). Untested against real Steam (2026-10-30).
+		if k == "max" then
+			pcall(function()
+				S.SteamAPI_ISteamMatchmaking_SetLobbyMemberLimit(mm, lobby.id, tonumber(v) or COOP.MAX_PLAYERS)
+			end)
+		end
 	end
 end
 
@@ -165,7 +174,7 @@ function lobby.host(maxPlayers, data)
 	local max = COOP.net.session.clampMax(maxPlayers)
 
 	lobby.creating, lobby.cancel, lobby.data = true, false, {}
-	await(S.SteamAPI_ISteamMatchmaking_CreateLobby(mm, LOBBY_PUBLIC, COOP.MAX_PLAYERS), "coop_LobbyCreated", CB_LOBBY_CREATED, function(r)
+	await(S.SteamAPI_ISteamMatchmaking_CreateLobby(mm, LOBBY_PUBLIC, max), "coop_LobbyCreated", CB_LOBBY_CREATED, function(r)
 		lobby.creating = false
 
 		if not r or r.result ~= RESULT_OK then

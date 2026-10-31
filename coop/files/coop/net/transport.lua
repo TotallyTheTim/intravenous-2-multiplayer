@@ -667,7 +667,7 @@ function transport.send(msg, reliable, to, bulk, channel)
 		rawSend(data, reliable, to, bulk, channel)
 	end
 
-	return true
+	return #data -- bytes on the wire (truthy): session.lua adds them up per type for the heartbeat
 end
 
 function transport.rtt(key)

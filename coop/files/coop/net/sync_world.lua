@@ -25,7 +25,7 @@ local sw = {
 	doors = nil, -- cached doors of the current world
 	doorWorld = nil,
 	lastDoor = {},
-	CS_JOIN_DIST = 600, -- a joiner farther than this from the host when a cutscene starts is moved to the host
+	CS_JOIN_DIST = 300, -- a joiner farther than this from the host when a cutscene starts is moved to the host
 }
 COOP.net.world = sw
 
@@ -1645,6 +1645,26 @@ for _, class in pairs(G.objects.registeredByID) do
 	end
 end
 
+sw.CS_GATE_DIST = 100 -- the host's cutscene waits until every joiner is this close (well under CS_JOIN_DIST)
+sw.CS_GATE_WAIT = 30 -- seconds; then it starts anyway and the far joiners take the CS_JOIN_DIST teleport
+local HOST_ID = 1 -- session.myId() of the host
+
+-- Host: the first alive joiner that has the world and is still farther than CS_GATE_DIST from the host.
+local function farJoiner()
+	local h = P[1]
+
+	if not h then
+		return nil
+	end
+
+	for _, p in ipairs(P.api.remotes()) do
+		if not p.dead and not COOP.net.players.awaiting[p.coopNet]
+			and (p.x - h.x) ^ 2 + (p.y - h.y) ^ 2 > sw.CS_GATE_DIST ^ 2 then
+			return p
+		end
+	end
+end
+
 -- Cutscenes come from the host only. A client's own trigger would fire in its copy of the world, maybe while
 -- its player is dead and the camera follows the host's avatar, and the cutscene would then take over that
 -- avatar. Instead the host revives everyone, sends that revive first, then names the cutscene; the client
@@ -1667,6 +1687,28 @@ do
 		local queued = st and st.CUTSCENE_BLOCKER
 
 		if session.isHost() and not queued then
+			-- Gate: the scene waits (up to CS_GATE_WAIT) until every alive, loaded joiner is near the host, so
+			-- nobody is pulled across the map or into the 600-unit teleport. The trigger is one-shot, so the id
+			-- is held here and started from sw.tick once the gate passes. A second scene arriving meanwhile
+			-- releases the first at once rather than losing either.
+			-- Not for a scene started from inside another (a dialogue choice, start_cutscene: map10 confront_targets ->
+			-- kill_targets): everyone is already in it, and run 14 froze that chain 20 s on a teammate behind a wall.
+			if online() and not sw.gateOpen and not cstate:getCutscene() then
+				if sw.gatedCs and sw.gatedCs.id ~= id then
+					sw.releaseGate()
+				elseif farJoiner() then
+					if not sw.gatedCs then
+						local p1 = COOP.players[1]
+
+						sw.gatedCs = { id = id, args = { ... }, n = select("#", ...), at = love.timer.getTime() }
+						session.send({ t = "csgate", x = p1.x, y = p1.y }, true)
+						COOP.log.info("cutscene " .. tostring(id) .. ": waiting for teammates to come within " .. sw.CS_GATE_DIST)
+					end
+
+					return
+				end
+			end
+
 			if COOP.net.dialogue then
 				COOP.net.dialogue.onCutsceneStarted()
 			end
@@ -1681,6 +1723,102 @@ do
 		end
 
 		return origCsStart(self, id, ...)
+	end
+
+	function sw.releaseGate()
+		local g = sw.gatedCs
+
+		sw.gatedCs = nil
+
+		if not g then
+			return
+		end
+
+		if COOP.banner == sw.gateText then
+			COOP.banner = nil
+		end
+
+		sw.gateText = nil
+		sw.gateOpen = true
+		COOP.log.guard("gated cutscene " .. tostring(g.id), cstate.start, cstate, g.id, unpack(g.args, 1, g.n))
+		sw.gateOpen = false
+	end
+
+	-- Host: the banner while the gate holds; the start once everyone is near, or the cap is up, or the far
+	-- joiner is gone.
+	function sw.tickGate()
+		local g = sw.gatedCs
+
+		if not g then
+			return
+		end
+
+		local far = online() and farJoiner()
+
+		if not far or love.timer.getTime() - g.at > sw.CS_GATE_WAIT then
+			if far then
+				COOP.log.info("cutscene " .. tostring(g.id) .. ": " .. sw.CS_GATE_WAIT .. " s up, starting without " .. tostring(far.coopNet))
+			end
+
+			return sw.releaseGate()
+		end
+
+		-- The pacing banner (someone loading) has priority.
+		if not sw.bannerText and (COOP.banner == nil or COOP.banner == sw.gateText) then
+			sw.gateText = COOP.T("Waiting for %s to reach you", session.playerName(far.coopNet))
+			COOP.banner = sw.gateText
+		end
+	end
+
+	-- Joiner: the game's own move marker on the host's spot, and a word why.
+	session.on("csgate", function(msg)
+		if not isClient() or type(msg.x) ~= "number" or type(msg.y) ~= "number" then
+			return
+		end
+
+		COOP.log.guard("cutscene gate marker", function()
+			G.movePosIndicator:addPosition(msg.x, msg.y, sw.CS_GATE_WAIT + 5, 48)
+		end)
+		COOP.notify(COOP.T("Reach %s to start the cutscene", session.playerName(HOST_ID)), 6)
+	end)
+
+	-- Level-end scenes: the game starts them from an objective's onFinish only `if not game.playerActor:isDead()`
+	-- (finishCutsceneID in map8_side_1/11_side/13_side/18_2-4, and every map-editor cutsceneOnFinish). A host that
+	-- was down when the last enemy died never got its ending, and the joiners' own starts are ignored: the level
+	-- couldn't end (map18_3, Tim's log 2026-10-31, restarted after a minute). Online, the host starts it anyway; the
+	-- start revives everyone first. No gate for these, host down or not: nobody walks in them, and the gate held
+	-- "finished" 7-9 s in the same log for players already standing in the exit.
+	local G_objective = G.objective
+	local origObjFinish = G_objective and G_objective.finish
+
+	if origObjFinish then
+		G_objective.finish = function(self, ...)
+			local cfg = self.config or {}
+			local id = cfg.onFinish and (cfg.finishCutsceneID or cfg.cutsceneOnFinish)
+			local wasOpen = sw.gateOpen
+
+			sw.gateOpen = wasOpen or id ~= nil
+
+			local r = { pcall(origObjFinish, self, ...) }
+
+			sw.gateOpen = wasOpen
+
+			if not r[1] then
+				error(r[2], 0)
+			end
+
+			local pa = game.playerActor
+
+			if id and session.isHost() and online() and type(id) == "string" and id:match("%S") and cutscene:getData(id)
+				and not cstate:getCutscene() and pa and pa:isDead() then
+				COOP.log.info("cutscene " .. id .. ": objective done while the host is down, starting it anyway")
+				sw.gateOpen = true
+				COOP.log.guard("level-end cutscene " .. id, cstate.start, cstate, id)
+				sw.gateOpen = wasOpen
+			end
+
+			return unpack(r, 2)
+		end
 	end
 
 	-- The joiner runs its own copy of the objectives, but its tasks can't start cutscenes (above). A task that ends
@@ -1735,6 +1873,7 @@ do
 			COOP.log.info(string.format("cutscene %s: far from the host (%d units), moved to it", tostring(id),
 				math.floor(math.sqrt((p.x - at.x) ^ 2 + (p.y - at.y) ^ 2))))
 			COOP.log.guard("join host at cutscene", p.setPos, p, at.x, at.y)
+			P.api.suspendCollision() -- landed on the host's body
 		end
 
 		COOP.log.guard("cutscene objectives", sw.catchUpObjectives, id)
@@ -1863,6 +2002,1185 @@ do
 			sw.pendingSkip = nil
 			COOP.log.info("host skipped the cutscene: skipping here too")
 			COOP.log.guard("host skipped cutscene", cs.skip, cs)
+		end
+	end
+end
+
+-- Cutscene placement and team fire -------------------------------------------------------------------------
+-- Every machine plays the host's cutscene on its own player ("the player" in the cutscene data), so every
+-- walk and snap used to put all players on one spot. The host is the lead and plays the scene as written. A
+-- joiner's copy moves its own player to a spot on an arc behind the lead's end point instead (its puppet on the
+-- other screens follows its stream, so the placement has to be the owner's): a walk goes to the offset spot,
+-- a snap lands on it. Scripted player shots: every other player copy on a screen fires too, each at a different
+-- NPC of the scene, for the look only (cosmetic bullets, see below).
+sw.SPOT_MIN = 32 -- two player hitboxes (r = 15 each, player_controller.lua:788) plus a hair: no overlap
+sw.SPOT_STEP = 8 -- the search goes outward from SPOT_MIN in these steps
+sw.SPOT_MAX = 96 -- nothing valid this close: the teammate stays where it is
+sw.ARC_PATH_CLEAR = 20 -- a spot closer than this to the lead's coming walk segments is rejected
+
+local MOVERS = { walk_action = true, multi_walk_action = true, snap_actor = true }
+
+-- Players by network ID, host first: the same order on every machine, so index k is the same person everywhere.
+-- 0 = the host (lead).
+local function rank(p)
+	local ids, mine = { HOST_ID }, P.api.netId(p)
+
+	for _, q in ipairs(P.api.all()) do
+		local n = P.api.netId(q)
+
+		if n and n ~= HOST_ID then
+			ids[#ids + 1] = n
+		end
+	end
+
+	table.sort(ids)
+
+	for i, n in ipairs(ids) do
+		if n == mine then
+			return i - 1
+		end
+	end
+
+	return 0
+end
+
+-- The lead's end points in cutscene order, from the data: where it ends up, from which direction it arrives,
+-- and the segments it walks to get there (the next moves' segments are what a teammate's spot must stay off).
+local function leadPath(cs)
+	local lead = P.api.actorFor(HOST_ID) or P[1]
+	local px, py = lead.x, lead.y
+	local moves = {}
+
+	for _, part in ipairs(cs.parts) do
+		for _, a in ipairs(part.actions) do
+			local c = a.config
+
+			if a.player and MOVERS[a.id] and c then
+				local m = { action = a, segs = {} }
+
+				if a.id == "walk_action" and c.coords then
+					m.x, m.y = c.coords[3], c.coords[4]
+					m.dx, m.dy = m.x - c.coords[1], m.y - c.coords[2]
+					m.segs[1] = { px, py, m.x, m.y }
+				elseif a.id == "multi_walk_action" and c.steps and #c.steps >= 4 then
+					local s = c.steps
+					local lx, ly = px, py
+
+					m.x, m.y = s[#s - 1], s[#s]
+					m.dx, m.dy = m.x - s[#s - 3], m.y - s[#s - 2]
+
+					for i = 3, #s, 2 do
+						m.segs[#m.segs + 1] = { lx, ly, s[i], s[i + 1] }
+						lx, ly = s[i], s[i + 1]
+					end
+				elseif a.id == "snap_actor" and c.pos then
+					m.x, m.y = c.pos[1], c.pos[2]
+					m.dx, m.dy = m.x - px, m.y - py
+					m.segs[1] = { m.x, m.y, m.x, m.y }
+				end
+
+				if m.x then
+					if m.dx == 0 and m.dy == 0 then
+						m.dx = 1 -- a snap onto the spot it stands on: "behind" is arbitrary
+					end
+
+					moves[#moves + 1] = m
+					px, py = m.x, m.y
+				end
+			end
+		end
+	end
+
+	return moves
+end
+
+local function distToSegment(x, y, x1, y1, x2, y2)
+	local vx, vy = x2 - x1, y2 - y1
+	local l2 = vx * vx + vy * vy
+	local t = l2 > 0 and math.max(0, math.min(1, ((x - x1) * vx + (y - y1) * vy) / l2)) or 0
+
+	return math.sqrt((x - x1 - vx * t) ^ 2 + (y - y1 - vy * t) ^ 2)
+end
+
+assert(distToSegment(0, 10, -5, 0, 5, 0) == 10 and distToSegment(20, 0, -5, 0, 5, 0) == 15, "distToSegment")
+
+-- The point itself when its pathfinding tile is walkable, else the centre of the nearest walkable tile within
+-- two tiles (world.getBestPFPoint, the game's own search), else nil.
+local function walkable(x, y)
+	local w = game.worldObject
+	local idx = w:getBestPFPoint(x, y, x, y, 2)
+
+	if not idx then
+		return nil
+	end
+
+	local grid = w.floorTileGrid
+
+	if idx == grid:worldToIndex(x, y) then
+		return x, y
+	end
+
+	local tx, ty = grid:indexToWorld(idx)
+
+	return tx - w.tileWidth * 0.5, ty - w.tileHeight * 0.5 -- 1-based grid: indexToWorld is the far corner
+end
+
+-- The teammate's spot at the lead's i-th end point: on the lead's shoulder (Tim, 2026-10-31), beside it and a little
+-- back from where it will face (the first NPC it turns to or shoots from this move on, else the way it arrived),
+-- 60-120 degrees off that facing, 90 first. Hard checks: a walkable pathfinding tile (the point itself or the
+-- nearest tile centre), no closer than SPOT_MIN to the lead or a teammate placed before (ranks 1..k in order on
+-- every machine, so two never share a spot), off the lead's coming walk segments and off its lines of fire to the
+-- coming targets (ARC_PATH_CLEAR), and no wall on the line from the lead's end point (own.clearLine: a spot behind a
+-- thin wall has a walkable tile too). Score = distance to the lead + 64 per coming target it has no clear line to +
+-- a little per degree off 90; the best one at the smallest radius that has one with every target in sight wins, else
+-- the best overall. nil when nothing within SPOT_MAX passes.
+sw.SHOULDER = { 90, 75, 105, 60, 120 } -- degrees off the lead's facing, both sides
+
+local function spotsAt(moves, i)
+	local m = moves[i]
+
+	m.spots = m.spots or {}
+
+	return m.spots
+end
+
+-- NPCs the lead turns to or shoots from this move's part on (living, on this screen), in scene order.
+local function upcomingTargets(m)
+	if m.targets then
+		return m.targets
+	end
+
+	local cs, list, seen, on = m.action.part.cutscene, {}, {}, false
+
+	for _, part in ipairs(cs.parts) do
+		on = on or part == m.action.part
+
+		for _, a in ipairs(on and part.actions or {}) do
+			local id = a.player and ((a.id == "face_actor" and not a.facePlayer and a.faceTarget) or (a.id == "fire_weapon" and a.shotTarget))
+			local o = id and not seen[id] and game.getObjectByID(id)
+
+			if o and not o.dead then
+				seen[id] = true
+				list[#list + 1] = o
+			end
+		end
+	end
+
+	m.targets = list
+
+	return list
+end
+
+local function spotOK(moves, i, x, y, targets)
+	local m = moves[i]
+
+	if (x - m.x) ^ 2 + (y - m.y) ^ 2 < (sw.SPOT_MIN - 1) ^ 2 then
+		return false
+	end
+
+	for _, o in ipairs(spotsAt(moves, i)) do
+		if (x - o[1]) ^ 2 + (y - o[2]) ^ 2 < (sw.SPOT_MIN - 1) ^ 2 then
+			return false
+		end
+	end
+
+	for n = i + 1, #moves do
+		for _, s in ipairs(moves[n].segs) do
+			if distToSegment(x, y, s[1], s[2], s[3], s[4]) < sw.ARC_PATH_CLEAR then
+				return false
+			end
+		end
+	end
+
+	for _, o in ipairs(targets) do
+		if distToSegment(x, y, m.x, m.y, o.x, o.y) < sw.ARC_PATH_CLEAR then
+			return false -- in the lead's line of fire
+		end
+	end
+
+	return own.clearLine({ x = m.x, y = m.y }, { x = x, y = y })
+end
+
+local function findSpot(moves, i)
+	local m = moves[i]
+	local targets = upcomingTargets(m)
+	local t = targets[1]
+	local facing = t and math.atan2(t.y - m.y, t.x - m.x) or math.atan2(m.dy, m.dx)
+	local best
+
+	for r = sw.SPOT_MIN, sw.SPOT_MAX, sw.SPOT_STEP do
+		for _, off in ipairs(sw.SHOULDER) do
+			for side = -1, 1, 2 do
+				local ang = facing + side * math.rad(off)
+				local x, y = walkable(m.x + math.cos(ang) * r, m.y + math.sin(ang) * r)
+
+				if x and spotOK(moves, i, x, y, targets) then
+					local blocked = 0
+
+					for _, o in ipairs(targets) do
+						if not own.clearLine({ x = x, y = y }, o) then
+							blocked = blocked + 1
+						end
+					end
+
+					local score = math.sqrt((x - m.x) ^ 2 + (y - m.y) ^ 2) + 64 * blocked + 0.2 * math.abs(off - 90)
+
+					if not best or score < best.score then
+						best = { x, y, score = score, blocked = blocked }
+					end
+				end
+			end
+		end
+
+		if best and best.blocked == 0 then
+			break -- closest radius with every coming target in sight
+		end
+	end
+
+	if best then
+		return best[1], best[2]
+	end
+end
+
+local function arcSpot(moves, i, k)
+	local spots = spotsAt(moves, i)
+
+	while #spots < k and not spots.full do
+		local x, y = findSpot(moves, i)
+
+		if not x then
+			spots.full = true
+		else
+			spots[#spots + 1] = { x, y }
+		end
+	end
+
+	local s = spots[k]
+
+	if s then
+		return s[1], s[2]
+	end
+end
+
+local plans = setmetatable({}, { __mode = "k" }) -- cutscene object -> leadPath
+
+local function planFor(cs)
+	local plan = plans[cs]
+
+	if not plan then
+		plan = leadPath(cs)
+		plans[cs] = plan
+	end
+
+	return plan
+end
+
+-- Placement and team fire are for scenes where the lead moves (Tim, 2026-10-31): a scene where nobody walks or
+-- snaps leaves everyone where they stand. A scene chained from a moving one (map10 confront_targets -> the
+-- choice -> kill_targets, which has no move of its own) belongs to it: the chain lasts while any copy of the
+-- moving scene still runs anywhere, plus CHAIN_GRACE (the joiner finishes its copy before the host picks).
+sw.CHAIN_GRACE = 5
+local chainUntil = 0
+local movesOf = setmetatable({}, { __mode = "k" })
+
+function sw.cutsceneMoves(cs)
+	if not cs or not cs.parts then
+		return false
+	end
+
+	local v = movesOf[cs]
+
+	if v == nil then
+		v = #planFor(cs) > 0 or love.timer.getTime() < chainUntil
+		movesOf[cs] = v
+	end
+
+	return v
+end
+
+local function tickChain()
+	local cs, now = cutscene.state:getCutscene(), love.timer.getTime()
+
+	if (cs and sw.cutsceneMoves(cs)) or (not cs and now < chainUntil and sw.anyCutscene()) then
+		chainUntil = now + sw.CHAIN_GRACE
+	end
+end
+
+-- The teammate walks to its spot along the game's own pathfinding (game.getPath -> mainPathfinder:searchNow,
+-- the A* over the floor tile grid that patrol routes use; multithreaded_pathfinding.lua:23), tile centre to tile
+-- centre: never a straight line through a wall, never a teleport. No path, or one past the caps below: it stays where
+-- it is.
+sw.WALK_SPEED = 90 -- units/s; the scene's own walks are 64, a teammate a bit farther out has to keep up
+-- The teammate walks in like the lead (Tim, run 16): any normal route, through doors, never through a wall. Only a sane
+-- cap: no route, or one over WALK_MAX, and it stays put (logged). A spot behind a wall is the spot choice's problem
+-- (spotOK's clearLine), not the walk's: run 13's long walk came from a teammate set down on the far side of the wall.
+sw.PATH_MAX = 2000
+sw.WALK_MAX = 2000
+sw.walkStats = nil -- last walk: { len, startD, maxD } (distances to the lead's end point), for the harness
+local walker -- { pts = { {x, y}, ... }, i, ex, ey }
+
+local function pathTo(x, y)
+	local p, w = P[1], game.worldObject
+	local d = math.sqrt((x - p.x) ^ 2 + (y - p.y) ^ 2)
+
+	if d < 4 then
+		return {}
+	elseif d > sw.PATH_MAX then
+		return nil
+	end
+
+	local grid = w:getFloorTileGrid()
+	local sx, sy = grid:worldToGrid(p.x, p.y)
+	local ex, ey = grid:worldToGrid(x, y)
+	local ok, path = pcall(G.game.getPath, sx, sy, ex, ey)
+
+	if not ok or type(path) ~= "table" then
+		COOP.log.info(string.format("cutscene: no route (%.0f,%.0f) cell %d,%d tile %s -> (%.0f,%.0f) cell %d,%d tile %s: %s",
+			p.x, p.y, sx, sy, tostring(w.pathfindingGrid[grid:worldToIndex(p.x, p.y)]), x, y, ex, ey,
+			tostring(w.pathfindingGrid[grid:worldToIndex(x, y)]), tostring(path)))
+
+		return nil
+	end
+
+	local pts, len, lx, ly = {}, 0, p.x, p.y
+
+	for i = 1, #path - 1 do -- the last tile is the spot itself, added exactly
+		local tx, ty = grid:gridToWorld(grid:convertIndexToCoordinates(path[i]))
+
+		pts[#pts + 1] = { tx - w.tileWidth * 0.5, ty - w.tileHeight * 0.5 }
+	end
+
+	pts[#pts + 1] = { x, y }
+
+	for _, pt in ipairs(pts) do
+		len = len + math.sqrt((pt[1] - lx) ^ 2 + (pt[2] - ly) ^ 2)
+		lx, ly = pt[1], pt[2]
+	end
+
+	if len > sw.WALK_MAX then
+		COOP.log.info(string.format("cutscene: route to (%.0f,%.0f) is %.0f for %.0f straight, too long", x, y, len, d))
+
+		return nil
+	end
+
+	return pts, len
+end
+
+-- face(): the point to turn to on arrival, or nil. ex, ey: the lead's end point (for walkStats). pts, len: a route
+-- already made (the lead's own walk, below) instead of a pathfinding one.
+local function walkTo(x, y, why, face, ex, ey, pts, len)
+	if not pts then
+		pts, len = pathTo(x, y)
+	end
+
+	if not pts then
+		COOP.log.info(string.format("cutscene: no path to (%.0f,%.0f) for %s, staying put", x, y, why))
+		walker = nil
+
+		return false
+	end
+
+	COOP.log.info(string.format("cutscene: walking to (%.0f,%.0f) for %s, %d path points, %.0f long", x, y, why, #pts, len or 0))
+	walker = #pts > 0 and { pts = pts, i = 1, face = face, ex = ex, ey = ey } or nil
+
+	if walker and ex then
+		local d0 = math.sqrt((P[1].x - ex) ^ 2 + (P[1].y - ey) ^ 2)
+
+		sw.walkStats = { len = len or 0, startD = d0, maxD = d0 }
+	end
+
+	return true
+end
+
+local function stopWalk(p, arrived)
+	local face = arrived and walker and walker.face
+
+	walker = nil
+
+	if p then
+		COOP.log.guard("cutscene walk end", p.resetAnimation, p)
+	end
+
+	-- Arrived, it kept the heading of its last step (run 7: the joiner faced the corridor it came from while the lead
+	-- faced the targets). Turned like face_actor with "snap" does it.
+	local fx, fy
+
+	if face then
+		fx, fy = face()
+	end
+
+	if fx and p then
+		local ang = math.atan2(fy - p.y, fx - p.x)
+
+		p:setLookAngle(math.deg(ang))
+		p:setTargetViewAngle(ang)
+		p:setAngleRotation(math.deg(ang))
+	end
+end
+
+-- Joiner, every frame: one step along the path while this machine's cutscene runs (the player is in
+-- player_dummy then: nothing else moves it, and collision with teammates is off). The scene ending stops it.
+local function tickWalker(dt)
+	local p = P[1]
+
+	if not walker then
+		return
+	end
+
+	if not (isClient() and p and not p.dead and cutscene.state:getCutscene()) then
+		return stopWalk(p)
+	end
+
+	local step = sw.WALK_SPEED * math.min(dt, 0.1)
+	local t = walker.pts[walker.i]
+	local dx, dy = t[1] - p.x, t[2] - p.y
+	local d = math.sqrt(dx * dx + dy * dy)
+
+	if d <= step then
+		p:setPos(t[1], t[2])
+		walker.i = walker.i + 1
+
+		if walker.i > #walker.pts then
+			stopWalk(p, true)
+		end
+
+		return
+	end
+
+	p:setPos(p.x + dx / d * step, p.y + dy / d * step)
+	p:setLookDelta(dx / d, dy / d)
+
+	if walker.ex and sw.walkStats then
+		sw.walkStats.maxD = math.max(sw.walkStats.maxD, math.sqrt((p.x - walker.ex) ^ 2 + (p.y - walker.ey) ^ 2))
+	end
+	COOP.log.guard("cutscene walk anim", function()
+		if p:getAvatar():getCurAnim(G.playerAvatar.SECTIONS.TORSO) ~= p:getWalkAnimation() then
+			p:goToWalkAnimation(1.25)
+		end
+	end)
+end
+
+-- Joiner, before a part starts (or is skipped): the lead's movers in it end on this player's own position (a
+-- no-op here), and the way to this player's arc spot is the pathfinding walk above. At the scene's first part a
+-- teammate not near the lead yet walks next to it the same way (the 600-unit teleport stays the gate's last resort).
+local moverNoop = {
+	start = function(a)
+		a:setupActor()
+		a:addRevertableActor() -- still part of the scene: dummy state now, reverted at its end
+	end,
+	update = function()
+		return false
+	end,
+	skip = function() end,
+}
+
+local function placeTeammate(part)
+	local cs = part.cutscene
+
+	if not sw.cutsceneMoves(cs) then
+		return
+	end
+
+	local plan, k, p = planFor(cs), rank(P[1]), P[1]
+
+	if k == 0 then
+		return
+	end
+
+	local walking = false
+
+	-- Leg 1 (Tim): the scene starts and the lead's first walk comes in a later part: walk to its start now (beside it,
+	-- where the lead stands). Leg 2 (below) starts when the lead's walk does, from wherever this one is by then.
+	local first = plan[1]
+
+	if first and part == cs.parts[1] and first.action.part ~= part and first.segs[1] then
+		local sx, sy = first.segs[1][1], first.segs[1][2]
+		local ex, ey = arcSpot(plan, 1, k)
+		local x, y = sx, sy
+
+		if ex then
+			x, y = walkable(sx + ex - first.x, sy + ey - first.y) -- the same shoulder offset as at its end point
+		end
+
+		if x and own.clearLine({ x = sx, y = sy }, { x = x, y = y }) then
+			walkTo(x, y, string.format("%s start: to the lead's walk start (%.0f,%.0f)", tostring(cs.configID), sx, sy))
+		end
+	end
+
+	for i, m in ipairs(plan) do
+		local a = m.action
+
+		if a.part == part then
+			-- A real no-op on this instance: a multi_walk "to where it stands" kept stepping back to that point
+			-- every frame and fought the walk below (run 5: the joiner ended 6 px from the lead).
+			a.start, a.update, a.skip = moverNoop.start, moverNoop.update, moverNoop.skip
+
+			local x, y = arcSpot(plan, i, k)
+
+			-- Already standing where a spot would be valid (near the lead's end point, no wall between, off its path and
+			-- lines of fire): no walk at all.
+			-- "Valid" includes as close as its spot (+ one search step): run 15 let a teammate 94 out stay (SPOT_MAX).
+			local near = x and math.sqrt((x - m.x) ^ 2 + (y - m.y) ^ 2) + sw.SPOT_STEP
+
+			if x and (p.x - m.x) ^ 2 + (p.y - m.y) ^ 2 <= near ^ 2 and spotOK(plan, i, p.x, p.y, upcomingTargets(m)) then
+				COOP.log.info(string.format("cutscene %s: P%d already on a valid spot (%.0f from the lead's end point), stays",
+					tostring(cs.configID), k + 1, math.sqrt((p.x - m.x) ^ 2 + (p.y - m.y) ^ 2)))
+				x = nil
+				walking = true
+			end
+
+			-- The lead's walk, the teammate's too (Tim): pathfind to the lead's walk start, follow the lead's own scripted
+			-- waypoints, step to the spot (a clear line from the lead's end point: spotOK). The game's main pathfinder needs
+			-- room around a tile and has no route through the 1-tile doorway the lead walks through (run 18). The walk start
+			-- out of reach: a direct route to the spot, else stay put. A snap has no walk to follow.
+			local follow, followLen
+
+			if x and a.id ~= "snap_actor" and m.segs[1] then
+				local first, flen = pathTo(m.segs[1][1], m.segs[1][2])
+
+				if first then
+					follow, followLen = first, flen or 0
+
+					local lx, ly = m.segs[1][1], m.segs[1][2]
+
+					for _, sg in ipairs(m.segs) do
+						follow[#follow + 1] = { sg[3], sg[4] }
+						followLen = followLen + math.sqrt((sg[3] - lx) ^ 2 + (sg[4] - ly) ^ 2)
+						lx, ly = sg[3], sg[4]
+					end
+
+					follow[#follow + 1] = { x, y }
+					followLen = followLen + math.sqrt((x - lx) ^ 2 + (y - ly) ^ 2)
+				end
+			end
+
+			if x then
+				sw.lastSpot = { x = x, y = y }
+
+				-- On arrival: the NPC the lead turns to or shoots next (the same as the lead), else the way it arrived.
+				local function face()
+					local o = upcomingTargets(m)[1]
+
+					if o and not o.dead then
+						return o:getPos()
+					end
+
+					return m.x + m.dx * 100, m.y + m.dy * 100
+				end
+
+				walking = walkTo(x, y, string.format("%s %s P%d, %.0f from the lead's (%.0f,%.0f)%s", tostring(cs.configID),
+					a.id, k + 1, math.sqrt((x - m.x) ^ 2 + (y - m.y) ^ 2), m.x, m.y, follow and ", along the lead's walk" or ""),
+					face, m.x, m.y, follow, followLen)
+			elseif not walking then
+				COOP.log.info(string.format("cutscene %s: no spot behind (%.0f,%.0f) for P%d, staying put", tostring(cs.configID),
+					m.x, m.y, k + 1))
+			end
+		end
+	end
+
+end
+
+if G.cutscenePart and G.cutscenePart.start then
+	local origPartStart = G.cutscenePart.start
+	local origPartSkip = G.cutscenePart.skip
+	local placed = setmetatable({}, { __mode = "k" }) -- part -> placement done (a skip after the start too)
+
+	local function place(part)
+		if not placed[part] and isClient() and part.cutscene and part.cutscene.parts and game.playerActor then
+			placed[part] = true
+			COOP.log.guard("cutscene placement", placeTeammate, part)
+		end
+	end
+
+	G.cutscenePart.start = function(part, ...)
+		place(part)
+
+		return origPartStart(part, ...)
+	end
+
+	-- A skip (Escape, or the host's csskip) runs every unstarted action's skip, which snaps or walks it to its
+	-- end point without part.start: debrief_level8 skipped through left the joiner on the lead's spot.
+	G.cutscenePart.skip = function(part, ...)
+		place(part)
+
+		return origPartSkip(part, ...)
+	end
+end
+
+-- sw.trace: this screen's own player through its cutscenes since the last scene start: first and last position,
+-- largest step between two frames (a teleport is a jump), walls crossed between samples 0.1 s apart.
+sw.trace = nil
+
+local function tickTrace(dt)
+	local t, p = sw.trace, P[1]
+
+	if not (t and p and cutscene.state:getCutscene()) then
+		return
+	end
+
+	if t.lx then
+		t.maxStep = math.max(t.maxStep, math.sqrt((p.x - t.lx) ^ 2 + (p.y - t.ly) ^ 2))
+	end
+
+	t.first = t.first or { p.x, p.y }
+	t.lx, t.ly, t.n = p.x, p.y, t.n + 1
+	t.t = t.t + dt
+
+	if t.t >= 0.1 then
+		t.t = 0
+
+		if t.wx and not own.clearLine({ x = t.wx, y = t.wy }, p) then
+			t.walls = t.walls + 1
+		end
+
+		t.wx, t.wy = p.x, p.y
+	end
+end
+
+function sw.tickCutsceneMoves(dt)
+	tickChain()
+	tickWalker(dt)
+	tickTrace(dt)
+end
+
+-- Shot plan (Tim, 2026-10-31): every screen shows the same shooter fire at the same NPC, in the scene's order, and
+-- each shot lines up with the death it explains. fire_weapon.start fires the actor's real weapon (spread 0) at
+-- whatever it faces (fire_weapon.lua:31-60); there is no damage switch, but its skip is the plain kill
+-- (takeDamage 999 + doIndividualDeathCheck). So:
+--   * the scene's player shots, in order, each with its target (shotTarget, else the NPC the player last turned to),
+--     are read once when the scene starts (later parts' actions are gone by the time they fire);
+--   * the host assigns each shot to a player (sw.assignShots, below) at its first shot, from where everyone stands
+--     then, and sends the plan once: csplan { id, plan = { shooter rank per shot } }. A joiner whose shot comes first
+--     waits PLAN_WAIT for it, then plans from its own view (logged);
+--   * on every screen the assigned player fires that shot, aimed at that NPC: its own player or its copy here, with a
+--     cosmetic bullet (flies, flashes, sounds; stops at an actor without damage, blood or impact sound: onHitBullet
+--     below). Nobody else fires. A copy without a gun gets the scene's cutscene_mk23 for the scene (give_cutscene_weapon
+--     arms game.playerActor only: on the joiner's screen the host's copy never fired, run 7 clip);
+--   * the host makes the kill: its own real shot when the lead is assigned, else the hit that shot stands for
+--     (takeDamage 999 with the host's player as attacker: the same route as its real bullet, so a goon owned by a
+--     joiner dies there and syncs back). Joiners never fire for real.
+sw.cosmeticFire = nil -- the cutscene whose shot is being fired right now (a bullet can hit inside fire())
+sw.shotPlans = {} -- cutscene config ID -> { shooter rank per shot } (host: the one it sent; joiner: the one it got)
+sw.PLAN_WAIT = 1.0
+
+local function cosmetic(bullet)
+	local cs = cutscene.state:getCutscene()
+
+	return cs ~= nil and (sw.cosmeticFire == cs or bullet.coopCosmetic == cs)
+end
+
+for _, class in ipairs({ actor, actor.registeredByID and actor.registeredByID.goon }) do
+	local orig = type(class) == "table" and rawget(class, "onHitBullet")
+
+	if orig then
+		class.onHitBullet = function(self, bullet, ...)
+			if type(bullet) == "table" and cosmetic(bullet) then
+				return nil -- the bullet goes inactive here, nothing else happens
+			end
+
+			return orig(self, bullet, ...)
+		end
+	end
+end
+
+-- Assignment, a pure function. kills = { {...}, ... } in order; shooters = { { rank = n, ... }, ... };
+-- clear(shooter, kill) -> a clear line. Each kill goes to the shooter with a clear line that has fired the fewest so
+-- far, ties to the lower rank (host 0 first); nobody with a line: the lead (rank 0). Returns { rank per kill }.
+function sw.assignShots(kills, shooters, clear)
+	local count, plan = {}, {}
+
+	for i, k in ipairs(kills) do
+		local best, bestN
+
+		for _, s in ipairs(shooters) do
+			local n = count[s.rank] or 0
+
+			if clear(s, k) and (not best or n < bestN or (n == bestN and s.rank < best.rank)) then
+				best, bestN = s, n
+			end
+		end
+
+		plan[i] = best and best.rank or 0
+		count[plan[i]] = (count[plan[i]] or 0) + 1
+	end
+
+	return plan
+end
+
+do -- self-test (no Lua interpreter on the dev machine: runs at mod load, a failure is a boot error)
+	local function run(nk, ranks, blocked)
+		local kills, shooters = {}, {}
+
+		for i = 1, nk do
+			kills[i] = { i = i }
+		end
+
+		for _, r in ipairs(ranks) do
+			shooters[#shooters + 1] = { rank = r }
+		end
+
+		return table.concat(sw.assignShots(kills, shooters, function(s, k)
+			return not (blocked or {})[s.rank .. ":" .. k.i]
+		end), ",")
+	end
+
+	assert(run(3, { 0, 1 }) == "0,1,0", "2 players, 3 open kills alternate")
+	assert(run(3, { 1, 0, 2 }) == "0,1,2", "3 players: one each, host first")
+	assert(run(3, { 0, 1 }, { ["1:2"] = true }) == "0,0,1", "a blocked line skips that player")
+	assert(run(2, { 0, 1, 2, 3 }, { ["0:1"] = true, ["0:2"] = true }) == "1,2", "4 players, host walled off")
+	assert(run(1, { 0, 1 }, { ["0:1"] = true, ["1:1"] = true }) == "0", "nobody in sight: the lead")
+	assert(run(4, { 0, 1, 2 }, { ["2:1"] = true, ["2:2"] = true, ["2:3"] = true, ["2:4"] = true }) == "0,1,0,1", "one never in sight")
+end
+
+local shotLists = setmetatable({}, { __mode = "k" }) -- cutscene object -> { { action, target }, ... }
+
+-- At the scene's first part, while every action is still there: its player shots in order with their targets.
+-- map10 kill_targets: ncguy_u_2, ncguy_u_1, ncguy_u_3.
+local function readShots(cs)
+	if shotLists[cs] or not cs.parts then
+		return
+	end
+
+	local list, face = {}, nil
+
+	for _, part in ipairs(cs.parts) do
+		for _, a in ipairs(part.actions) do
+			if a.player and a.id == "face_actor" and not a.facePlayer then
+				face = a.faceTarget
+			elseif a.player and a.id == "fire_weapon" then
+				list[#list + 1] = { action = a, target = a.shotTarget or face }
+				a.coopShot = #list
+			end
+		end
+	end
+
+	shotLists[cs] = list
+
+	if session.isHost() then
+		sw.shotPlans[cs.configID] = nil -- a replay of the scene plans afresh (a joiner keeps what the host sends)
+	end
+end
+
+local function byRank(r)
+	for _, p in ipairs(P.api.all()) do
+		if rank(p) == r then
+			return p
+		end
+	end
+end
+
+local function planHere(cs)
+	local kills, shooters = {}, {}
+
+	for i, k in ipairs(shotLists[cs] or {}) do
+		kills[i] = { i = i, o = k.target and game.getObjectByID(k.target) }
+	end
+
+	for _, p in ipairs(P.api.all()) do
+		if not p.dead then
+			shooters[#shooters + 1] = { rank = rank(p), p = p }
+		end
+	end
+
+	return sw.assignShots(kills, shooters, function(s, k)
+		return k.o ~= nil and own.clearLine(s.p, k.o)
+	end)
+end
+
+session.on("csplan", function(msg)
+	if isClient() and type(msg.id) == "string" and type(msg.plan) == "table" then
+		sw.shotPlans[msg.id] = msg.plan
+		COOP.log.info("cutscene " .. msg.id .. ": shot plan from the host: " .. table.concat(msg.plan, ","))
+	end
+end)
+
+local function aimAt(p, o)
+	local ox, oy = o:getPos()
+	local ang = math.atan2(oy - p.y, ox - p.x)
+
+	-- As face_actor with "snap": look angle (the shot's angle), target angle and the body turn at once.
+	p:setLookAngle(math.deg(ang))
+	p:setTargetViewAngle(ang)
+	p:setAngleRotation(math.deg(ang))
+end
+
+-- fn fires; the bullets it makes are marked cosmetic for the rest of their flight (at creation, below).
+local function cosmeticFire(cs, fn, ...)
+	sw.cosmeticFire = cs
+
+	local r = { pcall(fn, ...) }
+
+	sw.cosmeticFire = nil
+
+	if not r[1] then
+		error(r[2], 0)
+	end
+
+	return unpack(r, 2)
+end
+
+-- Bullets are pooled (weapon._createBullet: bulletBuffer:retrieve()): a flag set on a bullet after it flew stayed on it,
+-- and the old tagging (bullets added to game.activeBullets during the call) could catch the wrong one. Every bullet
+-- gets its flags as it is made: cosmetic (nil for a real one) and, for the host's real scripted shot, which shot it
+-- is (sw.realShot) so its hit is logged.
+sw.realShot = nil
+
+do
+	local base = weapons.registeredByID and weapons.registeredByID.base_weapon
+	local orig = base and base._createBullet
+
+	if orig then
+		base._createBullet = function(self, ...)
+			local b = orig(self, ...)
+
+			if type(b) == "table" then
+				b.coopCosmetic, b.coopReal = sw.cosmeticFire, sw.realShot
+			end
+
+			return b
+		end
+	else
+		COOP.log.error("base_weapon._createBullet not found; cosmetic bullets may be mis-flagged")
+	end
+
+	local bullet = G.objects.registeredByID.bullet
+	local origHit = bullet and bullet.onHitSurface
+
+	if origHit then
+		bullet.onHitSurface = function(self, fixture, ...)
+			local real = self.coopReal
+
+			if real then
+				self.coopReal = nil
+
+				local u = fixture and fixture:getUserData()
+
+				COOP.log.info(string.format("cutscene: real shot %d at %s hit %s (cosmetic flag %s)", real.shot, tostring(real.target),
+					u and tostring(u.getID and u:getID() or u.class) or "a wall", tostring(cosmetic(self))))
+			end
+
+			return origHit(self, fixture, ...)
+		end
+	end
+end
+
+local tempGuns = {} -- { p, w }: cutscene guns handed to copies, taken back when the scene is over
+
+-- Pose hold: from the first part of a scene where the lead moves until this screen's scene is over, a copy that a
+-- scene step turned (facing below, its planned shot) keeps that angle instead of its streamed look; a copy no step
+-- turned yet follows its owner as before (it faces where it walks). The gun is not held: the stream carries it.
+sw.poseHold = false
+local holdLook = {} -- network ID -> radians
+
+function sw.poseLook(n)
+	return sw.poseHold and holdLook[n] or nil
+end
+
+local function turnCopy(p, ang)
+	local n = P.api.netId(p)
+
+	if n then
+		holdLook[n] = ang
+	end
+end
+
+local shotsDone = setmetatable({}, { __mode = "k" }) -- cutscene object -> shots fired so far
+
+local function releasePose()
+	sw.poseHold = false
+	holdLook = {}
+end
+
+local function tickPoseHold()
+	if sw.poseHold and not cutscene.state:getCutscene() then
+		releasePose()
+	end
+end
+
+-- p fires one cosmetic shot at o (this screen's own player directly, a copy from a context swap: recoil, HUD and
+-- skill gains stay off this screen, coop/camera.lua).
+local function cosmeticShot(p, o, cs, quiet)
+	if not p or p.dead then
+		return
+	end
+
+	local function go()
+		local w = p:getWeapon()
+
+		if not (w and w.fire) then
+			w = weapons:instantiate("cutscene_mk23")
+			p:addWeapon(w, false, true)
+			tempGuns[#tempGuns + 1] = { p, w }
+			w = p:getWeapon() or w
+		end
+
+		local mag, spread, real, noise = w.mag, w.spread, w.realSpread, w.noiseRadius
+
+		if o then
+			aimAt(p, o)
+
+			if p ~= P[1] then
+				local ox, oy = o:getPos()
+
+				turnCopy(p, math.atan2(oy - p.y, ox - p.x)) -- the stream would swing it back to its owner's last look
+			end
+		end
+
+		w.mag = math.max(mag or 0, 1) -- an empty gun would click instead of flash
+		w.spread, w.realSpread = 0, 0
+
+		if quiet then
+			w.noiseRadius = 0
+		end
+
+		cosmeticFire(cs, w.fire, w)
+
+		w.mag, w.spread, w.realSpread, w.noiseRadius = mag, spread, real, noise
+	end
+
+	if p == P[1] then
+		COOP.log.guard("cutscene shot", go)
+	else
+		context.run(p, CONTROLLER, go)
+	end
+end
+
+events:addFunctionReceiver({}, function()
+	for _, t in ipairs(tempGuns) do
+		COOP.log.guard("cutscene gun back", function()
+			if t[1]:isValid() then
+				t[1]:removeWeapon(t[2], false)
+			end
+
+			t[2]:remove()
+		end)
+	end
+
+	tempGuns = {}
+end, cutscene.EVENTS.CLEANUP_DONE)
+
+local pendingShots = {} -- joiner: shots waiting for the host's plan
+local pendingKills = {} -- host: scripted targets to check after their shot
+sw.KILL_GRACE = 0.5
+
+-- The i-th shot of the scene on this screen, by its assigned player.
+local function playShot(a, cs, origFireStart)
+	local list = shotLists[cs] or {}
+	local i = a.coopShot or 0
+	local plan = sw.shotPlans[cs.configID]
+
+	if not plan then
+		plan = planHere(cs)
+		sw.shotPlans[cs.configID] = plan
+
+		if session.isHost() then
+			session.send({ t = "csplan", id = cs.configID, plan = plan }, true)
+			COOP.log.info("cutscene " .. tostring(cs.configID) .. ": shot plan sent: " .. table.concat(plan, ","))
+		else
+			COOP.log.info("cutscene " .. tostring(cs.configID) .. ": no plan from the host in time, planned here: " .. table.concat(plan, ","))
+		end
+	end
+
+	shotsDone[cs] = math.max(shotsDone[cs] or 0, i)
+
+	local r = plan[i] or 0
+	local id = list[i] and list[i].target
+	local o = id and game.getObjectByID(id)
+	local shooter = byRank(r) or P[1]
+
+	local held = {}
+
+	for _, p in ipairs(P.api.all()) do
+		held[#held + 1] = "P" .. tostring(P.api.netId(p)) .. "=" .. tostring(p.weapon and p.weapon:getID() or "none")
+	end
+
+	COOP.log.info(string.format("cutscene %s: shot %d of %d at %s by P%s (holding: %s)", tostring(cs.configID), i, #list,
+		tostring(id), tostring(P.api.netId(shooter)), table.concat(held, " ")))
+
+	if session.isHost() and r == 0 then
+		if o then
+			aimAt(P[1], o)
+
+			local ox, oy = o:getPos()
+
+			COOP.log.info(string.format("cutscene: real shot %d: aim %.1f deg, target at %.1f deg", i, P[1]:getShootAngle(),
+				math.deg(math.atan2(oy - P[1].y, ox - P[1].x))))
+		end
+
+		sw.realShot = { shot = i, target = id }
+		COOP.log.guard("cutscene real shot", origFireStart, a) -- the scene's own shot
+		sw.realShot = nil
+	else
+		a:setupActor()
+		a:addRevertableActor() -- what fire_weapon.start does before it fires
+
+		cosmeticShot(shooter, o, cs, a.quiet)
+	end
+
+	-- The kill is the script's, whoever fired: a real shot can miss (run 12: ncguy_u_3 lived on both screens). Only an
+	-- NPC the scene names as this shot's target (shotTarget: the one fire_weapon.skip kills) and only after KILL_GRACE,
+	-- so a bullet on its way lands first and an NPC the scene spares is never touched. A teammate's cosmetic shot
+	-- can't kill: its target is killed now (same rule: named target only).
+	if session.isHost() and o and a.shotTarget == id then
+		pendingKills[#pendingKills + 1] = { o = o, at = love.timer.getTime() + (r == 0 and sw.KILL_GRACE or 0) }
+	end
+end
+
+local function tickPendingKills()
+	local now = love.timer.getTime()
+
+	for n = #pendingKills, 1, -1 do
+		local k = pendingKills[n]
+
+		if now >= k.at then
+			table.remove(pendingKills, n)
+
+			if k.o:isValid() and not k.o.dead then
+				COOP.log.info("cutscene: " .. tostring(k.o:getID()) .. " still stands after its scripted shot, killed as the skip does")
+				COOP.log.guard("cutscene kill", function()
+					k.o:takeDamage(999, actor.DAMAGE_TYPE.BULLET, P[1], P[1]:getWeapon())
+					game.worldObject:doIndividualDeathCheck(k.o)
+				end)
+			end
+		end
+	end
+end
+
+local function tickPendingShots()
+	local now = love.timer.getTime()
+
+	for n = #pendingShots, 1, -1 do
+		local s = pendingShots[n]
+
+		if cutscene.state:getCutscene() ~= s.cs then
+			table.remove(pendingShots, n)
+		elseif sw.shotPlans[s.cs.configID] or now - s.at > sw.PLAN_WAIT then
+			table.remove(pendingShots, n)
+			COOP.log.guard("cutscene shot", playShot, s.a, s.cs)
+		end
+	end
+end
+
+local origTickMoves = sw.tickCutsceneMoves
+
+function sw.tickCutsceneMoves(dt)
+	origTickMoves(dt)
+	tickPendingShots()
+	tickPendingKills()
+	tickPoseHold()
+end
+
+if G.cutscenePart and G.cutscenePart.start then
+	local origStart = G.cutscenePart.start
+
+	G.cutscenePart.start = function(part, ...)
+		local cs = part.cutscene
+
+		if cs and cs.parts and part == cs.parts[1] then
+			COOP.log.guard("cutscene shots", readShots, cs)
+
+			if not sw.trace or love.timer.getTime() >= chainUntil then -- a chained scene (kill_targets) keeps the trace
+				sw.trace = { n = 0, maxStep = 0, walls = 0, t = 0 }
+			end
+
+			if online() and sw.cutsceneMoves(cs) then
+				sw.poseHold = true
+			end
+		end
+
+		return origStart(part, ...)
+	end
+end
+
+do
+	local fireAction = G.cutscenePart and G.cutscenePart.registeredActionsByID.fire_weapon
+
+	if fireAction then
+		local origFireStart = fireAction.start
+
+		fireAction.start = function(a, ...)
+			local cs = a.part and a.part:getCutscene()
+
+			if not (online() and a.player and game.playerActor and cs and a.coopShot and sw.cutsceneMoves(cs)) then
+				return origFireStart(a, ...)
+			end
+
+			if isClient() and not sw.shotPlans[cs.configID] then
+				a:setupActor()
+				a:addRevertableActor()
+				pendingShots[#pendingShots + 1] = { a = a, cs = cs, at = love.timer.getTime() }
+
+				return
+			end
+
+			return playShot(a, cs, origFireStart)
+		end
+	else
+		COOP.log.error("cutscene fire_weapon action not found; shot plan off")
+	end
+end
+
+-- Facing (Tim, runs 8-10): a scene's face steps turn game.playerActor only. A teammate copy turns too, at the same
+-- step: to the NPC of its next planned shot (the shot plan), else to the NPC the lead turns to; and keeps that angle
+-- (pose hold above) instead of its streamed look until the scene ends. Its gun needs nothing here: the stream's "wep"
+-- carries the owner's real one, a cutscene-only gun included (sync_players makes it). Same scenes as placement and
+-- the shot plan (the lead moves, or the chain of such a scene).
+do
+	local actions = G.cutscenePart and G.cutscenePart.registeredActionsByID or {}
+
+	local MIRROR = {
+		-- A copy turns to its next planned shot's NPC (the shot plan), else to the NPC the lead turns to.
+		face_actor = function(a, p)
+			if a.facePlayer then
+				return
+			end
+
+			local cs = a.part:getCutscene()
+			local plan, list, r = sw.shotPlans[cs.configID], shotLists[cs] or {}, rank(p)
+			local o = a.target
+
+			for i = (shotsDone[cs] or 0) + 1, #list do
+				if plan and plan[i] == r then
+					o = game.getObjectByID(list[i].target) or o
+
+					break
+				end
+			end
+
+			if o then
+				aimAt(p, o)
+
+				local ox, oy = o:getPos()
+
+				turnCopy(p, math.atan2(oy - p.y, ox - p.x))
+			end
+		end,
+		set_look_angle = function(a, p)
+			p:setTargetViewAngle(math.rad(a.lookAng))
+			turnCopy(p, math.rad(a.lookAng))
+		end,
+	}
+
+	for id, mirror in pairs(MIRROR) do
+		local class = actions[id]
+		local orig = class and class.start
+
+		if orig then
+			class.start = function(a, ...)
+				local r = { orig(a, ...) }
+				local cs = a.part and a.part:getCutscene()
+				if a.player and online() and cs and sw.cutsceneMoves(cs) then
+					for _, p in ipairs(P.api.others()) do
+						if P.api.isCoopPlayer(p) and not p.dead then
+							context.run(p, CONTROLLER, mirror, a, p)
+						end
+					end
+				end
+
+				return unpack(r)
+			end
+		else
+			COOP.log.error("cutscene " .. id .. " not found; teammates don't turn with it")
 		end
 	end
 end
@@ -2306,6 +3624,8 @@ events:addFunctionReceiver({}, function()
 	sw.localCs, sw.remoteCs, sw.remoteLoad, sw.localCsId = nil, false, false, nil
 	sw.joinerCs, sw.sentCs = {}, nil
 	sw.status, sw.hostList = nil, nil
+	sw.gatedCs, sw.gateText = nil, nil
+	sw.shotPlans = {}
 
 	-- The wait can start inside the load (the new player exists, the host still lists us as loading): without
 	-- this release that player never got its input back.
@@ -2534,6 +3854,7 @@ function sw.tick(dt)
 		sw.localCs, sw.remoteCs, sw.remoteLoad = false, false, false
 		sw.joinerCs, sw.sentCs = {}, nil
 		setFrozen(false)
+		sw.releaseGate() -- the session ended under a gated scene: the host still gets its story
 
 		-- The other player left while we waited for them: let go.
 		if sw.waiting then
@@ -2552,6 +3873,8 @@ function sw.tick(dt)
 	end
 
 	paceCutscenes()
+	sw.tickGate()
+	sw.tickCutsceneMoves(dt)
 
 	sw.timer = sw.timer - dt
 	sw.fullTimer = sw.fullTimer - dt

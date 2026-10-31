@@ -137,6 +137,14 @@ EXPORT uint64_t SteamAPI_ISteamMatchmaking_CreateLobby(void *self, int type, int
 	return pushResult(513, &r, sizeof r);
 }
 
+EXPORT bool SteamAPI_ISteamMatchmaking_SetLobbyMemberLimit(void *self, uint64_t id, int max) {
+	if (!owned.id || id != owned.id) return false;
+	owned.max = max;
+	writeOwned();
+	mlog("lobby member limit %d", max);
+	return true;
+}
+
 EXPORT bool SteamAPI_ISteamMatchmaking_SetLobbyData(void *self, uint64_t id, const char *k, const char *v) {
 	if (!owned.id || id != owned.id || strchr(k, '\t') || strchr(v, '\n')) return false;
 	int i = 0;

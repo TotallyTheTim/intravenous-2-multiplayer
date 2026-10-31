@@ -88,6 +88,30 @@ local RELAY = {
 -- Relayed without delivery guarantee (streams that are re-sent anyway).
 local UNRELIABLE = { vreq = true, vack = true, ps = true, rev = true, npcs = true, doors = true, cams = true, boxes = true, thrp = true, fire = true }
 
+-- A joiner's ps reaches another joiner at full rate while they are within PS_NEAR units of each other (both
+-- positions: the host's copy of everyone's latest ps). Farther apart, i.e. nothing of that teammate on screen (the
+-- off-screen pointer and the puppet keep moving on 1 packet in PS_FAR_NTH), so the host's biggest stream (ps = 2/3
+-- of its upload at 8 players, 2026-10-31) shrinks when the team spreads out. The host itself hears everyone at full rate.
+session.PS_NEAR = 1500
+session.PS_FAR_NTH = 3
+local psFar = {} -- from * 100 + to -> that pair's ps count while far
+
+local function relayPs(msg, to)
+	local sp = COOP.net.players
+	local s = sp and sp.states and sp.states[to]
+
+	if not (s and s.x and s.y and msg.x and msg.y) or (msg.x - s.x) ^ 2 + (msg.y - s.y) ^ 2 < session.PS_NEAR ^ 2 then
+		return true
+	end
+
+	local k = msg.n * 100 + to
+	local c = (psFar[k] or 0) + 1
+
+	psFar[k] = c
+
+	return c % session.PS_FAR_NTH == 0
+end
+
 -- A display name as valid UTF-8 of at most maxBytes: cut at a character boundary, broken sequences dropped. A name cut
 -- by bytes ("da, я подходж" + half a "и") is invalid UTF-8, and LÖVE's text drawing then errors every frame.
 function session.cleanName(s, maxBytes)
@@ -294,6 +318,18 @@ end
 -- to: a network ID, or nil for everyone (host: every joined player; joiner: the host).
 -- bulk: a big one-off transfer on its own channel (transport.send); only the world snapshot uses it.
 -- channel: a transport channel of its own (chat).
+-- transport.send plus upload bookkeeping: session.tx[type] = bytes sent since the heartbeat last read it (log.lua).
+local function tx(msg, reliable, to, bulk, channel)
+	local bytes = transport.send(msg, reliable, to, bulk, channel)
+
+	if bytes then
+		session.tx = session.tx or {}
+		session.tx[msg.t] = (session.tx[msg.t] or 0) + bytes
+	end
+
+	return bytes
+end
+
 function session.send(msg, reliable, to, bulk, channel)
 	msg.n = msg.n or session.myId()
 
@@ -301,21 +337,21 @@ function session.send(msg, reliable, to, bulk, channel)
 		if to then
 			local e = session.roster[to]
 
-			return e and e.key and transport.send(msg, reliable, e.key, bulk, channel) or false
+			return e and e.key and tx(msg, reliable, e.key, bulk, channel) or false
 		end
 
 		local sent = false
 
 		for n, e in pairs(session.roster) do
 			if e.key then
-				sent = transport.send(msg, reliable, e.key, bulk, channel) or sent
+				sent = tx(msg, reliable, e.key, bulk, channel) or sent
 			end
 		end
 
 		return sent
 	end
 
-	return transport.send(msg, reliable, nil, bulk, channel)
+	return tx(msg, reliable, nil, bulk, channel)
 end
 
 -- kind: "steam" (friends over Steam P2P) or "enet" (address; localhost testing / LAN).
@@ -821,8 +857,8 @@ local function onMessage(msg, key)
 
 		if RELAY[msg.t] then
 			for other, e in pairs(session.roster) do
-				if other ~= n and e.key then
-					transport.send(msg, not UNRELIABLE[msg.t], e.key)
+				if other ~= n and e.key and (msg.t ~= "ps" or relayPs(msg, other)) then
+					tx(msg, not UNRELIABLE[msg.t], e.key)
 				end
 			end
 		end

@@ -8,7 +8,7 @@
 -- where they actually were a short moment ago. A miss on that check still hurts, at CHIP of the damage.
 -- Outlines stay off for the match. The off-screen line shows for 1 second out of every 6.
 
-local VERSION = "0.1.35"
+local VERSION = "0.1.37"
 local native = mapEditor:getMapConfigFileData("boot.lua")
 local G = native and native.G
 
@@ -241,6 +241,12 @@ local RU = {
 	["Maps:"] = "Карты:",
 	["Fog of War: on"] = "Туман войны: вкл",
 	["Fog of War: off"] = "Туман войны: выкл",
+	["Ricochet party: on"] = "Рикошеты: вкл",
+	["Ricochet party: off"] = "Рикошеты: выкл",
+	["Health:"] = "Здоровье:",
+	["Normal"] = "Обычное",
+	["Double"] = "Двойное",
+	["Triple"] = "Тройное",
 	["Back"] = "Назад",
 	["down"] = "ранен",
 	["Mode:"] = "Режим:",
@@ -1096,21 +1102,71 @@ function pvp.captureSpots()
 	return spots
 end
 
--- Host only. One list sent to everyone, so each machine puts the same player on the same spot.
-function pvp.assign(spots, ids)
-	local ordered = spots.ordered and #spots <= 4
-	local sees
+-- Standing room at (x, y) with a clear line from `base` (the spot a second player shares): true/false, nil without a
+-- physics world (menu, self-test).
+function pvp.spotFree(x, y, base)
+	local c = coop()
+	local ph = c and c.players[1] and c.players[1].physics
 
-	if not ordered then
-		sees = function(a, b)
-			local ok, blocked = pcall(pvp.wallBetween, a.x, a.y, b.x, b.y)
+	if not ph then
+		return nil
+	end
 
-			if not ok then
-				return true
+	local ok, r = pcall(function()
+		return roomAt(ph, x, y) and not rayBlocked(ph, base.x, base.y, x, y)
+	end)
+
+	return ok and r or nil
+end
+
+-- A second player's point at `base`: SHARE_OFFSET off it (then 2x, 3x) round 8 angles seeded by `round`, the first
+-- with room to stand and a line from the spot (free), out of sight of the points other spots' players got (sees);
+-- else the first free one; else the plain offset (the old behaviour: a wall or an enemy in view).
+local function shareSpot(base, round, others, free, sees)
+	local best
+
+	for d = 1, 3 do
+		for j = 0, 7 do
+			local a = round * 2.4 + j * math.pi / 4
+			local p = { x = base.x + math.cos(a) * SHARE_OFFSET * d, y = base.y + math.sin(a) * SHARE_OFFSET * d }
+
+			if free(p.x, p.y, base) ~= false then
+				local hidden = true
+
+				for _, o in ipairs(others) do
+					if sees(p, o) then
+						hidden = false
+
+						break
+					end
+				end
+
+				if hidden then
+					return p
+				end
+
+				best = best or p
 			end
-
-			return not blocked
 		end
+	end
+
+	return best or { x = base.x + math.cos(round * 2.4) * SHARE_OFFSET, y = base.y + math.sin(round * 2.4) * SHARE_OFFSET }
+end
+
+-- Host only. One list sent to everyone, so each machine puts the same player on the same spot.
+-- free / sees: pvp.spotFree and "no wall between" unless given (the self-test below).
+function pvp.assign(spots, ids, free, sees)
+	local ordered = spots.ordered and #spots <= 4
+
+	free = free or pvp.spotFree
+	sees = sees or function(a, b)
+		local ok, blocked = pcall(pvp.wallBetween, a.x, a.y, b.x, b.y)
+
+		if not ok then
+			return true
+		end
+
+		return not blocked
 	end
 
 	local idx = ordered and {} or pvp.pick(spots, #ids, sees, math.random)
@@ -1170,20 +1226,36 @@ function pvp.assign(spots, ids)
 	end
 
 	local asg = {}
+	local placed = {} -- shared points so far { x, y, b = spot index }: the next ones stay out of their sight
 
 	pvp.lastSpawn = {}
 
 	for i, n in ipairs(ids) do
-		local s = spots[idx[order[i]]]
+		local b = idx[order[i]]
+		local s = spots[b]
 
-		-- More players than spots: double up on the drawn spots in turn, SHARE_OFFSET apart (ponytail: can land in a
-		-- wall or in sight of the spot's owner; maps with fewer spots than players are the ceiling here).
+		-- More players than spots: double up on the drawn spots in turn, next to them (shareSpot).
 		if not s and #idx > 0 then
 			local k = order[i] - 1
-			local base = spots[idx[k % #idx + 1]]
-			local a = math.floor(k / #idx) * 2.4
+			local others = {}
 
-			s = { x = base.x + math.cos(a) * SHARE_OFFSET, y = base.y + math.sin(a) * SHARE_OFFSET }
+			b = idx[k % #idx + 1]
+
+			-- Every other spot in use, and the shared points already placed at them.
+			for _, j in ipairs(idx) do
+				if j ~= b then
+					others[#others + 1] = spots[j]
+				end
+			end
+
+			for _, p in ipairs(placed) do
+				if p.b ~= b then
+					others[#others + 1] = p
+				end
+			end
+
+			s = shareSpot(spots[b], math.floor(k / #idx), others, free, sees)
+			placed[#placed + 1] = { x = s.x, y = s.y, b = b }
 		elseif not s and spots[1] then
 			local a = (i - 1) / math.max(1, #ids) * math.pi * 2
 
@@ -1221,6 +1293,40 @@ do
 		assert(not seen[key])
 		seen[key] = true
 	end
+
+	-- Shared points avoid walls: with everything west of a spot blocked, nobody lands west of their spot.
+	local three = { { x = 100, y = 100 }, { x = 1000, y = 100 }, { x = 100, y = 1000 }, ordered = true }
+	local walled = pvp.assign(three, { 1, 2, 3, 4, 5, 6, 7, 8 }, function(x, y, base)
+		return x >= base.x
+	end)
+
+	for _, s in ipairs(walled) do
+		local nearest = math.huge
+
+		for _, b in ipairs(three) do
+			nearest = math.min(nearest, math.abs(b.x - s.x) + math.abs(b.y - s.y))
+		end
+
+		assert(nearest <= 3 * SHARE_OFFSET * 1.5 and (s.x >= 100 - 0.01) and (s.x < 900 or s.x >= 1000 - 0.01))
+	end
+
+	-- And sight: points on the spots' row (y < 150) see each other, so the third player leaves the row.
+	local row = pvp.assign({ { x = 100, y = 100 }, { x = 1000, y = 100 }, ordered = true }, { 1, 2, 3 }, function()
+		return true
+	end, function(a, b)
+		return a.y < 150 and b.y < 150
+	end)
+
+	local off = 0
+
+	for _, s in ipairs(row) do
+		if s.y > 100.5 then
+			off = off + 1
+			assert(s.y >= 150, s.y)
+		end
+	end
+
+	assert(#row == 3 and off == 1)
 
 	pvp.lastSpawn = nil
 end
@@ -1540,7 +1646,11 @@ function pvp.dialog(title, actions)
 	local okF, font = pcall(fonts.get, "pixellari22")
 
 	for _, a in ipairs(okF and font and actions or {}) do
-		if a[1] then
+		if type(a[1]) == "table" then
+			for _, r in ipairs(a[1]) do
+				width = math.max(width, (math.ceil(_US(font:getWidth(T(r[1])))) + 20) * #a[1] + 10)
+			end
+		elseif a[1] then
 			width = math.max(width, math.ceil(_US(font:getWidth(T(a[1])))) + 30)
 		end
 	end
@@ -1559,6 +1669,19 @@ function pvp.dialog(title, actions)
 	for _, a in ipairs(actions) do
 		if not a[1] then
 			y, h = y + _S(12), h + 12
+		elseif type(a[1]) == "table" then
+			local n = #a[1]
+			local bw = math.floor((width - 10 - 5 * (n - 1)) / n)
+
+			for i, r in ipairs(a[1]) do
+				local b = gui.create("CoopActionButton", frame)
+
+				b:setPos(_S(5 + (i - 1) * (bw + 5)), y)
+				b:setSize(bw, 30)
+				b:setFont("pixellari22")
+				b:setText(T(r[1]))
+				b.coopAction = r[2]
+			end
 		elseif a[2] then
 			local b = gui.create("CoopActionButton", frame)
 
@@ -1667,10 +1790,12 @@ function pvp.start(id)
 	pvp.wipePurse()
 	pvp.savePurse()
 	pvp.fog = pvp.opts.fog
+	pvp.ric = pvp.opts.ric
+	pvp.hp = pvp.opts.hp
 	pvp.mode = pvp.opts.mode
 	pvp.gfRound = 1
 	pvp.kit = pvp.mode == "gunfight" and pvp.rollAmmo(pvp.rollKit(math.random, pvp.kitPool())) or nil
-	c.net.session.send({ t = "prst", fog = pvp.fog, mode = pvp.mode, kit = pvp.kit }, true)
+	c.net.session.send({ t = "prst", fog = pvp.fog, ric = pvp.ric, hp = pvp.hp, mode = pvp.mode, kit = pvp.kit }, true)
 	pvp.pushRules()
 
 	local ls = G.loadingScreen
@@ -1750,7 +1875,7 @@ end
 
 function pvp.endMatch()
 	-- The next load (campaign) drops the fog again; see initBaseSystems in install().
-	pvp.fog = nil
+	pvp.fog, pvp.ric, pvp.hp = nil, nil, nil
 	pvp.mode, pvp.kit, pvp.kitSig, pvp.kitShown = nil, nil, nil, nil
 
 	if not (pvp.match or pvp.asg or pvp.arm) then
@@ -3958,6 +4083,30 @@ function pvp.drawFlag()
 			g.line(sx, sy, sx, sy - 40 * k)
 			g.setColorRaw(cr, cg, cb, 1)
 			g.polygon("fill", sx, sy - 40 * k, sx + 22 * k, sy - 33 * k, sx, sy - 26 * k)
+
+			-- Off screen: a small flag pinned to the screen edge in the flag's direction (from the screen centre).
+			local m = 40 * k
+
+			if sx < m or sx > sw - m or sy < m or sy > sh - m then
+				local cx, cy = sw / 2, sh / 2
+				local dx, dy = sx - cx, sy - cy
+				local f2 = math.min((cx - m) / math.max(math.abs(dx), 1e-6), (cy - m) / math.max(math.abs(dy), 1e-6))
+				local ex, ey = cx + dx * f2, cy + dy * f2
+				local a = math.atan2(dy, dx)
+				local ca, sa = math.cos(a), math.sin(a)
+				local ik = k
+
+				g.setColorRaw(0, 0, 0, 0.6)
+				g.circle("fill", ex, ey + 4 * ik, 20 * ik, 24)
+				g.setColorRaw(cr, cg, cb, 1)
+				g.polygon("fill", ex + ca * 28 * ik, ey + sa * 28 * ik, ex + ca * 18 * ik - sa * 7 * ik,
+					ey + sa * 18 * ik + ca * 7 * ik, ex + ca * 18 * ik + sa * 7 * ik, ey + sa * 18 * ik - ca * 7 * ik)
+				g.setLineWidth(math.max(1, ik * 2))
+				g.setColorRaw(0.9, 0.9, 0.9, 1)
+				g.line(ex - 4 * ik, ey + 16 * ik, ex - 4 * ik, ey - 12 * ik)
+				g.setColorRaw(cr, cg, cb, 1)
+				g.polygon("fill", ex - 4 * ik, ey - 12 * ik, ex + 12 * ik, ey - 7 * ik, ex - 4 * ik, ey - 2 * ik)
+			end
 		end
 
 		g.pop()
@@ -4547,8 +4696,32 @@ function pvp.open()
 	pvp.mapsScreen()
 end
 
--- Host options for the next match, sent with "prst". Off by default; not saved.
-pvp.opts = { fog = false, mode = "classic" }
+-- Host options for the next match, sent with "prst". Saved in pvp_options.txt (one "key value" per line).
+-- hp: health multiplier (1-3).
+pvp.opts = { fog = false, mode = "classic", ric = false, hp = 1 }
+
+function pvp.loadOptions()
+	local ok, data = pcall(G.love.filesystem.read, "pvp_options.txt")
+
+	for k, v in tostring(ok and data or ""):gmatch("(%a+) (%S+)") do
+		if k == "fog" or k == "ric" then
+			pvp.opts[k] = v == "1"
+		elseif k == "mode" and (v == "classic" or v == "gunfight") then
+			pvp.opts.mode = v
+		elseif k == "hp" and tonumber(v) then
+			pvp.opts.hp = math.max(1, math.min(3, math.floor(tonumber(v))))
+		end
+	end
+end
+
+function pvp.saveOptions()
+	local o = pvp.opts
+
+	pcall(G.love.filesystem.write, "pvp_options.txt", string.format("fog %d\nric %d\nmode %s\nhp %d\n",
+		o.fog and 1 or 0, o.ric and 1 or 0, o.mode, o.hp))
+end
+
+pvp.loadOptions()
 
 function pvp.openOptions()
 	-- Exactly one mode is selected: "> SHOWDOWN SELECTED <"; the other is its plain name.
@@ -4557,6 +4730,15 @@ function pvp.openOptions()
 
 		return { on and ("> " .. T(label:upper()) .. " " .. T("SELECTED") .. " <") or T(label), function()
 			pvp.opts.mode = id
+			pvp.saveOptions()
+			pvp.openOptions()
+		end }
+	end
+
+	local function hp(n, label)
+		return { pvp.opts.hp == n and ("> " .. T(label) .. " <") or label, function()
+			pvp.opts.hp = n
+			pvp.saveOptions()
 			pvp.openOptions()
 		end }
 	end
@@ -4564,8 +4746,16 @@ function pvp.openOptions()
 	pvp.dialog("PVP options", {
 		{ pvp.opts.fog and "Fog of War: on" or "Fog of War: off", function()
 			pvp.opts.fog = not pvp.opts.fog
+			pvp.saveOptions()
 			pvp.openOptions()
 		end },
+		{ pvp.opts.ric and "Ricochet party: on" or "Ricochet party: off", function()
+			pvp.opts.ric = not pvp.opts.ric
+			pvp.saveOptions()
+			pvp.openOptions()
+		end },
+		{ "Health:" },
+		{ { hp(1, "Normal"), hp(2, "Double"), hp(3, "Triple") } },
 		{ "Mode:" },
 		mode("classic", "Showdown"),
 		{ "Earn cash, buy better gear each round." },
@@ -4943,6 +5133,17 @@ local function install()
 			pvp.shot.w = pvp.weaponOf(attacker, src, damageType)
 		end
 
+		-- Health option: this player takes 1/hp of every hit (the bar keeps its normal max). Not a knife: its PVP
+		-- damage stays, so it hits relatively harder at double/triple health.
+		-- Nor the tazer mine's 200 lethal (onHitTaserMine): it is an instant kill at any health.
+		local knife = (hits and hits.applying and pvp.knifeHit and not mine)
+			or (type(mineSrc) == "table" and mineSrc.class == "throwing_knife")
+			or (damageType == actor.DAMAGE_TYPE.LETHAL and type(damage) == "number" and damage >= 200)
+
+		if pvp.match and self == c.players[1] and (pvp.hp or 1) > 1 and type(damage) == "number" and not knife then
+			damage = damage / pvp.hp
+		end
+
 		local before = self.health
 		local ret = { pcall(origDamage, self, damage, damageType, attacker, ...) }
 
@@ -5113,6 +5314,8 @@ local function install()
 
 		pvp.wipePurse()
 		pvp.fog = msg.fog and true or false
+		pvp.ric = msg.ric and true or false
+		pvp.hp = math.max(1, math.min(3, tonumber(msg.hp) or 1))
 		pvp.mode = msg.mode == "gunfight" and "gunfight" or "classic"
 		pvp.kit = type(msg.kit) == "table" and msg.kit or nil
 	end)
@@ -5190,7 +5393,7 @@ local function install()
 			-- Someone (re)joining mid-match only got pspawn at match start, so it played plain co-op on the PVP
 			-- map: no PVP rules, no damage. Only to that player; the others' board stays.
 			if pvp.match and pvp.asg and n then
-				c.net.session.send({ t = "pspawn", map = pvp.asgMap, spots = pvp.asg, fog = pvp.fog, mode = pvp.mode, kit = pvp.kit,
+				c.net.session.send({ t = "pspawn", map = pvp.asgMap, spots = pvp.asg, fog = pvp.fog, ric = pvp.ric, hp = pvp.hp, mode = pvp.mode, kit = pvp.kit,
 					flag = pvp.flag }, true, n)
 				pvp.pushRules()
 			end
@@ -5363,6 +5566,14 @@ local function install()
 
 		if msg.fog ~= nil then
 			pvp.fog = msg.fog and true or false
+		end
+
+		if msg.ric ~= nil then
+			pvp.ric = msg.ric and true or false
+		end
+
+		if tonumber(msg.hp) then
+			pvp.hp = math.max(1, math.min(3, tonumber(msg.hp)))
 		end
 
 		-- Only the host's pspawn to a (re)joiner carries these; round-start pspawns leave them alone.
@@ -5566,6 +5777,33 @@ local function install()
 			G.game.fogOfWar = want
 			pvp.fogSet = want or nil
 			c.log.guard("pvp fog shaders", G.render.setupActorShaders, G.render)
+		end
+
+		-- Ricochet party: the game's own mutator (bullets always bounce off walls), every screen.
+		local wall = G.walls and G.walls.defaultWallClass
+
+		if wall and (pvp.ric or pvp.ricSet) then
+			wall.ricochetAng = pvp.ric and math.rad(180) or wall._ricochetAng
+			pvp.ricSet = pvp.ric or nil
+		end
+	end
+
+	-- No cutscenes in a match. The trigger objects are stripped, but scripts, objectives and NPC events still call
+	-- start (all paths go through cutscene.state:start). Installed after co-op's hook, so the host refuses before
+	-- co-op revives everyone and sends the scene, and a joiner refuses a scene sent anyway.
+	local cst = G.cutscene and G.cutscene.state
+
+	if cst and cst.start then
+		local origCs = cst.start
+
+		cst.start = function(self, id, ...)
+			if pvp.match then
+				c.log.info("pvp: cutscene " .. tostring(id) .. " refused during a match")
+
+				return
+			end
+
+			return origCs(self, id, ...)
 		end
 	end
 

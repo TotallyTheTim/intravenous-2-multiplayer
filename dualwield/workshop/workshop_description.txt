@@ -1,0 +1,7 @@
+[h1]Akimbo | Dual Wield Pistols[/h1]
+
+Adds an Akimbo (Dual Wield) attachment to every pistol except the VP9. Modded pistols get it automatically too, but that may not work 100% correctly.
+
+To get it: pick a pistol in the loadout and buy the new [b]Dual Wield[/b] attachment.
+
+[i]AI disclosure: the code is mostly AI-generated. The animations are hand drawn and photomashed together to fit the game's own.[/i]

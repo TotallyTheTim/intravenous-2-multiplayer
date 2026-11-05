@@ -115,7 +115,8 @@ end
 log.TOASTS = 3
 COOP.toasts = {}
 
-function COOP.notify(text, seconds)
+-- color: optional { r, g, b } (0..1) for the text, e.g. the player it is about.
+function COOP.notify(text, seconds, color)
 	local t, untilTime = COOP.T(text), love.timer.getTime() + (seconds or 4)
 
 	log.info(text)
@@ -128,7 +129,7 @@ function COOP.notify(text, seconds)
 		end
 	end
 
-	table.insert(COOP.toasts, { text = t, untilTime = untilTime })
+	table.insert(COOP.toasts, { text = t, untilTime = untilTime, color = color })
 
 	while #COOP.toasts > log.TOASTS do
 		table.remove(COOP.toasts, 1)
@@ -413,6 +414,20 @@ function render.onFrameFinished(self, ...)
 		end
 	end)
 
+	-- Pings under the HUD (layout.flush below draws the HUD zones).
+	drawGuard("ping", function()
+		if COOP.ping then
+			local g = love.graphics
+
+			g.push("all")
+			g.origin()
+			g.setCanvas()
+			g.setShader()
+			COOP.ping.draw()
+			g.pop()
+		end
+	end)
+
 	if log.visible then
 		drawGuard("overlay", function()
 			local g = love.graphics
@@ -483,7 +498,7 @@ function render.onFrameFinished(self, ...)
 		local a = math.min(1, (o.untilTime - now) * 2) -- fades out over its last half second
 
 		layout.add("topright", layout.labelHeight(o.text, small), 20, function(x, y, w)
-			layout.label(o.text, x, y, w, small, "white", "right", a, "stripe")
+			layout.label(o.text, x, y, w, small, o.color or "white", "right", a, "stripe")
 		end)
 	end
 

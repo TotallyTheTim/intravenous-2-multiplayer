@@ -36,6 +36,11 @@ end
 function menu.close()
 	if menu.frame then
 		menu.frame.coopBack = nil -- replaced, not closed by the player
+
+		-- The panels rebuild themselves on every lobby change: keep the lists where the player scrolled them.
+		for key, sp in pairs(menu.frame.coopScroll or {}) do
+			COOP.menuUI.scrollAt[key] = sp:getScroll()
+		end
 	end
 
 	if menu.frame and menu.frame.kill then
@@ -43,37 +48,6 @@ function menu.close()
 	end
 
 	menu.frame = nil
-end
-
--- A dialog with one button per action: { label, fn } (fn nil = plain text row).
-function menu.dialog(title, actions)
-	menu.close()
-
-	local frame = gui.create("Frame")
-
-	frame:setAnimated(false)
-	frame:setAlphaTarget(1)
-	frame:setSize(320, 40 + 35 * #actions)
-	frame:setFont("pixellari24")
-	frame:setTitle(T(title))
-	frame:addDepth(1000)
-
-	local y = _S(35)
-
-	for _, a in ipairs(actions) do
-		local b = gui.create("CoopActionButton", frame)
-
-		b:setPos(_S(5), y)
-		b:setSize(frame.rawW - 10, 30)
-		b:setFont("pixellari22")
-		b:setText(T(a[1]))
-		b.coopAction = a[2]
-		y = y + b.h + _S(5)
-	end
-
-	frame:center()
-	frameController:push(frame)
-	menu.frame = frame
 end
 
 -- Settings: name, colour, max players. Saved as key=value lines in the save folder (%APPDATA%\intravenous2),
@@ -371,6 +345,9 @@ COOP.menuUI = menuUI
 menuUI.W = 480 -- panel width (unscaled)
 menuUI.COLORS = { GOLD = "#ffd34d", GREEN = "#7dff8a", RED = "#ff6b6b", GREY = "#9aa3a8", LINE = "#3a4448" }
 menuUI.rgb = rgb
+menuUI.scrollAt = {} -- ui.scroll key -> last scroll position
+menuUI.SCREEN_MARGIN = 20 -- units kept free above and below a window that would be taller than the screen
+menuUI.MIN_LIST = 70 -- a list shortened to fit the screen keeps at least two rows
 
 -- opts: { width, class (a Frame subclass) }.
 function menuUI.panel(title, opts)
@@ -380,6 +357,34 @@ function menuUI.panel(title, opts)
 	local W = opts.width or menuUI.W
 	local frame = gui.create(opts.class or "Frame")
 	local ui = { frame = frame, y = 35, W = W }
+	local lists = {} -- ui.scroll lists: { sp, top, h, key }
+
+	-- The d-pad scrolls the list under the mouse, else the first one with something to scroll (with two lists, the
+	-- lobby and its join requests, the last one built took it even when it fit).
+	local function dpad(dir)
+		local target
+
+		for _, l in ipairs(lists) do
+			local e = gui.elementHovered
+
+			while e and e ~= l.sp do
+				e = e.parent
+			end
+
+			if e then
+				target = l.sp
+				break
+			elseif not target and l.sp.canvas.rawH > l.sp.h then
+				target = l.sp
+			end
+		end
+
+		if target then
+			target:scroll(dir * target.jump)
+		end
+
+		return target ~= nil
+	end
 
 	frame:setAnimated(false)
 	frame:setAlphaTarget(1)
@@ -388,7 +393,7 @@ function menuUI.panel(title, opts)
 	frame:addDepth(1000)
 
 	function ui.label(text, x, hex, font)
-		local l = gui.create("Label", frame)
+		local l = gui.create("Label", ui.parent or frame)
 
 		l:setFont(font or "pixellari22")
 		l:setText(T(text))
@@ -438,7 +443,7 @@ function menuUI.panel(title, opts)
 
 	-- A plain colour box (Panel draws drawColor as is); inside a button it leaves the clicks to the button.
 	function ui.swatch(x, py, w, h, hex, parent)
-		local p = gui.create("Panel", parent or frame)
+		local p = gui.create("Panel", parent or ui.parent or frame)
 
 		p:setPos(_S(x), _S(py))
 		p:setSize(w, h)
@@ -450,7 +455,7 @@ function menuUI.panel(title, opts)
 	end
 
 	function ui.button(text, x, w, fn)
-		local b = gui.create("CoopActionButton", frame)
+		local b = gui.create("CoopActionButton", ui.parent or frame)
 
 		b:setPos(_S(x), _S(ui.y))
 		b:setSize(w, 30)
@@ -487,7 +492,96 @@ function menuUI.panel(title, opts)
 		ui.y = ui.y + 26
 	end
 
+	-- A scrolling list, the game's own ScrollbarPanel (the options menus' look: mouse wheel, drag-able grip, arrow
+	-- buttons, clipping; Up/Down keys over it, d-pad up/down from a gamepad). fill() adds the rows with the calls
+	-- above, ui.y counting from the list's top; the list is at most maxH tall and only shows the grip when it needs
+	-- it. key: where the scroll position is kept across the panel's rebuilds (frame.coopScroll[key] for tests).
+	function ui.scroll(maxH, fill, key)
+		local top = ui.y
+		local sp = gui.create("ScrollbarPanel", frame)
+		local box = gui.create("Panel")
+
+		box.shouldDraw = false
+		sp:addItem(box)
+		ui.parent, ui.y = box, 0
+		fill()
+		ui.parent = nil
+
+		local h = math.min(ui.y, maxH)
+
+		box:setSize(W, ui.y)
+		sp:setAdjustElementSize(false)
+		sp:setAdjustElementPosition(true) -- without it the panel never measures its items: canvas 0 tall, no scrolling
+		sp:setSpacing(0) -- one box item; the default 3 spacing made a list that fits overflow by 3
+		-- A resize runs the layout before the item list is built (canvas stays 0 tall) and clears the queued one:
+		-- lay out again right after every list build.
+		local build = sp.buildActiveObjectList
+
+		function sp.buildActiveObjectList(self, ...)
+			build(self, ...)
+			self.queuedLayoutPerform = true
+		end
+		sp:buttonSizes(10) -- the grip fits in the 10 units right of the panel's right-aligned buttons
+		sp:setPos(0, _S(top))
+		sp:setSize(W, h)
+		-- The game clips a panel's rows only while they draw right after it in depth order: another list's rows at
+		-- the same depths interleave and draw unclipped. Each list gets its own depth band.
+		sp:addDepth(100 * (#lists + 1))
+		sp:scroll(menuUI.scrollAt[key] or 0, true, true)
+		ui.y = top + h
+
+		frame.coopScroll = frame.coopScroll or {}
+		frame.coopScroll[key] = sp
+		lists[#lists + 1] = { sp = sp, top = top, h = h, key = key }
+
+		if #lists == 1 then
+			frame:wrapKeyPressMethod({
+				dpup = function()
+					return dpad(-1)
+				end,
+				dpdown = function()
+					return dpad(1)
+				end,
+			})
+		end
+
+		return sp
+	end
+
 	function ui.finish()
+		-- Taller than the screen (720 units high at 16:9, whatever the resolution; a host lobby full of join
+		-- requests): the lists give up rows, tallest first, down to MIN_LIST, and what's under a list moves up.
+		local over = ui.y + 5 + menuUI.SCREEN_MARGIN * 2 - _US(love.graphics.getHeight())
+		local byHeight = { unpack(lists) }
+
+		table.sort(byHeight, function(a, b)
+			return a.h > b.h
+		end)
+
+		for _, l in ipairs(byHeight) do
+			local cut = math.min(over, l.h - menuUI.MIN_LIST)
+
+			if cut > 0 then
+				local bottom = _S(l.top + l.h) - 1
+
+				for _, ch in ipairs(frame.children) do
+					if ch ~= l.sp and (ch.localY or 0) >= bottom then
+						ch:setPos(ch.localX, ch.localY - _S(cut))
+					end
+				end
+
+				for _, o in ipairs(lists) do
+					if o.top > l.top then
+						o.top = o.top - cut
+					end
+				end
+
+				l.h, over, ui.y = l.h - cut, over - cut, ui.y - cut
+				l.sp:setSize(W, l.h)
+				l.sp:scroll(menuUI.scrollAt[l.key] or 0, true, true)
+			end
+		end
+
 		frame:setSize(W, ui.y + 5)
 		frame:center()
 		frameController:push(frame)
@@ -508,6 +602,13 @@ local function createButton(self, cfg, parent)
 end
 
 if mainMenu and mainMenu.menuCreators then
+	-- A hot reload (coop/hot.lua) runs this file again: drop the previous run's button first.
+	for i = #mainMenu.menuCreators, 1, -1 do
+		if mainMenu.menuCreators[i].coop then
+			table.remove(mainMenu.menuCreators, i)
+		end
+	end
+
 	local at = #mainMenu.menuCreators + 1
 
 	for i, c in ipairs(mainMenu.menuCreators) do
@@ -516,7 +617,7 @@ if mainMenu and mainMenu.menuCreators then
 		end
 	end
 
-	table.insert(mainMenu.menuCreators, at, { createButton })
+	table.insert(mainMenu.menuCreators, at, { createButton, coop = true })
 
 	-- Seen twice in testing: the main menu drawn over a running level, cause unknown and not reproducible
 	-- on demand. Leave a trace if it happens again.

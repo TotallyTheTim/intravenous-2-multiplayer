@@ -622,6 +622,29 @@ local function weaponIcon(w)
 	end
 end
 
+-- The game's own "exfiltrate with it to unlock" hint icon (tip_controller.lua "lockedwep": a gun and a padlock) while
+-- p holds something extracting would unlock on this screen's campaign (coop/gear.lua wouldUnlock), `h` px tall.
+-- Returns its width and draw(x, y) (top left of an `h` tall row), or 0 when there's nothing to show.
+local function unlockIcon(p, h)
+	local ok, would = pcall(COOP.gear.wouldUnlock, p)
+	local s = ok and would and COOP.native.G.quadLoader:getQuadStructure("ui_hint_locked_weapon")
+
+	if not s then
+		return 0
+	end
+
+	local k = h / s.h
+
+	k = k >= 1 and math.floor(k) or k -- whole-number upscales keep the pixel art sharp
+
+	return math.ceil(s.w * k), function(x, y)
+		love.graphics.setColorRaw(1, 1, 1, 1)
+		love.graphics.draw(s.texture, s.quad, math.floor(x), math.floor(y + (h - s.h * k) / 2), 0, k, k)
+	end
+end
+
+pointer.unlockIcon = unlockIcon -- tests: unlockIcon(p, 10) ~= 0 when this screen shows the icon for p
+
 -- Bleed-out pulse: slow while there's time, faster the closer to 0 (once a second at full, ~3x a second at the
 -- end). One phase per player, advanced by real frame time so a changing speed never jumps.
 local pulsePhase, pulseAt = {}, {}
@@ -779,7 +802,9 @@ local function mateBox(mate, boxW)
 	local innerW = slotX - sh(pointer.BAR_X) - sh(2) -- text stops short of the gun column
 	local rowH = sh(pointer.ROW_H)
 	local dropS = bleeding and math.min(slotW, rowH) * 0.4
-	local label = nameLabel(mate, innerW)
+	-- unlock icon at the end of the name's first line, one line tall; the name gives way to it
+	local unlockW, drawUnlock = unlockIcon(mate, G.fonts.get(pointer.FONT):getHeight())
+	local label = nameLabel(mate, innerW - (drawUnlock and unlockW + sh(2) or 0))
 	local textH = label.text:getHeight()
 	-- Zombie maps: the score sits between the name and the HP bar, so the box grows by one line.
 	local zmod = G.ZOMBIES
@@ -818,6 +843,10 @@ local function mateBox(mate, boxW)
 			drawShadowed(label.text, x, y, u, 0.6, 0.6, 0.6, 1)
 		else
 			drawShadowed(label.text, x, y, u, rgb(209, 198, 173))
+		end
+
+		if drawUnlock then
+			drawUnlock(x + innerW - unlockW, y)
 		end
 
 		rowY = y + textH + sh(2)
@@ -954,7 +983,17 @@ function pointer.livesText(left)
 	return left == 0 and COOP.T("No lives left") or left == 1 and COOP.T("1 life remaining") or COOP.T("%d lives remaining", left)
 end
 
-assert(pointer.livesText(3) == COOP.T("%d lives remaining", 3) and pointer.livesText(1) == COOP.T("1 life remaining") and not pointer.livesText(nil))
+do -- with the default rules: a hot reload (test builds) runs this during a match (PVP: lives 0)
+	local rules = COOP.rules
+
+	COOP.rules = nil
+
+	local ok = pointer.livesText(3) == COOP.T("%d lives remaining", 3) and pointer.livesText(1) == COOP.T("1 life remaining")
+		and not pointer.livesText(nil)
+
+	COOP.rules = rules
+	assert(ok)
+end
 
 function pointer.drawLives()
 	local me = COOP.players[1]
@@ -1051,23 +1090,61 @@ local function drawMiniBar(mate, x, y, w, h)
 		g.rectangle("fill", x + 1, y + 1, math.floor((w - 2) * frac + 0.5), h - 2)
 	end
 
+	-- right end: a skull when bled out, else the unlock icon (coop/gear.lua wouldUnlock is false for the dead)
+	local unlockW, drawUnlock = unlockIcon(mate, h - 2)
+	local right = out and h or drawUnlock and unlockW + pad or 0
+
 	if out then
 		pointer.drawSkull(x + w - pad - h / 2, y + h / 2, h * 0.7)
+	elseif drawUnlock then
+		drawUnlock(x + w - pad - unlockW, y + 1)
 	end
 
 	if h < 6 then
 		return -- no readable text this small
 	end
 
-	local L = miniLabel(mate, w - pad * 2 - (out and h or 0), h, tag)
+	local L = miniLabel(mate, w - pad * 2 - right, h, tag)
 	local ty = y + math.floor((h - L.text:getHeight()) / 2)
 	local c = mate.dead and not bleeding and 0.6 or 1
 
-	for _, t in ipairs({ { L.text, x + pad }, L.tagText and { L.tagText, x + w - pad - L.tagText:getWidth() } or nil }) do
+	for _, t in ipairs({ { L.text, x + pad }, L.tagText and { L.tagText, x + w - pad - right - L.tagText:getWidth() } or nil }) do
 		g.setColorRaw(20 / 255, 21 / 255, 21 / 255, 1)
 		g.draw(t[1], math.floor(t[2]) + 1, ty + 1)
 		g.setColorRaw(c, c * 0.95, c * 0.85, 1)
 		g.draw(t[1], math.floor(t[2]), ty)
+	end
+end
+
+-- Cursor near the boxes: the whole stack fades to 20 % like the PVP ladder (pvp gungame.lua drawLadder), eased so
+-- it doesn't blink. The stack's rect is only known as the layout draws it, so the test uses last frame's. Every
+-- colour set while a box draws is scaled through a stand-in setColorRaw, so the skull, drop and texts fade with it.
+local FADE_NEAR = 60 -- reference px around the stack
+local drawn = {} -- union of the items drawn last frame: x1, y1, x2, y2
+
+pointer.mateAlpha = 1
+
+local function faded(draw)
+	return function(x, y, w, h)
+		drawn.x1 = math.min(drawn.x1 or x, x)
+		drawn.y1 = math.min(drawn.y1 or y, y)
+		drawn.x2 = math.max(drawn.x2 or x + w, x + w)
+		drawn.y2 = math.max(drawn.y2 or y + h, y + h)
+
+		local g = love.graphics
+		local set, a = g.setColorRaw, pointer.mateAlpha
+
+		g.setColorRaw = function(r, gg, b, al)
+			set(r, gg, b, (al or 1) * a)
+		end
+
+		local ok, err = pcall(draw, x, y, w, h)
+
+		g.setColorRaw = set
+
+		if not ok then
+			error(err, 0)
+		end
 	end
 end
 
@@ -1096,6 +1173,31 @@ function pointer.drawBar()
 		return
 	end
 
+	local mx, my = COOP.native.G.love.mouse.getPosition()
+	local m = FADE_NEAR * layout.k() / 2
+	local near = drawn.x1 and mx > drawn.x1 - m and mx < drawn.x2 + m and my > drawn.y1 - m and my < drawn.y2 + m
+
+	pointer.mateAlpha = pointer.mateAlpha + ((near and 0.2 or 1) - pointer.mateAlpha) * 0.2
+	drawn.x1, drawn.y1, drawn.x2, drawn.y2 = nil, nil, nil, nil
+
+	-- Your own unlock icon: a small tab in the HUD body's colour on the frame's right, under the teammates' boxes.
+	local G = COOP.native.G
+	local sh = G._SH or function(v) return v end
+	local unlockW, drawUnlock = unlockIcon(COOP.players[1], G.fonts.get(pointer.FONT):getHeight())
+
+	if drawUnlock then
+		local padX, padY = math.floor(sh(3)), math.floor(sh(2))
+		local tabW, tabH = unlockW + padX * 2, G.fonts.get(pointer.FONT):getHeight() + padY * 2
+
+		-- the mini bars are sized to the zone: leave them the room the tab takes, or the whole stack wouldn't fit
+		zoneH = zoneH - tabH - math.max(1, math.floor(G._S and G._S(layout.GAP) or layout.GAP))
+		layout.add("mates", tabH, 5, faded(function(bx, by, w, h)
+			love.graphics.setColorRaw(layout.color("hud"))
+			love.graphics.rectangle("fill", bx + w - tabW, by, tabW, h)
+			drawUnlock(bx + w - tabW + padX, by + padY)
+		end))
+	end
+
 	if mini then
 		local shown = {}
 
@@ -1109,11 +1211,11 @@ function pointer.drawBar()
 
 		if count > 0 then
 			-- one layout item for all bars: no gap between them (the zone's gap is per item)
-			layout.add("mates", barH * count, 10, function(bx, by)
+			layout.add("mates", barH * count, 10, faded(function(bx, by)
 				for i = 1, count do
 					drawMiniBar(shown[i], bx, by + (i - 1) * barH, boxW, barH)
 				end
-			end)
+			end))
 		end
 	end
 
@@ -1122,7 +1224,7 @@ function pointer.drawBar()
 		if mate ~= COOP.players[1] then
 			local h, draw = mateBox(mate, boxW)
 
-			layout.add("mates", h, 10, draw)
+			layout.add("mates", h, 10, faded(draw))
 		end
 	end
 
@@ -1130,7 +1232,7 @@ function pointer.drawBar()
 		for _, entry in ipairs(session.pending) do
 			local h, draw = joinRequestBox(entry, boxW)
 
-			layout.add("mates", h, 20, draw)
+			layout.add("mates", h, 20, faded(draw))
 		end
 	end
 end

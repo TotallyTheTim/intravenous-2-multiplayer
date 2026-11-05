@@ -33,6 +33,11 @@ local sp = {
 	records = {},
 	plans = {},
 	startCarry = {},
+	--   downCarries: each joiner's loadout as of its last down ("dcarry"); endCarries: those still down at the level
+	--   end, which the next level gives them instead of what the body has left.
+	downCarries = {},
+	endCarries = {},
+	ownDownCarry = nil, -- every machine: this screen's player's loadout as of its last down
 	SAVE_VERSION = 1,
 	START_WINDOW = 10, -- level seconds after a new level's start in which a joiner's start loadout is taken
 	carries = {}, -- joiner: every player's loadout from the last snapshot (network ID -> carry)
@@ -428,7 +433,7 @@ end
 -- Killed for good (coop/revive.lua: bled out or out of lives; in PVP every down, lives are 0): the gun in hand
 -- hits the floor as it was, with this player's reserve for it in an ammo box next to it, for anyone to take.
 -- Only the player's own machine drops; copies get it as one "wdrop" (d = death, am/an = the box).
--- ponytail: a dead-for-good player reaches the next level without that gun and ammo, like a teammate who lost it.
+-- A level that ends with this player still dead gives it back what it had when it went down (sp.takeDownCarry).
 function sp.deathDrop(p)
 	local w = p == P[1] and sp.online() and p.weapon
 
@@ -443,39 +448,60 @@ function sp.deathDrop(p)
 	sp.deathDropping = false
 end
 
-local origPlayerDrop = playerActor.dropWeapon
+-- Wrapped again after every mod has loaded, so this is the outermost wrapper: a mod that drops on its own path
+-- (dualwield splits a pair and drops one gun) still gets its gun tagged and sent. Only the outermost call sends.
+local dropDepth = 0
 
-function playerActor.dropWeapon(self, w, ...)
-	lastDropped = nil
-	local r = { pcall(origPlayerDrop, self, w, ...) }
-
-	if not r[1] then
-		error(r[2], 0)
-	end
-
-	local obj = lastDropped
-
-	if obj and self == P[1] and not context.inSwap() and not sp.applyingDrop and sp.online() then
-		dropSeq = dropSeq + 1
-		obj.coopWid = session.myId() .. ":" .. dropSeq
-
-		-- The gun as it was (mag, chamber, mods, ammo type): the floor copies used to start with default ammo.
-		local msg = { t = "wdrop", wid = obj.coopWid, typ = w and w:getID(), x = obj.x, y = obj.y, w = obj.weapon and obj.weapon:save() }
-
-		if sp.deathDropping then
-			msg.d = true
-			COOP.log.guard("death drop ammo", dropReserve, self, obj, msg)
+local function wrapDrop(origPlayerDrop)
+	return function(self, w, ...)
+		if dropDepth > 0 then
+			return origPlayerDrop(self, w, ...)
 		end
 
-		session.send(msg, true)
-	elseif obj and self ~= P[1] and P.api.isCoopPlayer(self) and not sp.applyingDrop and sp.online() then
-		-- A teammate's copy dropping on its own (swap on a replayed pickup, death): only the owner's wdrop puts
-		-- a gun on the floor, else the floor got an extra one and the next wdrop took the wrong gun.
-		COOP.log.guard("remove copy's drop", obj.remove, obj)
-	end
+		lastDropped = nil
+		dropDepth = dropDepth + 1
+		local r = { pcall(origPlayerDrop, self, w, ...) }
+		dropDepth = dropDepth - 1
 
-	return unpack(r, 2)
+		if not r[1] then
+			error(r[2], 0)
+		end
+
+		local obj = lastDropped
+
+		if obj and self == P[1] and not context.inSwap() and not sp.applyingDrop and sp.online() then
+			dropSeq = dropSeq + 1
+			obj.coopWid = session.myId() .. ":" .. dropSeq
+
+			-- The gun as it was (mag, chamber, mods, ammo type): the floor copies used to start with default ammo.
+			local msg = { t = "wdrop", wid = obj.coopWid, typ = w and w:getID(), x = obj.x, y = obj.y, w = obj.weapon and obj.weapon:save() }
+
+			if sp.deathDropping then
+				msg.d = true
+				COOP.log.guard("death drop ammo", dropReserve, self, obj, msg)
+			end
+
+			session.send(msg, true)
+		elseif obj and self ~= P[1] and P.api.isCoopPlayer(self) and not sp.applyingDrop and sp.online() then
+			-- A teammate's copy dropping on its own (swap on a replayed pickup, death): only the owner's wdrop puts
+			-- a gun on the floor, else the floor got an extra one and the next wdrop took the wrong gun.
+			COOP.log.guard("remove copy's drop", obj.remove, obj)
+		end
+
+		return unpack(r, 2)
+	end
 end
+
+local coopDrop = wrapDrop(playerActor.dropWeapon)
+
+playerActor.dropWeapon = coopDrop
+
+events:addFunctionReceiver({}, function()
+	if playerActor.dropWeapon ~= coopDrop then
+		coopDrop = wrapDrop(playerActor.dropWeapon)
+		playerActor.dropWeapon = coopDrop
+	end
+end, game.EVENTS.POST_MODS_LOADED)
 
 -- Thrown knives: every machine throws its own copy (the throw is a replayed action), and each lands where its own
 -- world sends it. A knife that hit a goon still standing on the thrower's screen but already dead on another's flew on
@@ -654,6 +680,20 @@ end
 -- What each player carries is decided on their own machine: when the weapon list or ammo types change
 -- (pickup, drop, swap with a gun on the floor), the copies elsewhere load the same loadout ("loadout",
 -- coop/net/sync_world.lua). Replayed pickups alone drifted apart over a long mission.
+-- Attachments count too: a mod added or removed mid-level (dualwield drops one gun of a pair: same gun id, akimbo
+-- mod gone) changed nothing else, so the copies kept the old gun. Sorted: the key must not change with mod order.
+local function modsKey(w)
+	local ids = {}
+
+	for _, m in ipairs(w.getMods and w:getMods() or {}) do
+		ids[#ids + 1] = tostring(m.getID and m:getID() or m.id)
+	end
+
+	table.sort(ids)
+
+	return table.concat(ids, "+")
+end
+
 local function inventoryKey(p)
 	local parts = {}
 
@@ -662,7 +702,7 @@ local function inventoryKey(p)
 		-- owner's saved gear (removeWeapons + loadInterLevelData) and dropped the copy's gun for the whole scene
 		-- (runs 10-11: copy "none" during the walk). The copy gets it through "wep" instead.
 		if not tostring(w:getID()):find("^cutscene_") then
-			parts[#parts + 1] = tostring(w:getID()) .. "/" .. tostring(w.getAmmoType and w:getAmmoType())
+			parts[#parts + 1] = tostring(w:getID()) .. "/" .. tostring(w.getAmmoType and w:getAmmoType()) .. "/" .. modsKey(w)
 		end
 	end
 
@@ -815,6 +855,80 @@ reconcile = function(r, s, dt)
 	end)
 end
 
+-- Door poses on a teammate's copy (sync_world "dact" on a door it doesn't own): a timed kick, and lockpicking.
+-- The real lockpick states can't run on a copy: they unlock the door when their timer ends and need a door peek
+-- side (the old player_lockpicking_enter crash). So the copy stays in its normal state and wears the owner's
+-- streamed lockpick state (ps.st) as the same torso animations, and drops them as soon as the owner's state moves
+-- on or its stream goes quiet (left, froze, a level load): a pose never outlives its owner's.
+local PICK = { player_lockpicking_enter = "ANIM_LOCKPICK_ENTER", player_lockpicking = "ANIM_LOCKPICK",
+	player_breaking_lock = "ANIM_LOCKPICK", player_lockpicking_leave = "ANIM_LOCKPICK_FINISH" }
+local PICK_RATE = { ANIM_LOCKPICK_ENTER = 1 / 0.5, ANIM_LOCKPICK = 1, ANIM_LOCKPICK_FINISH = 1 / 0.8 } -- state lengths
+local PICK_STALE = 1.5 -- seconds without a ps
+
+local function doorPose(r, s, dt)
+	local G = COOP.native.G
+	local av = r.getAvatar and r:getAvatar()
+
+	if not av then
+		return
+	end
+
+	local torso, types = G.playerAvatar.SECTIONS.TORSO, G.tdas.ANIMATION_TYPES
+	local free = not r.dead and r.state and FREE[r.state.id]
+
+	if r.coopKickT then
+		r.coopKickT = r.coopKickT - dt
+
+		if r.coopKickT <= 0 then
+			r.coopKickT = nil
+
+			if free and av:getCurAnim(torso) == G.playerActor.ANIM_KICK_TORSO then
+				r:goToAimAnimation()
+			end
+		end
+	end
+
+	local key = free and r.state.id == "player_main_state" and s and love.timer.getTime() - (s.at or 0) < PICK_STALE
+		and PICK[s.st] or nil
+
+	if key and r.coopPickDoor and not r.coopPickOffset then
+		local d = r.coopPickDoor
+
+		-- The real state draws the player shifted toward the door (door.adjustLockpickOffset).
+		if d.adjustLockpickOffset and d.body and d:isValid() then
+			COOP.log.guard("lockpick offset", d.adjustLockpickOffset, d, r)
+		end
+
+		r.coopPickOffset = true
+	end
+
+	if key ~= r.coopPick then
+		r.coopPick = key
+
+		if key then
+			local loop = key == "ANIM_LOCKPICK"
+
+			av:setAnimation(G.playerAvatar[key], PICK_RATE[key], loop and types.RANDOMFRAME + types.LOOP or types.PLAYONCE, true)
+		else
+			if r.coopPickOffset and (free or r.dead) then
+				av:setDrawOffset(0, 0)
+			end
+
+			r.coopPickDoor, r.coopPickOffset = nil, nil
+
+			local cur = av:getCurAnim(torso)
+
+			if free and (cur == G.playerAvatar.ANIM_LOCKPICK_ENTER or cur == G.playerAvatar.ANIM_LOCKPICK
+				or cur == G.playerAvatar.ANIM_LOCKPICK_FINISH) then
+				r:goToAimAnimation()
+			end
+		end
+	elseif key == "ANIM_LOCKPICK" and av:getCurAnim(torso) ~= G.playerAvatar.ANIM_LOCKPICK then
+		-- A replayed aim key or weapon setup on the copy set its torso back while the owner still picks.
+		av:setAnimation(G.playerAvatar.ANIM_LOCKPICK, 1, types.RANDOMFRAME + types.LOOP, true)
+	end
+end
+
 -- Vaults. Sprinting into a low wall or window vaults on its own (no key), so it is sent when it starts: the
 -- copy is put on the same spot facing the same way, and the game's own wall check + climb do the rest.
 local origSetState = playerActor.setState
@@ -919,25 +1033,117 @@ session.on("ps", function(msg)
 end)
 
 -- Local actions -> remote replay.
-for _, name in ipairs(ACTIONS) do
-	local orig = playerActor[name]
+-- Wrapped again once every mod has loaded, so this stays the outermost wrapper: a weapon mod that replaces one of
+-- these outright (a Workshop gun pack's own attemptReload, without calling the old one) dropped the "act", and the
+-- teammates never saw that player reload. Only the outermost call sends (actDepth).
+local actDepth, actWrapped = 0, {}
 
-	if orig then
-		playerActor[name] = function(self, ...)
-			if self == P[1] and self == game.playerActor and not context.inSwap() and sp.online() then
-				-- Exact aim and spot ride along so a replayed shot leaves where it left here, not where the
-				-- last 30 Hz state put it.
-				local wid, mag, reserve = ammoOf(self)
+-- The copy replays a key without the game's gates (its input is always on, it has no tutorial blacklist, no
+-- weapon wheel, no fire-angle limit), so a click blocked here still fired the copy on the other screens: flash,
+-- sound and bullets on tutorial maps, in cutscenes and teammate-wait freezes, on a weapon wheel pick (2026-11-04).
+-- Fire/aim with a gun go out only if the click reached the gun (onLeftClick/onRightClick): every gate the game has
+-- or gets sits before that. The gun's own checks (cooldown, empty mag, reload) still run on the copy as before.
+local WEAPON_CLICK = { handleFireKey = "onLeftClick", handleAimKey = "onRightClick" }
 
-				-- And the ammo as it was before the action: the copy fires (or reloads) from the same count.
-				session.send({ t = "act", a = name, arg = (...), look = self.targetLookAngRad, x = self.x, y = self.y,
-					wid = wid, mg = mag, rs = reserve }, true)
-			end
+-- Without a gun, fire/aim are punch/kick; with the melee key, the game's gates in front of the state
+-- (player_controller handleFireKey/handleAimKey/attemptMelee, player_main_state handleMelee/handleKick).
+local function strikeAllowed(self, name)
+	local ids = playerActor.ACTION_IDS
 
+	if not self.inputEnabled or self.dead or self:hasActionBlacklist(ids.AGGRESSIVE) then
+		return false
+	end
+
+	if name == "attemptMelee" then
+		return not self:hasActionBlacklist(ids.WEAPONINTERACT)
+	end
+
+	-- An open weapon wheel takes the click (fire picks, aim cancels).
+	if self.weaponSelection and not self.targetWeapon then
+		return name == "handleFireKey" and not self.weapons[self.weaponSelection]
+	end
+
+	return true
+end
+
+local function wrapAction(name, orig)
+	local f = function(self, ...)
+		if actDepth > 0 then
 			return orig(self, ...)
 		end
+
+		local msg
+
+		if self == P[1] and self == game.playerActor and not context.inSwap() and sp.online() then
+			-- Exact aim and spot ride along so a replayed shot leaves where it left here, not where the
+			-- last 30 Hz state put it.
+			local wid, mag, reserve = ammoOf(self)
+
+			-- And the ammo as it was before the action: the copy fires (or reloads) from the same count.
+			msg = { t = "act", a = name, arg = (...), look = self.targetLookAngRad, x = self.x, y = self.y,
+				wid = wid, mg = mag, rs = reserve }
+		end
+
+		local click = msg and WEAPON_CLICK[name]
+		local wep = click and self.weapon and self.weapon[click] and self.weapon
+		local own, reached
+
+		if wep then
+			-- Instance-level stand-in for the call only; own = a gun's own instance method, if it had one.
+			local real = wep[click]
+
+			own = rawget(wep, click)
+			wep[click] = function(...)
+				reached = true
+
+				return real(...)
+			end
+		elseif msg and (click or name == "attemptMelee") and not strikeAllowed(self, name) then
+			msg = nil
+		end
+
+		if msg and not wep then
+			session.send(msg, true)
+		end
+
+		actDepth = actDepth + 1
+		local r = { pcall(orig, self, ...) }
+		actDepth = actDepth - 1
+
+		if wep then
+			wep[click] = own
+
+			if reached then
+				session.send(msg, true)
+			end
+		end
+
+		if not r[1] then
+			error(r[2], 0)
+		end
+
+		return unpack(r, 2)
+	end
+
+	actWrapped[name] = f
+	playerActor[name] = f
+end
+
+for _, name in ipairs(ACTIONS) do
+	if playerActor[name] then
+		wrapAction(name, playerActor[name])
 	end
 end
+
+events:addFunctionReceiver({}, function()
+	for _, name in ipairs(ACTIONS) do
+		local cur = playerActor[name]
+
+		if cur and cur ~= actWrapped[name] then
+			wrapAction(name, cur)
+		end
+	end
+end, game.EVENTS.POST_MODS_LOADED)
 
 -- Interact keys: an object interaction goes out as "int" (sync_world); when there is none the press goes
 -- to the player's state instead (drop a carried body, cancel lockpicking, ...), which is sent here.
@@ -1412,6 +1618,45 @@ local function saveCarry(p)
 	end
 end
 
+-- This screen's player going down (players.lua, before deathDrop): its loadout as it was, for a level that ends with
+-- it still down or dead (Tim: "put the dead and downed loadouts alive and well on the next level"). Joiners send it
+-- to the host, which builds their next level (levelStartCarries): by the time the host moves on, the levelend revive
+-- has already stood them up with what the body had left.
+function sp.takeDownCarry(p)
+	local carry = {}
+
+	if not pcall(p.saveInterLevelData, p, carry) then
+		return
+	end
+
+	carry.health = p.maxHealth or carry.health -- the next level starts it at full health, not at 0
+	sp.ownDownCarry = carry
+
+	if session.isClient() and session.ready() then
+		session.send({ t = "dcarry", data = carry }, true)
+	end
+end
+
+--   dcarry (reliable, joiner -> host): { data }  that joiner's loadout as it went down
+session.on("dcarry", function(msg)
+	if session.isHost() and msg.n and type(msg.data) == "table" then
+		sp.downCarries[sp.carryKey(msg.n)] = msg.data
+	end
+end)
+
+-- Host, the level is ending: which joiners are still down, with what they had when they went down.
+function sp.noteEndCarries()
+	sp.endCarries = {}
+
+	for _, r in ipairs(P.api.remotes()) do
+		local key = r.dead and r.coopNet and sp.carryKey(r.coopNet)
+
+		if key and sp.downCarries[key] then
+			sp.endCarries[key] = sp.downCarries[key]
+		end
+	end
+end
+
 -- Host: a player as a record, or nil when it can't be stored (anything the save file couldn't hold).
 function sp.recordOf(p)
 	local ok, data = pcall(context.run, p, CONTROLLER, p.save, p)
@@ -1508,9 +1753,12 @@ end
 -- Host: level start loadouts, like the game's own levelStartData for the host's player. A new level starts each
 -- joiner with what it carried out of the last one; restarting the level gives back what it had at its start
 -- (it kept its mid-level loadout and health, or got the host's). A joiner without one (joined mid-level) gets
--- the host's start loadout, as the host's own player does.
+-- the level's own start gear, as a new player does.
 local function levelStartCarries(mapID, restart)
 	local lsd = COOP.native.G.game.levelStartData
+	local ends = sp.endCarries
+
+	sp.endCarries = {} -- one level end's worth: a later load (restart, save) starts from what it has then
 
 	local present = {}
 
@@ -1525,8 +1773,10 @@ local function levelStartCarries(mapID, restart)
 	sp.records = {}
 
 	if restart and lsd and lsd.mapID == mapID then
+		-- No start loadout recorded (joined after the start window): the level's own start gear, as a new player
+		-- gets. lsd.playerData is the host's player, which handed the joiner the host's picks.
 		for key in pairs(present) do
-			sp.plans[key] = { carry = sp.startCarry[key] or lsd.playerData }
+			sp.plans[key] = sp.startCarry[key] and { carry = sp.startCarry[key] } or { new = true }
 		end
 
 		COOP.log.info("level restart: joiners get their level start loadouts")
@@ -1578,7 +1828,14 @@ local function levelStartCarries(mapID, restart)
 	end
 
 	for _, r in ipairs(P.api.remotes()) do
-		local carry = r.coopNet and saveCarry(r)
+		local key = r.coopNet and sp.carryKey(r.coopNet)
+		local carry = ends[key]
+
+		if carry then
+			COOP.log.info(string.format("P%s was down at the level end: carries its gear from when it went down", tostring(r.coopNet)))
+		else
+			carry = r.coopNet and saveCarry(r)
+		end
 
 		if carry then
 			sp.plans[sp.carryKey(r.coopNet)] = { carry = carry }
@@ -1752,6 +2009,8 @@ function sp.tick(dt)
 			reconcile(r, s, dt)
 			takeAmmo(r, s.wid, s.mg, s.rs)
 		end
+
+		COOP.log.guard("door pose", doorPose, r, s, dt)
 
 		-- In a vent the game moves a player tile by tile along the shaft (state.targetIndex), driven by its own
 		-- input: a copy fed only replayed keys never advanced and sat at the entry ("stuck at the start of the

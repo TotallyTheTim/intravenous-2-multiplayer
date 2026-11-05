@@ -1,0 +1,5 @@
+# SteamCMD settings for workshop.py (copy of .env.example): never commit
+.env
+# build output: release zips, the staged Workshop folder, workshop_item.vdf
+dist/
+__pycache__/

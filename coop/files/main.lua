@@ -3,7 +3,7 @@
 -- here and shares state through the COOP global (mod files share one env table).
 
 COOP = {
-	VERSION = "0.5.48",
+	VERSION = "0.5.62",
 	WORKSHOP_ID = "3814521793",
 	DEBUG = true, -- test build: agent bridge, overlay, F6/F7/F11 helpers, localhost menu (package.py sets false)
 	NET_LOG = true, -- desync state log (coop_sync_states_p<n>.txt) + handshake TRACE lines
@@ -98,7 +98,24 @@ do
 	if ws and G.MOD_LOAD_ID == nil then
 		ws.disabledMods = ws.disabledMods or {}
 
-		for _, id in ipairs({ COOP.WORKSHOP_ID, tonumber(COOP.WORKSHOP_ID) }) do
+		local skip = { COOP.WORKSHOP_ID, tonumber(COOP.WORKSHOP_ID) }
+
+		-- Test builds: IV2_COOP_ALONE=1 in the game's environment (the harness sets it) = co-op alone, every Workshop
+		-- mod skipped for this launch too (the same way, so the player's own mod settings never change). Local mods:
+		-- move their folders out. (The save dir isn't readable yet while mods load, so no marker file.)
+		if COOP.DEBUG and G.os.getenv("IV2_COOP_ALONE") == "1" then
+			local ok, list = pcall(G.steam and G.steam.GetInstalledModData or function() end)
+
+			for _, m in ipairs(ok and type(list) == "table" and list or {}) do
+				skip[#skip + 1] = m.id
+			end
+
+			COOP.boot("test: co-op alone, " .. (#skip - 2) .. " Workshop mods skipped")
+		end
+
+		COOP.skippedMods = skip -- not loaded this launch: coop/mods.lua leaves them out of the mod comparison
+
+		for _, id in ipairs(skip) do
 			if not ws.disabledMods[id] then
 				ws.disabledMods[id] = true
 				events:addFunctionReceiver({}, function()
@@ -109,40 +126,49 @@ do
 	end
 end
 
+require("coop/hot") -- before the rest: it records what each module patches, for reloads in test builds
+
 for _, module in ipairs({ "coop/log", "coop/layout", "coop/i18n", "coop/context", "coop/input", "coop/players", "coop/ai", "coop/camera",
 	"coop/debug", "coop/net/steam", "coop/net/lobby", "coop/net/transport", "coop/net/session", "coop/net/own", "coop/net/snapshot",
-	"coop/net/sync_players", "coop/net/sync_npcs", "coop/net/sync_world", "coop/net/sync_throw", "coop/net/hits", "coop/net/sync_dialogue", "coop/net/sync_log", "coop/revive", "coop/spectate", "coop/chat",
-	"coop/pointer", "coop/gear", "coop/menu", "coop/menu_mp", "coop/menu_browser", "coop/agent" }) do
+	"coop/net/sync_players", "coop/net/sync_npcs", "coop/net/sync_world", "coop/net/sync_throw", "coop/net/hits", "coop/net/sync_dialogue", "coop/net/sync_log", "coop/revive", "coop/spectate", "coop/chat", "coop/ping",
+	"coop/pointer", "coop/gear", "coop/menu", "coop/menu_mp", "coop/menu_browser", "coop/mods", "coop/agent" }) do
 	COOP.boot("loading " .. module)
-	require(module)
+	COOP.hot.require(module)
 end
 
 COOP.boot("all modules loaded")
 COOP.log.watchBoot()
-COOP.layout.wide = COOP.wideFont
-COOP.layout.onError = function(zone, err)
-	COOP.log.error("layout " .. zone .. ": " .. tostring(err))
+
+-- Post-load wiring; COOP.hot re-runs it after a reload so it picks up the fresh module tables.
+function COOP.wire()
+	COOP.layout.wide = COOP.wideFont
+	COOP.layout.onError = function(zone, err)
+		COOP.log.error("layout " .. zone .. ": " .. tostring(err))
+	end
+
+	table.insert(COOP.frameFns, COOP.log.tick)
+	table.insert(COOP.frameFns, COOP.net.session.tick)
+	table.insert(COOP.frameFns, COOP.net.snapshot.tick)
+	table.insert(COOP.frameFns, COOP.net.own.tick)
+	table.insert(COOP.frameFns, COOP.net.players.tick)
+	table.insert(COOP.frameFns, COOP.net.npcs.tick)
+	table.insert(COOP.frameFns, COOP.net.world.tick)
+	table.insert(COOP.frameFns, COOP.net.dialogue.tick)
+	table.insert(COOP.frameFns, COOP.revive.tick)
+	table.insert(COOP.frameFns, function()
+		COOP.log.guard("spectate", COOP.spectate.tick)
+	end)
+	table.insert(COOP.frameFns, function()
+		COOP.log.guard("outline", COOP.pointer.tick)
+	end)
+	table.insert(COOP.frameFns, function(dt)
+		COOP.log.guard("sync log", COOP.net.syncLog.update, dt)
+	end)
+	table.insert(COOP.frameFns, COOP.agent.tick)
 end
 
-table.insert(COOP.frameFns, COOP.log.tick)
-table.insert(COOP.frameFns, COOP.net.session.tick)
-table.insert(COOP.frameFns, COOP.net.snapshot.tick)
-table.insert(COOP.frameFns, COOP.net.own.tick)
-table.insert(COOP.frameFns, COOP.net.players.tick)
-table.insert(COOP.frameFns, COOP.net.npcs.tick)
-table.insert(COOP.frameFns, COOP.net.world.tick)
-table.insert(COOP.frameFns, COOP.net.dialogue.tick)
-table.insert(COOP.frameFns, COOP.revive.tick)
-table.insert(COOP.frameFns, function()
-	COOP.log.guard("spectate", COOP.spectate.tick)
-end)
-table.insert(COOP.frameFns, function()
-	COOP.log.guard("outline", COOP.pointer.tick)
-end)
-table.insert(COOP.frameFns, function(dt)
-	COOP.log.guard("sync log", COOP.net.syncLog.update, dt)
-end)
-table.insert(COOP.frameFns, COOP.agent.tick)
+COOP.hot.run("wire", COOP.wire)
+COOP.hot.flush() -- what main.lua does from here on isn't a module's (G.COOP below: a reload would undo it)
 
 COOP.log.info("---- co-op " .. COOP.VERSION .. " started, steam " .. (COOP.net.steam.available and ("ok as " .. COOP.net.steam.myName()) or ("unavailable: " .. tostring(COOP.net.steam.error))))
 

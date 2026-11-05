@@ -246,6 +246,23 @@ function St.connect(key)
 	return true
 end
 
+-- Joiner: the session opened but the host never hears us (a hello sent OK every 2 s, nothing back: a Steam route that
+-- went bad, playtest 2026-11-04). Throw that P2P session away and join again from the first _syn; the host takes
+-- a _syn from a known joiner as a rejoin (fresh connection).
+function St.restartJoin()
+	if St.role ~= "client" or not St.target then
+		return false
+	end
+
+	pcall(steam.close, St.target.id)
+	St.peers = {}
+	St.synTimer, St.synCount, St.joinStart = 0, 0, love.timer.getTime()
+	transport.traceUntil = love.timer.getTime() + transport.TRACE_SECS
+	COOP.log.info("steam: no reply to hello, reconnecting to " .. St.target.name)
+
+	return true
+end
+
 function St.close()
 	-- No CloseP2PSessionWithUser here: it discards the queued _bye, and the host then keeps the old
 	-- connection and mistakes a rejoin for a duplicate. Steam ends idle sessions by itself.
@@ -564,6 +581,11 @@ function transport.close()
 
 	backend = nil
 	transport.simQueue, transport.simLastReliable = {}, {} -- nothing held back reaches the next session
+end
+
+-- Joiner: start the connection over (backends that support it: Steam).
+function transport.restartJoin()
+	return backend and backend.restartJoin and backend.restartJoin() or false
 end
 
 -- Disconnect one peer (host: session full).

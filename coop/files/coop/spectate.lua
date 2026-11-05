@@ -171,8 +171,10 @@ end
 -- death was a teammate's. The camera keeps holding on the last to fall.
 local function enterGameOver()
 	local p = me()
+	local pvpG = COOP.native.G.PVP
 
-	if not p.state or p.state.id == "player_game_over" then
+	-- PVP rounds restart (or respawn) by themselves; R here would reset the level.
+	if not p.state or p.state.id == "player_game_over" or (pvpG and pvpG.match) then
 		return
 	end
 
@@ -185,10 +187,8 @@ local function enterGameOver()
 	p:setInputState(true)
 
 	-- The game's own "MISSION FAILURE / [R] Reset" comes from onGameOver, which this path skips: the one player who
-	-- can restart wasn't told how. Not in PVP: rounds restart by themselves.
-	local pvpG = COOP.native.G.PVP
-
-	if session.isHost() and p.createGameOverIndicator and not (pvpG and pvpG.match) then
+	-- can restart wasn't told how.
+	if session.isHost() and p.createGameOverIndicator then
 		COOP.log.guard("game over indicator", p.createGameOverIndicator, p)
 	end
 

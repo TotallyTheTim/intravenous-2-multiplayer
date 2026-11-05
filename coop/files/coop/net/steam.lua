@@ -51,6 +51,10 @@ if ffi then
 	pcall(ffi.cdef, "const char* SteamAPI_ISteamFriends_GetFriendRichPresence(void*, uint64_t, const char*);")
 	pcall(ffi.cdef, "bool SteamAPI_ISteamFriends_InviteUserToGame(void*, uint64_t, const char*);")
 	pcall(ffi.cdef, "uint8_t SystemFunction036(void*, uint32_t);") -- RtlGenRandom (advapi32): invite secrets
+	-- The mode argument only exists in newer SDKs; an older DLL never reads it (x64: an extra register argument).
+	pcall(ffi.cdef, "void SteamAPI_ISteamFriends_ActivateGameOverlayToWebPage(void*, const char*, int);")
+	pcall(ffi.cdef, "void* SteamAPI_ISteamClient_GetISteamUtils(void*, int32_t, const char*);")
+	pcall(ffi.cdef, "bool SteamAPI_ISteamUtils_IsOverlayEnabled(void*);")
 	pcall(ffi.cdef, "const char* GetCommandLineA();")
 	pcall(ffi.cdef, "uint32_t GetEnvironmentVariableA(const char*, char*, uint32_t);")
 
@@ -552,6 +556,17 @@ end
 
 function steam.openFriendsOverlay()
 	S.SteamAPI_ISteamFriends_ActivateGameOverlay(friends, "Friends")
+end
+
+-- A web page in the Steam overlay. False when it can't show (overlay off, no Steam, the test mock): the caller
+-- falls back to the system browser.
+function steam.openWebPage(url)
+	return steam.available and pcall(function()
+		local utils = S.SteamAPI_ISteamClient_GetISteamUtils(S.SteamClient(), S.SteamAPI_GetHSteamPipe(), "SteamUtils009")
+
+		assert(utils ~= nil and S.SteamAPI_ISteamUtils_IsOverlayEnabled(utils), "overlay off")
+		S.SteamAPI_ISteamFriends_ActivateGameOverlayToWebPage(friends, url, 0)
+	end) or false
 end
 
 function steam.send(id, data, reliable, channel)

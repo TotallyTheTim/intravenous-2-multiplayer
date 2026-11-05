@@ -744,8 +744,11 @@ session.on("loaded", function(msg)
 
 		local now, own = love.timer.getTime(), tonumber(msg.loadSecs) or 0
 		local load = snapshot.loadStart and snapshot.loadedAt >= snapshot.loadStart and snapshot.loadedAt - snapshot.loadStart
-		COOP.log.info(string.format("join timing P%d%s: host load %s, host wait %.1fs, transfer %.1fs, joiner load %.1fs, total %.1fs",
-			msg.n, msg.preload and " (alongside)" or "", load and string.format("%.1fs", load) or "-", math.max(0, sent - snapshot.loadedAt),
+		-- The host still loading (the joiner was faster): loadedAt is the previous level's, 73-160 s of "wait".
+		local fresh = snapshot.loadedAt and (load or not snapshot.loadStart)
+		local wait = fresh and string.format("%.1fs", math.max(0, sent - snapshot.loadedAt)) or "-"
+		COOP.log.info(string.format("join timing P%d%s: host load %s, host wait %s, transfer %.1fs, joiner load %.1fs, total %.1fs",
+			msg.n, msg.preload and " (alongside)" or "", load and string.format("%.1fs", load) or "-", wait,
 			now - sent - own, own, now - (load and snapshot.loadStart or sent)))
 	end
 end)
@@ -1027,11 +1030,27 @@ session.on("preloadok", function(msg)
 		end
 	end
 
-	-- Our own player: spot, health, loadout and keys as the host has it (down follows in the health stream).
+	-- Our own player: spot, health, loadout and keys as the host has it. Down in the record: down again here (players
+	-- own themselves, so no other machine's health stream does it: the joiner stood up with 0 hp, the host's copy too).
 	if msg.rec and COOP.players[1] then
 		local p = COOP.players[1]
 
 		COOP.log.guard("own player from host", COOP.players.api.applyRecord, p, msg.rec)
+
+		if msg.rec.dead and not p.dead then
+			COOP.log.info("net: down in the save, down again")
+			if COOP.revive then
+				COOP.revive.restoring = true
+			end
+
+			COOP.log.guard("saved down", p._die, p, {})
+
+			if COOP.revive then
+				COOP.revive.restoring = false
+			end
+
+			COOP.net.players.sendHP()
+		end
 
 		-- The reset checkpoint (F9 in place) still held the save's player, the host's: it takes ours.
 		if game.worldObject then

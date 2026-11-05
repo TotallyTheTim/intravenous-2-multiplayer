@@ -8,7 +8,9 @@ cd "$(dirname "$0")"
 if [[ "${1:-}" == "--remove" ]]; then rm -rf -- "$DEST"; echo "removed $DEST"; exit 0; fi
 python check.py >/dev/null || { python check.py; exit 1; }
 mkdir -p "$DEST"
-rm -rf -- "$DEST/files"
-cp -r files "$DEST/files"
+# Everything but files/agent/: the harness's command files live there while the games run (hot reload).
+mkdir -p "$DEST/files"
+find "$DEST/files" -mindepth 1 -maxdepth 1 ! -name agent -exec rm -rf -- {} +
+cp -r files/. "$DEST/files/"
 cp metadata "$DEST/metadata"
 echo "deployed to $DEST"

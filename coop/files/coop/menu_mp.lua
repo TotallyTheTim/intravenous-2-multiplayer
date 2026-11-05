@@ -17,33 +17,38 @@ local GOLD, GREEN, RED, GREY = ui_.COLORS.GOLD, ui_.COLORS.GREEN, ui_.COLORS.RED
 -- The name randomizer only knows two names.
 menu.RANDOM_NAMES = { "Steve", "Sean" }
 
-function menu.openJoinFriend()
-	local actions = {}
+-- Rows of the friend lists (Join friend, Invite friend) shown at once; more scroll.
+menu.LIST_ROWS = 10
 
+function menu.openJoinFriend()
+	local ui = ui_.panel("Join friend")
 	local friends, anyHosting = steam.friendsInGame(), false
 
 	for _, f in ipairs(friends) do
 		anyHosting = anyHosting or f.hosting
 	end
 
-	for _, f in ipairs(friends) do
-		-- Only when Steam told us about at least one host: otherwise everyone would read "not hosting".
-		local label = not anyHosting and T("Join %s", f.name) or f.hosting and T("Join %s (hosting)", f.name)
-			or T("Join %s (not hosting)", f.name)
+	if #friends == 0 then
+		ui.paragraph("No friends in Intravenous 2 right now", GREY)
+	else
+		ui.scroll(menu.LIST_ROWS * 35, function()
+			for _, f in ipairs(friends) do
+				-- Only when Steam told us about at least one host: otherwise everyone would read "not hosting".
+				local label = not anyHosting and T("Join %s", f.name) or f.hosting and T("Join %s (hosting)", f.name)
+					or T("Join %s (not hosting)", f.name)
 
-		actions[#actions + 1] = { label, function()
-			session.join("steam", f.key, f.name)
-			menu.open() -- back to the panel: "Connecting to ..." and the lobby once in
-		end }
+				ui.button(label, 10, W - 20, function()
+					session.join("steam", f.key, f.name)
+					menu.open() -- back to the panel: "Connecting to ..." and the lobby once in
+				end)
+				ui.row()
+			end
+		end, "joinFriend")
 	end
 
-	if #actions == 0 then
-		actions[1] = { "No friends in Intravenous 2 right now" }
-	end
-
-	actions[#actions + 1] = { "Refresh", menu.openJoinFriend }
-	actions[#actions + 1] = { "Back", function() menu.open("join") end }
-	menu.dialog("Join friend", actions)
+	ui.divider()
+	ui.buttonRow({ { "Refresh", menu.openJoinFriend }, { "Back", function() menu.open("join") end } })
+	ui.finish()
 end
 
 -- Steam friends to invite: { id, name, inGame }, the ones in Intravenous 2 first, then everyone by name.
@@ -90,10 +95,10 @@ end
 -- Kicking takes two clicks: X arms it ("Kick?"), a second click within KICK_CONFIRM seconds kicks. A stray click
 -- on a small button shouldn't throw a friend out.
 menu.KICK_CONFIRM = 4
--- Lobby rows the panel has room for. A host allowing more players gets the people who are in (up to this many) and
--- one "+N more" line instead of a row per open slot; players past it can't be kicked from the panel (ponytail:
--- no scrolling list yet, add one if sessions past 8 get real use).
+-- Lobby rows shown at once; more scroll (menuUI ui.scroll). A host allowing more players gets a row per player
+-- who is in and one "N open slots" line instead of a row per open slot.
 menu.LOBBY_ROWS = 8
+menu.PENDING_ROWS = 3 -- join requests shown at once
 
 -- Max-players values the host can pick: every one from lo (players already in, at least 2) to hi when they fit one
 -- row of buttons (8), else lo, the steps in between and hi (still at most 8).
@@ -141,6 +146,7 @@ local function sessionKey()
 	end
 
 	parts[#parts + 1] = tostring(armedKick())
+	parts[#parts + 1] = tostring(COOP.mods and COOP.mods.count())
 
 	return table.concat(parts, "|")
 end
@@ -317,52 +323,61 @@ function menu.open(view)
 		frame.coopRows = {}
 
 		local compact = session.maxPlayers > menu.LOBBY_ROWS
-		local shown, more = 0, 0
 
-		for n = 1, session.maxPlayers do
-			local e = session.roster[n]
+		ui.scroll(menu.LOBBY_ROWS * 34, function()
+			for n = 1, session.maxPlayers do
+				local e = session.roster[n]
 
-			if compact and (not e or shown >= menu.LOBBY_ROWS) then
-				more = more + (e and 1 or 0)
-			else
-				shown = shown + 1
-				label(tostring(n), 14, GREY)
+				if e or not compact then
+					label(tostring(n), 14, GREY)
 
-				if e then
-					local r = { swatch = ui.swatch(34, ui.y + 4, 26, 22, "#ffffff"), text = rowText(n, e) }
+					if e then
+						local r = { swatch = ui.swatch(34, ui.y + 4, 26, 22, "#ffffff"), text = rowText(n, e) }
 
-					r.swatch.drawColor = rowColor(n)
-					r.label = label(r.text, 70)
-					frame.coopRows[n] = r
+						r.swatch.drawColor = rowColor(n)
+						r.label = label(r.text, 70)
+						frame.coopRows[n] = r
 
-					if host and n ~= session.myId() then
-						if armed == n then
-							button("Kick?", W - 90, 80, function()
-								menu.kickArmed = nil
+						if host and n ~= session.myId() then
+							if armed == n then
+								button("Kick?", W - 90, 80, function()
+									menu.kickArmed = nil
 
-								if session.kick then
-									session.kick(n)
-								end
-							end).coopId = "kickConfirm" .. n
-							ui.swatch(W - 90, ui.y + 31, 80, 3, RED)
-						else
-							r.ping = label("", W - 120, GREY, "pixellari18")
-							button("X", W - 40, 30, function()
-								menu.kickArmed, menu.kickArmedAt = n, love.timer.getTime()
-							end).coopId = "kick" .. n
+									if session.kick then
+										session.kick(n)
+									end
+								end).coopId = "kickConfirm" .. n
+								ui.swatch(W - 90, ui.y + 31, 80, 3, RED)
+							else
+								r.ping = label("", W - 120, GREY, "pixellari18")
+								button("X", W - 40, 30, function()
+									menu.kickArmed, menu.kickArmedAt = n, love.timer.getTime()
+								end).coopId = "kick" .. n
+							end
 						end
+					else
+						label("open slot", 70, GREY)
 					end
-				else
-					label("open slot", 70, GREY)
-				end
 
-				row(host and 34 or 30)
+					row(host and 34 or 30)
+				end
 			end
-		end
+		end, "lobby")
 
 		if compact then
-			label(T("+%d more, %d open slots", more, session.maxPlayers - count()), 14, GREY)
+			label(T("%d open slots", session.maxPlayers - count()), 14, GREY)
 			row(30)
+		end
+
+		-- Joiners whose mods differ from the host's (coop/mods.lua): a notice and the list behind a button.
+		local differ = host and COOP.mods and COOP.mods.count() or 0
+
+		if differ > 0 then
+			label(T("Mods differ for %d player(s)", differ), 14, GOLD)
+			button("Show mods", W - 150, 140, function()
+				COOP.mods.open(view)
+			end).coopId = "showMods"
+			row()
 		end
 
 		row(10)
@@ -372,20 +387,23 @@ function menu.open(view)
 		if #pending > 0 then
 			heading("Waiting to join")
 
-			for _, p in ipairs(pending) do
-				label(tostring(p.name or T("A player")), 14, GOLD)
-				button("Accept", W - 190, 88, function()
-					if session.approve then
-						session.approve(p.key)
-					end
-				end).coopId = "accept"
-				button("Deny", W - 98, 88, function()
-					if session.deny then
-						session.deny(p.key)
-					end
-				end).coopId = "deny"
-				row()
-			end
+			-- Up to session.MAX_PENDING (8): under a full lobby that ran off a 720p-high screen.
+			ui.scroll(menu.PENDING_ROWS * 35, function()
+				for _, p in ipairs(pending) do
+					label(tostring(p.name or T("A player")), 14, GOLD)
+					button("Accept", W - 190, 88, function()
+						if session.approve then
+							session.approve(p.key)
+						end
+					end).coopId = "accept"
+					button("Deny", W - 98, 88, function()
+						if session.deny then
+							session.deny(p.key)
+						end
+					end).coopId = "deny"
+					row()
+				end
+			end, "pending")
 
 			row(6)
 		end
@@ -693,7 +711,7 @@ function menu.open(view)
 		return
 	end
 
-	-- Invite friend: a page of Steam friends, the ones playing Intravenous 2 first. The invite carries the code;
+	-- Invite friend: a list of Steam friends, the ones playing Intravenous 2 first. The invite carries the code;
 	-- whoever comes in still waits for the host's Accept.
 	if view == "invite" then
 		frame:setTitle(T("Invite friend"))
@@ -703,37 +721,20 @@ function menu.open(view)
 
 		list = ok and list or {}
 
-		local per = 8
-		local pages = math.max(1, math.ceil(#list / per))
-		local page = math.max(1, math.min(pages, menu.invitePage or 1))
-
-		menu.invitePage = page
-
-		for i = (page - 1) * per + 1, math.min(#list, page * per) do
-			local f = list[i]
-
-			button(f.name .. (f.inGame and T("  (playing)") or ""), 10, W - 20, function()
-				session.inviteFriend(f.id)
-				COOP.notify(T("Invite sent to %s", f.name), 4)
-			end)
-			row()
-		end
-
 		if #list == 0 then
 			paragraph("No Steam friends found.", GREY)
-		end
-
-		if pages > 1 then
-			button("<", 10, 60, function()
-				menu.invitePage = page - 1
-				menu.open("invite")
-			end)
-			label(string.format("%d/%d", page, pages), W / 2 - 16, GREY)
-			button(">", W - 70, 60, function()
-				menu.invitePage = page + 1
-				menu.open("invite")
-			end)
-			row()
+		else
+			-- The whole friend list (it was 8 a page): a few hundred buttons are still cheap.
+			ui.scroll(menu.LIST_ROWS * 35, function()
+				for _, f in ipairs(list) do
+					button(f.name .. (f.inGame and T("  (playing)") or ""), 10, W - 20, function()
+						session.inviteFriend(f.id)
+						COOP.notify(T("Invite sent to %s", f.name), 4)
+					end)
+					row()
+				end
+			end, "invite")
+			ui.divider()
 		end
 
 		button("Back", 10, W - 20, function()
@@ -792,7 +793,7 @@ function menu.open(view)
 			-- session.lua offers that.
 			if session.inviteFriend then
 				button("Invite friend", 10, W - 20, function()
-					menu.invitePage = 1
+					ui_.scrollAt.invite = nil -- from the top
 					menu.open("invite")
 				end)
 			else
@@ -1000,6 +1001,16 @@ if mainMenu and mainMenu.ingameMenuCreators then
 		end
 
 		return ok and b or nil
+	end
+
+	-- A hot reload (test builds) runs this file again: drop the button an earlier run of this file put in.
+	local dbg = COOP.native and COOP.native.G and COOP.native.G.debug
+	local here = dbg and dbg.getinfo(1, "S").source
+
+	for i = #creators, 1, -1 do
+		if here and type(creators[i]) == "function" and dbg.getinfo(creators[i], "S").source == here then
+			table.remove(creators, i)
+		end
 	end
 
 	-- Next to Quit, the last button.

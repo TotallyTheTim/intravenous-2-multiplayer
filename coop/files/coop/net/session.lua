@@ -81,6 +81,7 @@ local RELAY = {
 	took = true, npcs = true, ndie = true, nfire = true, ntalk = true, nrem = true, nchk = true,
 	doors = true, cams = true, boxes = true, boxset = true, cambreak = true, caught = true, lomenu = true, dbreak = true, knife = true, npose = true,
 	mfail = true,
+	ping = true, -- coop/ping.lua
 	pdmg = true, -- pvp mod: damage that was actually applied, so every screen's round board matches
 	pmine = true, -- pvp mod: a motion mine went off
 }
@@ -408,6 +409,7 @@ function session.join(kind, target, label, secret)
 	session.joinStartedAt = love.timer.getTime()
 	session.roster, session.keyToId, session.myAssignedId = {}, {}, nil
 	session.joinSecret = type(secret) == "string" and secret or nil
+	session.helloTries, session.helloRestarts = 0, 0
 	transport.connect(kind, target)
 	setState("connecting", label or target)
 end
@@ -939,8 +941,18 @@ function session.tick(dt)
 	-- hung in the handshake). The host ignores repeats, so resend until welcomed.
 	if session.isClient() and session.state == "handshake" and not session.myAssignedId
 		and love.timer.getTime() - (session.helloAt or 0) > 2 then
-		COOP.log.info("net: no welcome yet, resending hello")
-		sendHello()
+		session.helloTries = (session.helloTries or 0) + 1
+
+		-- Still nothing after HELLO_TRIES (~6 s): the connection itself is bad, not one lost packet. Reconnect from
+		-- scratch (twice at most, then the usual give-up).
+		if session.helloTries > session.HELLO_TRIES and (session.helloRestarts or 0) < 2 and transport.restartJoin() then
+			session.helloRestarts = (session.helloRestarts or 0) + 1
+			session.helloTries = 0
+			setState("connecting", session.joinLabel)
+		else
+			COOP.log.info("net: no welcome yet, resending hello")
+			sendHello()
+		end
 	end
 
 	-- A joiner that stops hearing from the host (crash, cable) learned it only at the transport timeout, 60 s later.
@@ -987,6 +999,7 @@ function session.tick(dt)
 end
 
 session.LOST_AFTER = 12
+session.HELLO_TRIES = 3 -- hellos (2 s apart) without a welcome before a joiner reconnects from scratch
 
 -- Ping from this screen to player n in ms (nil: unknown or this player).
 function session.pingTo(n)

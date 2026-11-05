@@ -4,7 +4,7 @@
 
 local browser = {
 	REFRESH_EVERY = 15, -- seconds between automatic searches while the list is open
-	MAX_ROWS = 8, -- ponytail: no scrolling; joinable games sort first, so the hidden ones are mostly full
+	MAX_ROWS = 8, -- rows shown at once; more scroll
 	WIDTH = 640,
 }
 COOP.browser = browser
@@ -64,36 +64,33 @@ local function render()
 		ui.label("Players", 380, C.GREY, "pixellari18")
 		ui.row(26)
 
-		for i = 1, math.min(#games, browser.MAX_ROWS) do
-			local g = games[i]
-			local full = g.n >= g.max
+		-- Host names and levels are other players' text: never through T's format.
+		local clip = COOP.net.session.cleanName
 
-			-- Host names and levels are other players' text: never through T's format.
-			local clip = COOP.net.session.cleanName
+		ui.scroll(browser.MAX_ROWS * 35, function()
+			for _, g in ipairs(games) do
+				local full = g.n >= g.max
 
-			ui.label(g.name ~= "" and clip(g.name, 16) or "?", 10)
-			ui.label(clip(g.level, 24), 200, C.GREY, "pixellari18")
-			ui.label(string.format("%d/%d", g.n, g.max), 380, full and C.RED or nil)
-			ui.label(g.cc, 440, C.GREY, "pixellari18")
+				ui.label(g.name ~= "" and clip(g.name, 16) or "?", 10)
+				ui.label(clip(g.level, 24), 200, C.GREY, "pixellari18")
+				ui.label(string.format("%d/%d", g.n, g.max), 380, full and C.RED or nil)
+				ui.label(g.cc, 440, C.GREY, "pixellari18")
 
-			if g.approval then
-				ui.label("approval", 475, C.GOLD, "pixellari18")
+				if g.approval then
+					ui.label("approval", 475, C.GOLD, "pixellari18")
+				end
+
+				if full then
+					ui.label("Full", browser.WIDTH - 70, C.RED)
+				else
+					ui.button("Join", browser.WIDTH - 80, 70, function()
+						browser.join(g)
+					end)
+				end
+
+				ui.row()
 			end
-
-			if full then
-				ui.label("Full", browser.WIDTH - 70, C.RED)
-			else
-				ui.button("Join", browser.WIDTH - 80, 70, function()
-					browser.join(g)
-				end)
-			end
-
-			ui.row()
-		end
-
-		if #games > browser.MAX_ROWS then
-			ui.paragraph(T("%d more not shown", #games - browser.MAX_ROWS), C.GREY)
-		end
+		end, "browser")
 	end
 
 	ui.divider()

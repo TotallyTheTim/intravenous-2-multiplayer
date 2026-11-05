@@ -84,9 +84,15 @@ end
 
 -- Enter on the open line.
 function chat.submit()
-	local s = session.cleanName(chat.text, chat.MAX_BYTES):match("^%s*(.-)%s*$")
+	local s = chat.text
 
 	chat.close()
+	chat.say(s)
+end
+
+-- A line from this player: typed, or a mod link from the mod differences window (coop/mods.lua).
+function chat.say(s)
+	s = session.cleanName(s, chat.MAX_BYTES):match("^%s*(.-)%s*$")
 
 	if s == "" or not session.role then
 		return

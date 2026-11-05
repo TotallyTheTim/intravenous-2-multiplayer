@@ -118,6 +118,22 @@ events:addFunctionReceiver(sd, function()
 	sd.history = {}
 end, game.EVENTS.FINISHED_LOAD)
 
+-- The level is over: a joiner's dialogue still open closes (Tim, 2026-11-05: map12 confront_emmett, the joiner sat on a
+-- line the host was long past, on top of the results screen, and the host's results waited for it "in a conversation";
+-- nothing would ever advance it). Its queued host picks go with it.
+events:addFunctionReceiver({}, function()
+	local h = G.dialogueHandler
+
+	if session.isClient() and h and h.currentDialogue then
+		local d = h.currentDialogue
+		COOP.log.info("dialogue: level over, closing " .. tostring(d.questionData and d.questionData.id) .. " (the host is past it)")
+		COOP.log.guard("dialogue close at level end", h.reset, h)
+		COOP.banner = COOP.banner ~= sd.WAIT_TEXT and COOP.banner or nil
+	end
+
+	sd.queue = {}
+end, game.EVENTS.LEVEL_FINISHED)
+
 -- A cutscene starting on the host begins a new pick history.
 function sd.onCutsceneStarted()
 	sd.history = {}

@@ -32,6 +32,11 @@ local RU = {
 	["Cancel"] = "Отмена",
 	["Host settings"] = "Настройки хоста",
 	["Chat (co-op)"] = "Чат (кооп)",
+	["Ping (co-op)"] = "Метка (кооп)",
+	["enemy"] = "враг",
+	["civilian"] = "гражданский",
+	["body"] = "тело",
+	["door"] = "дверь",
 	["Max players"] = "Игроков",
 	["Friendly fire"] = "Друж. огонь",
 	["On"] = "Вкл",
@@ -55,7 +60,20 @@ local RU = {
 		"'Авто' даёт цвет вашего номера игрока: голубой, оранжевый, зелёный или розовый.",
 	["Lobby  %d/%d"] = "Лобби  %d/%d",
 	["open slot"] = "свободно",
-	["+%d more, %d open slots"] = "+%d ещё, свободно: %d",
+	["%d open slots"] = "свободно мест: %d",
+	-- Mod differences (coop/mods.lua)
+	["Mods differ for %d player(s)"] = "Другие моды у игроков: %d",
+	["Show mods"] = "Моды",
+	["Workshop item %s"] = "Предмет Мастерской %s",
+	["%s has different mods - see the player list"] = "У %s другие моды - см. список игроков",
+	["Mod differences"] = "Различия в модах",
+	["Joiners whose mods differ from yours. Map packs aren't compared."] =
+		"Игроки, у которых моды не совпадают с вашими. Наборы карт не сравниваются.",
+	["They have, you don't:"] = "Есть у них, нет у вас:",
+	["You have, they don't:"] = "Есть у вас, нет у них:",
+	["Send to chat"] = "В чат",
+	["Open in browser"] = "Открыть",
+	["local mod"] = "локальный мод",
 	["Host rules"] = "Правила хоста",
 	["Friendly fire %s   Outlines %s   Lives %s"] = "Друж. огонь: %s  Контуры: %s  Жизни: %s",
 	["on"] = "вкл",
@@ -87,6 +105,10 @@ local RU = {
 	["session full (%d players)"] = "сессия заполнена (игроков: %d)",
 	["%s joined"] = "%s присоединился",
 	["%s left the game"] = "%s покинул игру",
+	-- Shop purchases unlocked for the team (gear.lua)
+	["%s unlocked %s (%s) for %s (%s)"] = "%s открыл %s (%s) для %s (%s)",
+	["%s unlocked %s (%s)"] = "%s открыл %s (%s)",
+	["ammo"] = "патроны",
 	["%s joined the game"] = "%s присоединился к игре",
 	["The host left the game"] = "Хост вышел из игры",
 
@@ -200,7 +222,6 @@ local RU = {
 	["OUT"] = "ВЫБЫЛ",
 	["%s wants to join"] = "%s хочет присоединиться",
 	["Pause menu > Players"] = "Меню паузы > Игроки",
-	["Getting the host's unlocks..."] = "Получаем открытое снаряжение хоста...",
 
 	-- ==== NETWORK AGENT STRINGS: the main session adds the network layer's new strings here ====
 	-- Server browser (coop/menu_browser.lua, coop/net/lobby.lua)
@@ -216,7 +237,6 @@ local RU = {
 	["approval"] = "по одобрению",
 	["Full"] = "Мест нет",
 	["Join"] = "Войти",
-	["%d more not shown"] = "ещё %d не показано",
 	["Joining %s..."] = "Подключение к %s...",
 	["Couldn't join that game: %s"] = "Не удалось войти в эту игру: %s",
 	["Steam unavailable"] = "Steam недоступен",

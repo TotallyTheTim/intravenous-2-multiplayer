@@ -276,7 +276,20 @@ function players.spawn(slot)
 		plan.rec and (plan.rec.dead and " (saved, down)" or " (saved)") or plan.new and " (new player)" or ""))
 
 	if plan.rec and plan.rec.dead then
+		-- As applied state (like a net death): a copy's _die is otherwise ignored (only its owner says it died), and
+		-- the copy stood at 0 hp. The record the joiner gets then says down, and it downs itself (net/snapshot.lua).
+		local sync = COOP.net.players
+		local was = sync and sync.applying
+
+		if sync then
+			sync.applying = true
+		end
+
 		COOP.log.guard("saved down", p2._die, p2, {})
+
+		if sync then
+			sync.applying = was
+		end
 	end
 end
 
@@ -546,6 +559,35 @@ local function npcCollision(off)
 	end
 end
 
+-- While a cutscene runs on this screen, player bodies are sensors (Tim, 2026-11-05): every player move in a scene is
+-- scripted (setPos walks, snaps, a teammate's stream), and a solid body grazing a desk or a wall corner on the way got
+-- shoved back by the physics every frame (the flicker). Spots are checked for room (sync_world sw.roomFor), so a
+-- player ends the scene clear of the furniture. fixture -> its own sensor flag, put back when the scene ends.
+local ghostFixtures = setmetatable({}, { __mode = "k" })
+
+local function sceneGhosts(on)
+	if on then
+		for _, p in ipairs(players.all()) do
+			if p.body and not p.body:isDestroyed() then
+				for _, f in ipairs(p.body:getFixtures()) do
+					if ghostFixtures[f] == nil then
+						ghostFixtures[f] = f:isSensor()
+						f:setSensor(true)
+					end
+				end
+			end
+		end
+	elseif next(ghostFixtures) then
+		for f, was in pairs(ghostFixtures) do
+			if not f:isDestroyed() then
+				f:setSensor(was)
+			end
+
+			ghostFixtures[f] = nil
+		end
+	end
+end
+
 local BULLET_HITABLE = COOP.native.G.world.PHYS_CATEGORIES.BULLET_HITABLE
 local GHOST_CATEGORY = playerActor.P_CATEGORY - BULLET_HITABLE
 
@@ -598,6 +640,7 @@ local function applyCollisionMode()
 	end
 
 	npcCollision(off and cutscene.state:getCutscene() ~= nil)
+	sceneGhosts(cutscene.state:getCutscene() ~= nil)
 	wasOff = off
 end
 
@@ -1067,8 +1110,16 @@ function playerActor._die(self, info)
 	end
 
 	local survivor = nearestAlive(self)
+	local pvpG = COOP.native.G.PVP
 
-	if not survivor then
+	-- Before anything is dropped (bled out / no lives: deathDrop): what this player carries out if the level ends
+	-- with it still down.
+	if self == P[1] and not (pvpG and pvpG.match) and COOP.net.players then
+		COOP.net.players.takeDownCarry(self)
+	end
+
+	-- PVP: never the game's own death (slow motion, "press R"); the mode respawns or restarts the round itself.
+	if not survivor and not (pvpG and pvpG.match) then
 		return origDie(self, info)
 	end
 
@@ -1194,6 +1245,18 @@ do
 		end
 
 		return origEnable(self, ...)
+	end
+
+	-- Closing the weapon wheel / inventory blur resets time to this; for a dead player that is the 0.7 death slow
+	-- motion, which nothing set back while spectating or after a PVP respawn.
+	local origTarget = playerActor.getTargetTimescale
+
+	function playerActor.getTargetTimescale(self, ...)
+		if COOP.net.session.ready() then
+			return 1
+		end
+
+		return origTarget(self, ...)
 	end
 end
 

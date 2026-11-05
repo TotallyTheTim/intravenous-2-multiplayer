@@ -172,7 +172,8 @@ end
 
 -- This machine's own player just went down (players.lua, before setBody). Uses a life; none left: out for good.
 function rv.onDown(p)
-	if p ~= P[1] then
+	-- rv.restoring: a down put back from a save (net/snapshot.lua) was counted before the save: no life used, no drop.
+	if p ~= P[1] or rv.restoring then
 		return
 	end
 

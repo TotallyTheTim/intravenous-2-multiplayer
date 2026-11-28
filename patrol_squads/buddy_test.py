@@ -110,6 +110,22 @@ local cv = G.npcStates.registeredByID.goon_combat_cover COOP.cvu = 0
 if cv and not cv._cvBase then cv._cvBase = cv.update cv.update = function(self, ...) local w = self.actor:getWeapon() if w and w:isReloading() then COOP.cp = (COOP.cp or 0) + 1 end if (self.actor._buddyCoverUntil or 0) > G.game.levelTime then COOP.cvu = COOP.cvu + 1 end return cv._cvBase(self, ...) end end"""
     m.cmd(pid, HW, 0.4)
     print("setup:", m.lua_out(pid, SETUP, 1.5), flush=True)
+    # per frame: every reload start / stop of the pair, with state, mag and the other one's reload
+    m.cmd(pid, r"""COOP.rev = {} COOP.rwas = {} table.insert(COOP.frameFns, function() local pair = COOP.buddyPair if not pair then return end
+for i, b in ipairs(pair) do local w = b:getWeapon() local r = w and w:isReloading() or false
+if r ~= (COOP.rwas[i] or false) and #COOP.rev < 400 then local o = pair[3 - i] local ow = o and o:getWeapon()
+COOP.rev[#COOP.rev + 1] = string.format('%.2f %s %s %s mag=%d pre=%s other_rel=%s', COOP.native.G.game.levelTime, b:getID():sub(-4), r and 'START' or 'stop', b.state and b.state.id or '?', w:getMag(), tostring(b._buddyPreCover and true or false), tostring(ow and ow:isReloading())) end
+COOP.rwas[i] = r end end)""", 0.5)
+    FIXED = next((a[8:] for a in sys.argv if a.startswith("--fixed=")), None)  # ax,ay,bx,by,px,py: same fight every run
+    if FIXED:
+        ax, ay, bx, by, px, py = FIXED.split(",")
+        PIN = (f"local a, b = COOP.buddyPair[1], COOP.buddyPair[2] a:setPos({ax}, {ay}) b:setPos({bx}, {by}) "
+               "for _, g in ipairs({ a, b }) do if g.body then g.body:setLinearVelocity(0, 0) end g:setPath(nil) g:setTargetPos(nil, nil) "
+               "local w = g:getWeapon() if w then w.mag = w.magSize end end "
+               f"COOP.buddySpots = {{ {{ {px}, {py} }} }}")
+        m.cmd(pid, PIN, 0.6)
+        print("fixed:", m.lua_out(pid, "(function() local o = {} for _, g in ipairs(COOP.buddyPair) do local x, y = g:getPos() local w = g:getWeapon() "
+                                       "o[#o + 1] = string.format('%s %.0f,%.0f mag=%s', g:getID(), x, y, tostring(w and w:getMag())) end return table.concat(o, ' | ') end)()", 0.5), flush=True)
     for k in range(1, 13):
         m.cmd(pid, f"local s = COOP.buddySpots[{k}] if s then local p = COOP.players[1] p:setPos(s[1], s[2]) if p.body then p.body:setLinearVelocity(0, 0) end "
                    "for _, b in ipairs(COOP.buddyPair) do b:setSightPos(s[1], s[2]) if b.state and b.state.goToCombat then b.state:goToCombat() end end end", 1.5)
@@ -117,11 +133,24 @@ if cv and not cv._cvBase then cv._cvBase = cv.update cv.update = function(self, 
         print(f"  spot {k}: seen={seen}", flush=True)
         if seen == "true":
             break
+    if FIXED:  # (again: the goons were mid-walk; the fight starts here)
+        m.cmd(pid, PIN, 0.3)
+        print("fixed again:", m.lua_out(pid, "(function() local o = {} for _, g in ipairs(COOP.buddyPair) do local x, y = g:getPos() "
+                                             "o[#o + 1] = string.format('%s %.0f,%.0f', g:getID(), x, y) end return table.concat(o, ' | ') end)()", 0.3), flush=True)
+    if "--side" in sys.argv:  # buddy shoulder to shoulder with the first one, square to the player, so both can fire
+        print("side:", m.lua_out(pid, r"""(function() local a, b = COOP.buddyPair[1], COOP.buddyPair[2] local p = COOP.players[1]
+local ax, ay = a:getCenter() local px, py = p:getCenter() local dx, dy = px - ax, py - ay local d = math.sqrt(dx * dx + dy * dy)
+local G = COOP.native.G
+for _, s in ipairs({ 45, -45, 60, -60, 35, -35, 80, -80, 100, -100, 120, -120 }) do local x, y = ax - dy / d * s, ay + dx / d * s
+local cx, cy = a.grid:worldToGrid(x, y) local free = a.pfGrid[a.grid:getTileIndex(cx, cy)] == 0
+if free and not p:runGenericRaycast(px, py, x, y, p, G.world.BITMASK_WORLD, p).fixture then b:setPos(x, y) if b.body then b.body:setLinearVelocity(0, 0) end
+return string.format("buddy at %.0f,%.0f (side %d), player %.0f px away at %.0f,%.0f", x, y, s, d, px, py) end end
+return "no free side spot" end)()""", 1.0), flush=True)
     LOG = r'''(function() local G = COOP.native.G local T = G.game._buddyTactics local o = {} local t = G.game.levelTime
 for _, b in ipairs(COOP.buddyPair or {}) do local w = b:getWeapon() local x, y = b:getPos()
-o[#o + 1] = string.format("%s %s hp=%.0f mag=%s/%s rel=%s cover=%s pos=%.0f,%.0f", b:getID():sub(-6), b.state and b.state.id or "?", b.health or -1,
-tostring(w and w:getMag()), tostring(w and w.magSize), tostring(w and w:isReloading()), tostring((b._buddyCoverUntil or 0) > t), x, y) end
-local s = T.stats return string.format("t=%.1f lof=%d held=%d covers=%d supp=%d early=%d fallback=%d | ", t, s.lofBlocked, s.topupHeld, s.covers, s.suppress, s.early or 0, s.fallback or 0) .. table.concat(o, " || ") end)()'''
+local e = b:getBestEnemy() local q = COOP.players[1] local qx, qy = q:getPos() o[#o + 1] = string.format("d=%.0f %s %s hp=%.0f mag=%s/%s rel=%s cover=%s pre=%s seen=%s pos=%.0f,%.0f", math.sqrt((qx - x) ^ 2 + (qy - y) ^ 2), b:getID():sub(-6), b.state and b.state.id or "?", b.health or -1,
+tostring(w and w:getMag()), tostring(w and w.magSize), tostring(w and w:isReloading()), tostring((b._buddyCoverUntil or 0) > t), tostring(b._buddyPreCover and true or false), tostring(b:getEnemyInSight() and true or false), x, y) end
+local s = T.stats return string.format("t=%.1f lof=%d held=%d covers=%d pre=%d crel=%d seenrej=%d far=%d early=%d fallback=%d | ", t, s.lofBlocked, s.topupHeld, s.covers, s.preCover or 0, s.coverReload or 0, s.coverSeen or 0, s.coverTooFar or 0, s.early or 0, s.fallback or 0) .. table.concat(o, " || ") end)()'''
     # line of fire: second buddy straight between the first and the player
     if GIF:
         m.cmd(pid, "local keep = {} for _, b in ipairs(COOP.buddyPair) do keep[b] = true end "
@@ -162,7 +191,7 @@ t - (b._lofBlockedAt or -99), tostring(st.tasksPresent), tostring(st.id), tostri
     t0 = time.time()
     while time.time() - t0 < (0 if "--fire" in sys.argv else SECONDS):
         print(m.lua_out(pid, LOG, 0.3), flush=True)
-        time.sleep(0.7)
+        time.sleep(0.2)
 
     if GIF:
         rec.wait(timeout=SECONDS + 60)
@@ -174,6 +203,7 @@ t - (b._lofBlockedAt or -99), tostring(st.tasksPresent), tostring(st.id), tostri
         print("gif:", gif, gif.exists() and f"{gif.stat().st_size / 1e6:.1f} MB", flush=True)
     print("stats:", m.lua_out(pid, "(function() local s = COOP.native.G.game._buddyTactics.stats local o = {} for k, v in pairs(s) do o[#o + 1] = k .. '=' .. v end return table.concat(o, ' ') end)()", 0.5), flush=True)
     print("covering handleWeapon outcomes:", m.lua_out(pid, "(function() local o = {} for k, v in pairs(COOP.hw) do o[#o + 1] = k .. '=' .. v end return table.concat(o, ' ') .. ' | frames covering while in cover state: ' .. COOP.cvu .. ' | reloader cover points: ' .. tostring(COOP.cp) end)()", 0.6), flush=True)
+    print("reload events:", *m.lua_out(pid, "table.concat(COOP.rev, ' ## ')", 1.0).split(" ## "), sep="\n  ", flush=True)
     print("goon-on-goon hits:", m.lua_out(pid, "table.concat(COOP.tk, ' ; ')", 0.6), flush=True)
     print("errors:", m.lua_out(pid, "tostring(COOP.log and COOP.log.errors or 0)", 0.5), flush=True)
 finally:

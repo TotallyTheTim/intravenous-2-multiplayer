@@ -139,7 +139,7 @@ SimState.mtindex = { __index = SimState }
 -- AI off (vision, cover search and shooting are not simulated): only tasks (path, door) run. A goon in a house-clearing
 -- push runs combat.update, which tactics.lua replaces with the drill (pushUpdate).
 SimState.update = function(self, dt)
-	if self.actor._hcPush and SIM.tactics then return COMBAT.update(self, dt) end
+	if (self.actor._hcPush or self.actor._pt) and SIM.tactics then return COMBAT.update(self, dt) end -- (patrol.lua squads too)
 	self:updateTasks(dt)
 end
 SimState.checkVisionEnemies = function() end

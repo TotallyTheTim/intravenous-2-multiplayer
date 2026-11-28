@@ -21,7 +21,11 @@ local LOF_DEFAULT = 600 -- px of line checked when the shot has no known target
 local SIDESTEP = 0.35 -- s of stepping aside after a blocked shot
 local SUPPRESS_HUNCH = 4 -- s: a covering goon suppresses a last-known spot at most this old
 local COVER_SLOW = 2 -- covering fire: shots this much further apart (slower, the recoil settles: more accurate)
+T.PRE_COVER = true -- (Tim) medium range: walk to cover before the mag runs dry, reload there
+local PRE_SHARE, PRE_BUDGET, PRE_RETRY, PRE_MAX = 0.6, 240, 2, 3 -- start at 60 % of the mag; px of path he walks for it at most; s between tries; s of walking before he reloads anyway
+T.COVER_LOS = true -- reload cover must break the enemy's line of sight (Tim 2026-11-28)
 local STAGGER = 0.5 -- reload early (not empty) below this share of the mag while the buddies have more than it
+local LOW = 0.2 -- (game 0.8.12) below this share reload whenever no buddy is reloading: both low, or shooting on the walk to cover, ran them dry
 
 -- Pure grouping (tests run it outside the game). list: { { id, x, y, squad, prev } } where prev is a key shared by
 -- last round's groupmates; canSee(a, b). Returns a list of groups (lists of entries), sizes 1-3.
@@ -421,7 +425,12 @@ function combat.handleReloading(self, w, ...)
 	local mine = buddiesOf(a)
 
 	-- in cover with the enemy out of sight: top up below 3/4 (the game waits 5 s without a sighting first)
-	if not was and not w:isReloading() and self.id == "goon_combat_cover" and not a:getEnemyInSight()
+	-- (walking to cover to reload: once the enemy can't see him, or he's there, or the walk never started / stalled -
+	-- game 0.8.12: the game's cover spots rarely hide him from a peeking player, waiting for that shot him dry)
+	local pre = a._buddyPreCover and game.levelTime - ((a._buddyPreTry or 0) - PRE_RETRY)
+	pre = pre and (self.id ~= "goon_combat" or (pre > 0.5 and not self.goingToCover and not self.searchingCover) or pre > PRE_MAX)
+
+	if not was and not w:isReloading() and (pre or (self.id == "goon_combat_cover" or a._buddyPreCover) and not a:getEnemyInSight())
 		and w:getMag() < w:getAlmostFullMagSize() then
 		local free = true
 
@@ -442,7 +451,8 @@ function combat.handleReloading(self, w, ...)
 	end
 
 	-- staggered: reload early while every buddy still has more than STAGGER of its mag (and none is reloading)
-	if not was and not w:isReloading() and w:getMag() < STAGGER * w:getMagSize() and #mine > 1 then
+	-- (not while he walks to cover to reload there: the pre-cover move, unless he runs dry)
+	if not was and not w:isReloading() and w:getMag() < STAGGER * w:getMagSize() and #mine > 1 and not a._buddyPreCover then
 		local others = true
 
 		for _, m in ipairs(mine) do
@@ -459,6 +469,14 @@ function combat.handleReloading(self, w, ...)
 			T.stats.early = (T.stats.early or 0) + 1
 			r = false
 		end
+	end
+
+	-- (the buddy-reloading case returned above: here nobody else is reloading)
+	if not was and not w:isReloading() and w:getMag() <= LOW * w:getMagSize() and #mine > 1 then
+		w:reload()
+		a:rollReloadTalkDelay()
+		T.stats.low = (T.stats.low or 0) + 1
+		r = false
 	end
 
 	if not was and w:isReloading() then
@@ -489,10 +507,33 @@ function combat.onCoverSearchFinished(self, point, ...)
 
 		local px, py = point:getCenter()
 		local cx, cy = a:getCenter()
+		-- (the walk there, not the straight line: round a corner the path is longer - T.walkDist when it's loaded)
+		local walk = T.walkDist and T.walkDist(a, px, py) or math.sqrt((px - cx) ^ 2 + (py - cy) ^ 2)
 
-		if math.sqrt((px - cx) ^ 2 + (py - cy) ^ 2) > budget then
+		if walk > budget then
 			self.searchingCover = false
 			T.stats.coverTooFar = (T.stats.coverTooFar or 0) + 1
+
+			return false
+		end
+
+		-- (Tim: reload cover breaks the sightlines: a point the enemy can still see is no cover, reload where he is)
+		local hx, hy = a:getBestHunch()
+
+		-- (game 0.8.12: the house walls alone passed low cover the player sees over; the game's own view ray,
+		-- enemy -> spot at the enemy's height, catches that. Doors still count as open via the house check.)
+		local e = a:getBestEnemy()
+		local seen = hx and T.sightBlocked and not T.sightBlocked(hx, hy, px, py, true)
+
+		if not seen and e and e.runGenericRaycastNoObject and e.getCenter then
+			local ex, ey = e:getCenter()
+			seen = not e:runGenericRaycastNoObject(ex, ey, px, py, e:getVirtualHeight(), 0,
+				world.BITMASK_WORLD + world.PHYS_CATEGORIES.INVISIBLEWALL, e).fixture
+		end
+
+		if T.COVER_LOS and seen then
+			self.searchingCover = false
+			T.stats.coverSeen = (T.stats.coverSeen or 0) + 1
 
 			return false
 		end
@@ -540,6 +581,38 @@ local function afterUpdate(self, dt)
 	local w = a:getWeapon()
 	local e0 = a:getBestEnemy()
 
+	-- before it: at medium range a goon down to PRE_SHARE of his mag walks to cover out of the enemy's sight (still
+	-- shooting) while a buddy keeps firing, and reloads there (Tim: "cover themselves into reloading"). One of a pair
+	-- at a time, never while the buddy reloads or walks to cover himself.
+	if T.PRE_COVER and self.id == "goon_combat" and w and e0 and not w:isReloading() and not a._buddyPreCover
+		and (a._buddyPreTry or 0) <= game.levelTime and w:getMag() > 0 and w:getMag() <= PRE_SHARE * w:getMagSize() and not a:getCoverPoint()
+		and not self.goingToCover and not self.searchingCover then
+		local hx, hy = a:getBestHunch()
+		local cx, cy = a:getCenter()
+		local d = hx and math.sqrt((hx - cx) ^ 2 + (hy - cy) ^ 2) or 0
+		local covered = false
+
+		for _, m in ipairs(buddiesOf(a)) do
+			local mw = m ~= a and not m.dead and m:getWeapon()
+
+			if mw and not mw:isReloading() and not m._buddyPreCover then
+				covered = true
+			end
+		end
+
+		if covered and T.reloadCover(d, w:getWeaponBlock() > 0 and w:getWeaponBlock() or 1.7, w.rangeMin) then
+			a._buddyPreCover, a._buddyCoverBudget, a._buddyPreTry = true, PRE_BUDGET, game.levelTime + PRE_RETRY
+			self.canSearchCover, self.coverSearchTime = true, 0
+			self:handleCoverSearch(e0, dt)
+			T.stats.preCover = (T.stats.preCover or 0) + 1
+		end
+	end
+
+	-- (done: reloaded, or the mag up again)
+	if a._buddyPreCover and w and not w:isReloading() and w:getMag() > PRE_SHARE * w:getMagSize() then
+		a._buddyPreCover = nil
+	end
+
 	if self.id == "goon_combat" and w and w:isReloading() and e0 and not a:getCoverPoint()
 		and not self.goingToCover and not self.searchingCover and not a._buddyCoverSought then
 		a._buddyCoverSought = true
@@ -563,7 +636,7 @@ local function afterUpdate(self, dt)
 		self.canSearchCover, self.coverSearchTime = true, 0
 		self:handleCoverSearch(e0, dt)
 		T.stats.fallback = (T.stats.fallback or 0) + 1
-	elseif not (w and w:isReloading()) then
+	elseif not (w and w:isReloading()) and not a._buddyPreCover then -- (walking to cover to reload: keep its budget)
 		a._buddyCoverSought, a._buddyCoverBudget, a._buddyCoverSearched = nil, nil, nil
 	end
 
@@ -588,6 +661,8 @@ local function afterUpdate(self, dt)
 		end
 	end
 end
+
+T.afterUpdate = afterUpdate -- (tests: bench/gsim/reload_test.py)
 
 for _, cls in ipairs({ combat, cover, peek }) do
 	if cls then
@@ -699,6 +774,40 @@ local function buildings(w)
 end
 
 T.buildings = buildings
+
+-- Does something opaque (a wall, a closed door; not low furniture: houses.lua's sight grid) stand between two points?
+-- doorsOpen: every door counts as open (cover: a door gets opened - by the goon going there, too - it's no wall)
+local ALL_OPEN = setmetatable({}, { __index = function() return true end })
+
+function T.sightBlocked(x1, y1, x2, y2, doorsOpen)
+	local w = game.worldObject
+	local B = buildings(w)
+
+	if not B then
+		return false
+	end
+
+	local open = doorsOpen and ALL_OPEN or {}
+
+	if not doorsOpen then
+		for _, d in ipairs(w:getObjects()) do
+			if d.DOOR and (d.opened or d.moving) and d.getID then
+				open[d:getID()] = true
+			end
+		end
+	end
+
+	local dx, dy = x2 - x1, y2 - y1
+	local d = math.sqrt(dx * dx + dy * dy)
+
+	for s = 8, d - 8, 8 do
+		if H.opaque(B, B.g.index(x1 + dx * s / d, y1 + dy * s / d), open) then
+			return true
+		end
+	end
+
+	return false
+end
 
 local pushes = {} -- active pushes (one per building)
 
@@ -4435,7 +4544,8 @@ local function narrowAt(x, y, hx, hy)
 end
 
 function T.blobSteer(a, mates)
-	local BL = T.BLOB
+	-- (a push may carry its own blob settings over T.BLOB: patrol squads walk tighter than a house clear)
+	local BL = a._hcPush and a._hcPush.blobK or T.BLOB
 	local BLOB_SEP, BLOB_KEEP, BLOB_MERGE, BLOB_COH, BLOB_ALI, BLOB_PUSH = BL.sep, BL.keep, BL.merge, BL.coh, BL.ali, BL.push
 	if not (a.path and a.realPathX) then
 		a.velOffsetX, a.velOffsetY, a._blobN, a._blobH, a._blobPrev, a._blobD = nil, nil, nil, nil, nil, nil
@@ -5082,6 +5192,24 @@ function T.blobSteer(a, mates)
 				sx, sy = sx + ux * k, sy + uy * k
 			end
 		end
+
+		-- direction-aware springs (patrol squads, Tim 2026-11-28: push.springs): a link stretched past its rest pulls
+		-- back, shoulder to shoulder (across my heading) `side` strong, front-back `fb` (side = 1.5 x fb: keeping
+		-- abreast matters more than the rows' depth, which still matters). Only pulls: the spacing keeps bodies apart.
+		local spr = a._hcPush and a._hcPush.springs
+
+		if spr then
+			for _, o in ipairs(links) do
+				local ox, oy = o:getCenter()
+				local lon = (ox - x) * hx + (oy - y) * hy
+				local lat = (ox - x) * -hy + (oy - y) * hx
+				local kf = spr.fb * math.max(0, math.min(1, (math.abs(lon) - spr.restFB) / spr.restFB)) * (lon > 0 and 1 or -1)
+				-- (narrow: no sideways pull, the blob streams through in file as everywhere else)
+				local ks = narrow and 0 or spr.side * math.max(0, math.min(1, (math.abs(lat) - spr.restSide) / spr.restSide)) * (lat > 0 and 1 or -1)
+
+				sx, sy = sx + hx * kf - hy * ks, sy + hy * kf + hx * ks
+			end
+		end
 	end
 
 	local dx, dy = px, py
@@ -5112,7 +5240,8 @@ function T.blobSteer(a, mates)
 	-- coming in to my spot: ease off over the last 60 px (no running into the men standing at theirs)
 	local gl = a._hcGoal
 
-	if gl and not gl.via then
+	-- (BL.arriveEase false: a patrol follower's spot walks on ahead of him; easing in kept him at ~75% for good)
+	if gl and not gl.via and BL.arriveEase ~= false then
 		local dg = math.sqrt((gl.x - x) ^ 2 + (gl.y - y) ^ 2)
 
 		fwd = math.min(fwd, math.max(0.35, dg / 60))
@@ -6070,7 +6199,9 @@ local function pushUpdate(self, dt)
 		local risk = T.RISK_AIM and push.phase == "breach" and (not far or (T.RISK_MOVING and cone)) and riskAim(push, a, x, y, cone)
 		local lc = push.loudCue
 
-		if a._cue then
+		if push.ownAim then
+			-- (the push aims its men itself: patrol.lua)
+		elseif a._cue then
 			a:setTargetViewAngleOverride(math.directiontodeg(a._cue.y - y, a._cue.x - x)) -- (huh?)
 		elseif lc and push.pauseUntil and now() < push.pauseUntil and not far then
 			a:setTargetViewAngleOverride(math.directiontodeg(lc.y - y, lc.x - x))

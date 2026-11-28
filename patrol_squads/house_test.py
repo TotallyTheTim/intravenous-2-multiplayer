@@ -133,6 +133,23 @@ for _, d in ipairs(w0:getObjects()) do if d.DOOR and d.body and d.jointX then lo
 G.love.filesystem.append('house_trace.txt', table.concat(o, '\n') .. '\n') end
 table.insert(COOP.frameFns, COOP.houseTrace)"""
     m.cmd(pid, TRACE, 0.4)
+    # --cue=t:kind[:args];...  (as house.py --cue): footsteps:x,y / gunfire:x,y = the game's noise:emit with the player
+    # as emitter (real hearing: reaction time, walls, range), door:id = the player toggles it, down:goon_id = he dies
+    if OPT.get("cue"):
+        lst = []
+        for c in OPT["cue"].split(";"):
+            t, kind, *arg = c.split(":")
+            lst.append("{t=%s,k='%s',a='%s'}" % (t, kind, arg[0] if arg else ""))
+        CUES = r'''COOP.houseCues = {LIST} COOP.houseCue = function() local G = COOP.native.G local p = G.game._housePush if not p or not COOP.houseCues[1] then return end
+local t = G.game.levelTime - p.t0 local c = COOP.houseCues[1] if t < c.t then return end table.remove(COOP.houseCues, 1)
+local pl = COOP.players[1]
+if c.k == 'footsteps' or c.k == 'gunfire' then local x, y = c.a:match('([%d.]+),([%d.]+)')
+  pcall(G.noise.emit, G.noise, tonumber(x), tonumber(y), c.k == 'gunfire' and 900 or 220, pl, c.k == 'gunfire' and G.noise.SOUND_TYPES.GUNFIRE or G.noise.SOUND_TYPES.FOOTSTEP)
+elseif c.k == 'door' then local d = G.game.getObjectByID(c.a) if d then pcall(d.interactDoor, d, pl) end
+elseif c.k == 'down' then local g = G.game.getObjectByID(c.a) if g then pcall(g.die, g) end end
+print('house cue ' .. c.k .. ' ' .. c.a .. ' at ' .. string.format('%.1f', t)) end
+table.insert(COOP.frameFns, COOP.houseCue)'''.replace("{LIST}", "{" + ",".join(lst) + "}")
+        m.cmd(pid, CUES, 0.4)
 
     print("setup:", m.lua_out(pid, SETUP, 2.0), flush=True)
     print("push team:", m.lua_out(pid, "(function() local p = COOP.native.G.game._housePush if not p then return 'none' end local o = {} for _, g in ipairs(p.all) do o[#o + 1] = g:getID() end return table.concat(o, ',') end)()", 0.5), flush=True)

@@ -283,7 +283,21 @@ for _, d in ipairs(SIM.doors) do local near = false
  for _, g in ipairs(p.all) do local x, y = g:getCenter() if (x - d.jointX) ^ 2 + (y - d.jointY) ^ 2 < 80 ^ 2 then near = true end end
  if near then o[#o + 1] = string.format('N %s %s %s %s %s %.1f %s %s', d.id, tostring(d.opened), tostring(d.moving), tostring(d.closing), tostring(d.bumpClose), math.deg(d.body.a), tostring(d.opener and d.opener.id), tostring(type(d.interactorNPC) == 'table' and d.interactorNPC.id or d.interactorNPC)) end end
 return table.concat(o, string.char(10))""".replace("{{", "{").replace("}}", "}")
+    # --cue=t:kind[:args];... test cues (Tim: "huh, what's that?"): footsteps:x,y / gunfire:x,y (the nearest goon heard
+    # it; the game's hearing does the radius and walls), door:id (toggled by nobody), down:goon_id
+    cues = sorted((float(c.split(":")[0]), c.split(":")[1:]) for c in OPT.get("cue", "").split(";") if c)
     while s.t < seconds:
+        while cues and s.t >= cues[0][0]:
+            _, (kind, *arg) = cues.pop(0)
+            if kind in ("footsteps", "gunfire"):
+                cx, cy = arg[0].split(",")
+                s.L.run(f'''local p = SIM.push local best, bd for _, g in ipairs(p.all) do if not g.dead then local d = (g.x - {cx}) ^ 2 + (g.y - {cy}) ^ 2
+if not bd or d < bd then best, bd = g, d end end end SIM.tactics.cue(p, {cx}, {cy}, {"true" if kind == "gunfire" else "false"}, "{kind}", best)''')
+            elif kind == "door":
+                s.L.run(f'''local d = SIM.doorById["{arg[0]}"] if d.opened then SIM.setDoor(d.id, false, d.closedRotationRad)
+else SIM.setDoor(d.id, true, d.closedRotationRad + math.pi / 2) end''')
+            elif kind == "down":
+                s.L.run(f'local g = SIM.byId["{arg[0]}"] g.dead = true g.finishUpdate = function() end g.update = function() end')
         s.step()
         if tr and s.frame % 6 == 0:
             tr.write(s.L.run(TR).decode() + chr(10))

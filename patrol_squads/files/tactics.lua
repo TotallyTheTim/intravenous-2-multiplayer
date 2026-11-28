@@ -770,8 +770,15 @@ end
 
 local function goTo(g, x, y, fx, fy, delay, via)
 	x, y = freeSpot(g, x, y)
-	g._hcGoal = { x = x, y = y, face = fx and math.directiontodeg(fy, fx) or nil, at = now() + (delay or 0), asked = nil,
+
+	local goal = { x = x, y = y, face = fx and math.directiontodeg(fy, fx) or nil, at = now() + (delay or 0), asked = nil,
 		via = via }
+
+	if g._cue then
+		g._cueSaved = goal -- (distracted: the clear's order waits until he's done looking)
+	else
+		g._hcGoal = goal
+	end
 end
 
 local function arrived(g)
@@ -2625,6 +2632,7 @@ T.RISK_AIM = true
 T.RISK_MOVING = true
 T.REASK_FAST = true
 T.STOP_AT_START = true
+T.CUES = true
 T.SWAP_ATDOOR = false -- (18 sim starts: no better; it never fired on the game starts)
 T.CLAIM_STANDING = false -- (sim: no better; the opener stands as long in the sim as in game)
 local DOOR_WAIT = 0.5 -- s: a team all at its door goes in this long after (Tim: not waiting for the other teams)
@@ -3386,7 +3394,324 @@ end
 -- A team whose men are all at its door goes in DOOR_WAIT s later, whatever the other teams are doing.
 -- Inside, all there (or BREACH_MAX): LOOK s, then each man's next team is the door he stands at; the men with none
 -- (extras, a room with no doors on) are free: the next room nobody has, else they wait. Nothing left: they search.
+-- the building's floor (push.mine: tile -> room), swept tiles, plan index per room id, the building's doors and the
+-- rooms either side of each (push.riskDoors)
+local function riskInit(push, B, b)
+	if push.mine then
+		return
+	end
+
+	local g = B.g
+
+	push.mine, push.swept, push.roomJ, push.riskDoors = {}, {}, {}, {}
+
+	for _, r in ipairs(b.rooms) do
+		for _, i in ipairs(r.tiles) do
+			push.mine[i] = r
+		end
+	end
+
+	for j, q in ipairs(push.plan.rooms) do
+		push.roomJ[q.room] = j
+	end
+
+	for i, r in pairs(push.mine) do
+		for _, n in ipairs({ i + 1, i - 1, i + g.W, i - g.W }) do
+			local e = B.doorOf[n]
+
+			if e then
+				push.riskDoors[e] = push.riskDoors[e] or {}
+				push.riskDoors[e][r] = true
+			end
+		end
+	end
+end
+
+---------------------------------------------------------------- "huh, what's that?" (Tim 2026-11-28)
+-- Cues during the clear. Quiet ones (the player's footsteps / foley / lockpicking / bumped objects heard through the
+-- game's own hearing; a building door that moved with no teammate at it, seen by a teammate; a window man off his post)
+-- distract the 1-2 goons nearest it that aren't mid-entry: they stop and aim at it CUE_LOOK s, then one walks to where
+-- he can see it while the other covers, looks CUE_CHECK s, and both go back to their job. Loud ones (gunfire, a door
+-- bash, speech, a teammate down) also stop new room entries CUE_PAUSE s, turn everyone's barrel to it, and its room
+-- is cleared next. At most CUE_MAXN goons distracted at once, each goon once per CUE_COOLDOWN s. Seen = fight (as before).
+local CUE_LOOK, CUE_CHECK, CUE_MAX, CUE_COOLDOWN, CUE_PAUSE, CUE_MAXN = 1.0, 1.5, 5, 6, 2.5, 2
+local CUE_WALK = 160 -- px: a check spot further than this (or behind rooms not cleared): he looks from where he is
+-- noise.SOUND_TYPES (noise.lua)
+local SOUND_NAME = { [1] = "footsteps", [2] = "gunfire", [3] = "a rustle", [4] = "a melee hit", [6] = "something knocked",
+	[8] = "a voice", [9] = "tinkering", [10] = "a door bashed", [11] = "speech", [13] = "suppressed gunfire" }
+local LOUD_SOUND = { [2] = true, [13] = true, [10] = true, [11] = true, [4] = true }
+local QUIET_SOUND = { [1] = true, [3] = true, [6] = true, [8] = true, [9] = true }
+
+local function cueUnit(x, y)
+	local d = math.sqrt(x * x + y * y)
+
+	if d < 1e-6 then
+		return 0, 0, 0
+	end
+
+	return x / d, y / d, d
+end
+
+local function teamPhaseOf(push, g)
+	for _, team in ipairs(push.teams) do
+		for _, o in ipairs(team.men) do
+			if o == g then
+				return team.phase
+			end
+		end
+	end
+end
+
+local function down(g)
+	return g.dead or g.unconscious
+end
+
+-- a free spot to look at (x, y) from: from the cue back towards g, the first walkable tile not in a room still to clear
+local function checkSpot(push, x, y, g)
+	local B = push.B
+	local gx, gy = g:getCenter()
+	local ux, uy, d = cueUnit(gx - x, gy - y)
+
+	for s = 0, d, 8 do
+		local px, py = x + ux * s, y + uy * s
+		local i = B.g.index(px, py)
+		local r = push.mine and push.mine[i]
+		local j = r and push.roomJ[r.id]
+
+		if B.m.walk(i) and not B.doorOf[i] and not (r and not (j and push.cleared[j])) then
+			return px, py
+		end
+	end
+
+	return gx, gy
+end
+
+local function cue(push, x, y, loud, what, hearer)
+	if not push.B or push.phase ~= "breach" then
+		return
+	end
+
+	local t = now()
+
+	push.cues = push.cues or {}
+
+	for _, c in ipairs(push.cues) do
+		if t - c.t < 3 and (c.x - x) ^ 2 + (c.y - y) ^ 2 < 64 ^ 2 and (c.loud or not loud) then
+			return -- (the same thing, heard by another man too)
+		end
+	end
+
+	local c = { x = x, y = y, t = t, loud = loud, what = what }
+
+	push.cues[#push.cues + 1] = c
+
+	if loud then
+		push.pauseUntil, push.loudCue = t + CUE_PAUSE, c
+
+		local r = push.mine and push.mine[push.B.g.index(x, y)]
+		local j = r and push.roomJ[r.id]
+
+		if j and not push.cleared[j] then
+			push.priorityRoom = r.id
+		end
+	end
+
+	local busy = 0
+	local cand = {}
+
+	for _, g in ipairs(push.all) do
+		if g._cue then
+			busy = busy + 1
+		elseif not down(g) and g._hcPush == push and t - (g._cueT or -99) > CUE_COOLDOWN then
+			local ph = teamPhaseOf(push, g)
+
+			if ph ~= "atDoor" and ph ~= "in" then -- (not mid-entry)
+				local gx, gy = g:getCenter()
+				local d2 = (gx - x) ^ 2 + (gy - y) ^ 2
+
+				if d2 < (loud and 900 or 400) ^ 2 then
+					cand[#cand + 1] = { g = g, d2 = g == hearer and -1 or d2 }
+				end
+			end
+		end
+	end
+
+	table.sort(cand, function(p, q)
+		return p.d2 < q.d2
+	end)
+
+	local n = math.min(CUE_MAXN - busy, #cand, 2)
+
+	if not loud and n == 2 then -- (quiet: a second man only if he stands with the first)
+		local ax, ay = cand[1].g:getCenter()
+		local bx, by = cand[2].g:getCenter()
+
+		if (ax - bx) ^ 2 + (ay - by) ^ 2 > 80 ^ 2 then
+			n = 1
+		end
+	end
+
+	local names, checker = {}, nil
+
+	for k = 1, n do
+		local g = cand[k].g
+		local gx, gy = g:getCenter()
+		local window = g._hcTask == "window" or g._hcTask == "cordon"
+
+		g._cueSaved, g._cueT = g._hcGoal, t
+		g._cue = { x = x, y = y, t0 = t, role = (not checker and not window) and "check" or "cover", c = c }
+		g._hcGoal = { x = gx, y = gy, face = math.directiontodeg(y - gy, x - gx), at = t }
+
+		if g._cue.role == "check" then
+			checker = g
+		end
+
+		names[#names + 1] = g:getID() .. " " .. g._cue.role .. "s"
+	end
+
+	say(push, string.format("huh? %s at %.0f,%.0f%s: %s", what, x, y, loud and " (loud: entries paused)" or "",
+		#names > 0 and table.concat(names, ", ") or "nobody free"))
+end
+
+T.cue = cue
+
+-- once a frame in the breach: doors that moved with nobody at them, men down / off their window post, the
+-- distracted men's look -> check -> back
+local function cueStep(push)
+	local t = now()
+	local B = push.B
+
+	if B and push.cordon then
+		riskInit(push, B, push.cordon.b)
+	end
+
+	-- doors
+	if push.riskDoors then
+		push.doorSeen = push.doorSeen or {}
+
+		for e in pairs(push.riskDoors) do
+			local d = game.getObjectByID(e.id)
+			local st = d and (d.opened or d.moving) and true or false
+
+			if push.doorSeen[e.id] == nil then
+				push.doorSeen[e.id] = st
+			elseif push.doorSeen[e.id] ~= st then
+				push.doorSeen[e.id] = st
+
+				local near, seer = false, nil
+
+				for _, g in ipairs(push.all) do
+					if not down(g) then
+						local gx, gy = g:getCenter()
+						local d2 = (gx - e.x) ^ 2 + (gy - e.y) ^ 2
+
+						if d2 < 64 ^ 2 then
+							near = true
+						elseif not seer and d2 < 320 ^ 2 then
+							-- (he'd see it: nothing opaque between)
+							local ux, uy, dd = cueUnit(e.x - gx, e.y - gy)
+							local clear = true
+
+							for s = 8, dd - 12, 8 do
+								local i = B.g.index(gx + ux * s, gy + uy * s)
+
+								if H.opaque(B, i, push.doorSeen) and not B.doorOf[i] then
+									clear = false
+
+									break
+								end
+							end
+
+							seer = clear and g or nil
+						end
+					end
+				end
+
+				if not near and seer then
+					cue(push, e.x, e.y, false, st and "a door opened" or "a door closed", seer)
+				end
+			end
+		end
+	end
+
+	-- men down; window men off their post
+	for _, g in ipairs(push.all) do
+		if down(g) and not g._cueDown then
+			g._cueDown = true
+
+			local gx, gy = g:getCenter()
+
+			cue(push, gx, gy, true, "a teammate down")
+		end
+	end
+
+	for _, m in ipairs(push.cordon and push.cordon.plan or {}) do
+		local g = push.byId[m.id]
+
+		if g and not down(g) and not g._cue and m.post.kind == "window" and not m._offCue then
+			local gx, gy = g:getCenter()
+
+			if (gx - m.spot.x) ^ 2 + (gy - m.spot.y) ^ 2 > 80 ^ 2 and (gx - m.post.x) ^ 2 + (gy - m.post.y) ^ 2 > 80 ^ 2 then
+				m._offCue = true
+				cue(push, m.spot.x, m.spot.y, false, "a window man not at his post")
+			end
+		end
+	end
+
+	-- the distracted men
+	for _, g in ipairs(push.all) do
+		local c = g._cue
+
+		if c then
+			local age = t - c.t0
+			local done = down(g) or age > CUE_MAX
+
+			if c.role == "check" and not c.going and age >= CUE_LOOK then
+				local sx, sy = checkSpot(push, c.x, c.y, g)
+				local gx, gy = g:getCenter()
+
+				c.going = true
+
+				if (sx - gx) ^ 2 + (sy - gy) ^ 2 <= CUE_WALK ^ 2 then
+					g._hcGoal = { x = sx, y = sy, face = math.directiontodeg(c.y - sy, c.x - sx), at = t }
+				else
+					c.arrT = t -- (too far to walk over: a longer look from here instead)
+				end
+			elseif c.role == "check" and c.going and not c.arrT and arrived(g) then
+				c.arrT = t
+			end
+
+			if c.role == "check" and c.arrT and t - c.arrT >= CUE_CHECK then
+				done = true
+			elseif c.role == "cover" and age >= CUE_LOOK + CUE_CHECK then
+				local checking = false
+
+				for _, o in ipairs(push.all) do
+					if o._cue and o._cue.c == c.c and o._cue.role == "check" then
+						checking = true
+					end
+				end
+
+				done = done or not checking
+			end
+
+			if done then
+				g._cue = nil
+				g._hcGoal = g._cueSaved or g._hcGoal
+
+				if g._hcGoal then
+					g._hcGoal.asked, g._hcGoal.prog = nil, nil
+				end
+
+				g._cueSaved = nil
+				say(push, string.format("  %s: nothing there, back to it", g:getID()))
+			end
+		end
+	end
+end
+
 local function breachStep(push)
+	cueStep(push)
 	for _, id in ipairs(push.doors) do
 		local d = game.getObjectByID(id)
 
@@ -3437,7 +3762,7 @@ local function breachStep(push)
 			team.phase, team.t = "atDoor", t
 		elseif team.phase == "atDoor" and not team.t then
 			team.t = t
-		elseif team.phase == "atDoor" and t - team.t >= DOOR_WAIT then
+		elseif team.phase == "atDoor" and t - team.t >= DOOR_WAIT and not (push.pauseUntil and t < push.pauseUntil) then
 			-- (Tim: no waiting for the other teams; partners all at this door -> at most DOOR_WAIT, then in)
 			enterRoom(push, team)
 		elseif team.phase == "in" and (all or t - team.t > BREACH_MAX) then
@@ -3533,6 +3858,7 @@ local function breachStep(push)
 
 		for _, o in ipairs(open) do
 			local d = (o.q.dx - cx) ^ 2 + (o.q.dy - cy) ^ 2 + (o.q.from == fromRoom and 0 or 1e9)
+				- (o.q.room == push.priorityRoom and 4e9 or 0) -- (a loud cue's room first)
 
 			if not bd or d < bd then
 				best, bd = o, d
@@ -4911,31 +5237,7 @@ local function riskAim(push, a, x, y, cone)
 
 	local g = B.g
 
-	if not push.mine then
-		push.mine, push.swept, push.roomJ, push.riskDoors = {}, {}, {}, {}
-
-		for _, r in ipairs(b.rooms) do
-			for _, i in ipairs(r.tiles) do
-				push.mine[i] = r
-			end
-		end
-
-		for j, q in ipairs(push.plan.rooms) do
-			push.roomJ[q.room] = j
-		end
-
-		-- doors of the building: the rooms either side
-		for i, r in pairs(push.mine) do
-			for _, n in ipairs({ i + 1, i - 1, i + g.W, i - g.W }) do
-				local e = B.doorOf[n]
-
-				if e then
-					push.riskDoors[e] = push.riskDoors[e] or {}
-					push.riskDoors[e][r] = true
-				end
-			end
-		end
-	end
+	riskInit(push, B, b)
 
 	local open = {}
 
@@ -5766,8 +6068,13 @@ local function pushUpdate(self, dt)
 		end
 
 		local risk = T.RISK_AIM and push.phase == "breach" and (not far or (T.RISK_MOVING and cone)) and riskAim(push, a, x, y, cone)
+		local lc = push.loudCue
 
-		if risk then
+		if a._cue then
+			a:setTargetViewAngleOverride(math.directiontodeg(a._cue.y - y, a._cue.x - x)) -- (huh?)
+		elseif lc and push.pauseUntil and now() < push.pauseUntil and not far then
+			a:setTargetViewAngleOverride(math.directiontodeg(lc.y - y, lc.x - x))
+		elseif risk then
 			a:setTargetViewAngleOverride(risk)
 		elseif not far and not lead and goal.face then
 			a:setTargetViewAngleOverride(goal.face)
@@ -5815,6 +6122,40 @@ end
 local basePushUpdate = rawget(combat, "_houseBaseUpdate") or rawget(combat, "update")
 
 rawset(combat, "_houseBaseUpdate", basePushUpdate)
+-- hearing (the game's own: reaction time, walls): a push goon's heard noise is a cue, not a walk to it
+local baseHear = rawget(combat, "_hcBaseHear") or rawget(combat, "onHearSound")
+
+rawset(combat, "_hcBaseHear", baseHear)
+rawset(combat, "onHearSound", function(self, x, y, radius, typ, emitter, ...)
+	local a = self.actor
+	local push = a and a._hcPush
+
+	if push and houseOn() and T.CUES then
+		local o = emitter and emitter.id and game.getObjectByID(emitter.id)
+		local mate = false
+
+		for _, g in ipairs(push.all) do
+			if g == o then
+				mate = true
+			end
+		end
+
+		if not mate and (LOUD_SOUND[typ] or QUIET_SOUND[typ]) then
+			pcall(cue, push, x, y, LOUD_SOUND[typ] or false, SOUND_NAME[typ] or "a noise", a)
+		end
+
+		if a.setHearPos then
+			a:setHearPos(x, y)
+		end
+
+		return
+	end
+
+	if baseHear then
+		return baseHear(self, x, y, radius, typ, emitter, ...)
+	end
+end)
+
 rawset(combat, "update", function(self, dt, ...)
 	if self.actor._hcPush and houseOn() then
 		local ok, handled = pcall(pushUpdate, self, dt)

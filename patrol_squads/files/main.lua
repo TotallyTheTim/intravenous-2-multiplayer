@@ -8,7 +8,7 @@
 -- Combat: one member in combat warns the whole squad, cover is picked near the squad, and members stuck in endless
 -- alert go back to the route after ALERT_RETURN s and rejoin the squad there. A dead leader is replaced.
 
-local VERSION = "0.8.10"
+local VERSION = "0.8.11"
 local native = mapEditor:getMapConfigFileData("boot.lua")
 local G = native and native.G
 

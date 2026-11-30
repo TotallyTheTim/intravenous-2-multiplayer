@@ -8,7 +8,7 @@
 -- Combat: one member in combat warns the whole squad, cover is picked near the squad, and members stuck in endless
 -- alert go back to the route after ALERT_RETURN s and rejoin the squad there. A dead leader is replaced.
 
-local VERSION = "0.8.12"
+local VERSION = "0.8.16"
 local native = mapEditor:getMapConfigFileData("boot.lua")
 local G = native and native.G
 
@@ -2134,4 +2134,17 @@ local okTactics, errTactics = pcall(require, "tactics")
 
 if not okTactics then
 	warnOnce("tactics", errTactics)
+end
+
+-- Fluid patrol (patrol.lua, sim-tuned): loaded for patrol_game_test.py only; no squad uses it until one is made with
+-- P.newSquad. Combat-state hook as in the sim (bench/gsim/core.lua), blob mode walks through tactics' pushUpdate.
+local okPatrol, P = pcall(require, "patrol")
+
+if okPatrol and okTactics then
+	P.T = errTactics
+	P.MODE = "blob"
+	P.install(combat)
+	game._squadPatrol = P
+elseif not okPatrol then
+	warnOnce("patrol", P)
 end

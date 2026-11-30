@@ -118,7 +118,7 @@ for _, g in ipairs(SIM.goons) do g.moveSpeed = 43 end
             met[key + "L"] = met.get(key + "L", 0.0) + abs(float(el))
             met[key + "N"] = met.get(key + "N", 0) + 1
         info = s.L.run('''local o = {} for _, sq in ipairs(SIM.patrol.squads) do for _, g in ipairs(sq.members) do local p = g._pt
-o[#o + 1] = string.format("%s %d %s %s %s %.1f", g.id, p.rank, p.tx and string.format("%.1f", p.tx) or "-", p.ty and string.format("%.1f", p.ty) or "-", sq.phase, g.viewAngle or 0) end end
+o[#o + 1] = string.format("%s %d %s %s %s %.1f %s", g.id, p.rank, p.tx and string.format("%.1f", p.tx) or "-", p.ty and string.format("%.1f", p.ty) or "-", sq.phase, g.viewAngle or 0, p.direct and "D" or (g._hcGoal and "B" or "-")) end end
 return table.concat(o, "\\n")''').decode().splitlines()
         p = {g: s.pos(g) for g in ids_all}
         dt = 4 * s.dt
@@ -166,8 +166,8 @@ return table.concat(o, "\\n")''').decode().splitlines()
                     met["zigN"] = met.get("zigN", 0) + 1
         rows = []
         for line in info:
-            gid, rank, tx, ty, phase, va = line.split()
-            rows.append((gid, int(rank), tx, ty, phase, float(va)))
+            gid, rank, tx, ty, phase, va = line.split()[:6]
+            rows.append((gid, int(rank), tx, ty, phase, float(va), line.split()[6]))
             if int(rank) == 1 and phase == "walk":  # front gap: the leader to his nearest squadmate, walking
                 mates = [g for ids in squad_ids if gid in ids for g in ids if g != gid]
                 if mates:
@@ -186,10 +186,12 @@ return table.concat(o, "\\n")''').decode().splitlines()
                         met["stuck"] += dt
                 else:
                     still[gid] = 0
+        if os.environ.get("PTRACE"):  # (patrol_game_test.py: game vs sim, same start)
+            met.setdefault("_trace", []).extend(f"{s.t:.2f} {g_} {p[g_][0]:.1f} {p[g_][1]:.1f} {rk_} {ph_} {_v:.0f} {_a} {_b} {_m}" for g_, rk_, _a, _b, ph_, _v, _m in rows)
         if video:
             f = {"t": s.t, "goons": [], "doors": [], "lines": [], "text": ""}
             cols = [(90, 200, 255), (255, 170, 60)]
-            for gid, rank, tx, ty, phase, va in rows:
+            for gid, rank, tx, ty, phase, va, _m in rows:
                 x, y = p[gid]
                 vx, vy = s.goons[gid].linearVelocity
                 sp = math.hypot(vx, vy) * 30
@@ -237,6 +239,8 @@ return table.concat(o, "\\n")''').decode().splitlines()
     met["turnZigH"] = sum(z[1] for z in zt) / max(1, len(zt))
     met["turnZigP"] = sum(z[2] for z in zt) / max(1, len(zt))
     met["log"] = log
+    if os.environ.get("PTRACE"):
+        pathlib.Path(os.environ["PTRACE"]).write_text(chr(10).join(met.pop("_trace", [])) + chr(10) + "LOG " + log + chr(10))
     met["err"] = s.L.run("return tostring(SIM.patrol.lastError)").decode()
     out = None
     if video:

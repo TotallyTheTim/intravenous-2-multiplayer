@@ -15,6 +15,8 @@ P.K = {
 	walk = 35, catch = 43, -- px/s: patrol pace, catching up
 	lat = 15, abreast = 30, row = 40, gap = 40, -- formation: sideways off the trail, pair partner, rows, file spacing
 	need = 18, -- px of floor each side of a man's centre to walk abreast there
+	wideOld = false, -- also wide where the old check (+-33 px from the trail line) says so
+	wideSlack = 0, -- px of floor across the way past two abreast before the squad pairs up (measured wall to wall)
 	sep = 34, sepW = 2.0, -- soft spacing between squadmates (bodies are 24)
 	file = 36, -- px: a squadmate this close ahead of him: he walks no faster than that man (streams, no shoving)
 	other = 36, right = 0.6, -- spacing from other goons; keep-right weight when meeting one
@@ -50,6 +52,11 @@ P.K = {
 	ramp = 1.5, -- s the leader takes to get up to pace after a stop (spring mode)
 	turnHalt = 0.8, turnHaltMax = 2, -- a turnaround point: wait till the squad has stopped (at least / at most past the wait)
 	latEase = 12, -- (Tim: option 3) px/s a man moves sideways into his place (depth: `ease`)
+	assignTurn = true, -- reform: followers' ranks by least walking to the new places (else depth + pair swap)
+	sideLook = 60, -- deg: a follower walking further off the squad's way than this aims down the way
+	backStep = 15, -- px/s a man ahead of his spot steps back into it while the squad stands
+	backWithLead = true, -- a place drops back no faster than the leader walks (never backwards on the ground)
+	noBack = false, -- a follower never walks back against the squad to his spot (sideways only)
 	settle = 1.0, -- s the new leader holds after a turnaround while the men settle into their new places
 }
 
@@ -115,12 +122,34 @@ local function clearLine(g, ax, ay, bx, by)
 	return true
 end
 
--- room for two abreast at (x, y) across heading (hx, hy)
+-- room for two abreast at (x, y) across heading (hx, hy), measured wall to wall; and the sideways shift that centres
+-- the pair there. (Game 2026-11-30: measured from the trail line, a leader walking near one wall - the turnaround
+-- picked the man on that side - put the whole leg in single file in a street wide enough for pairs.)
 local function wideAt(g, x, y, hx, hy)
 	local nx, ny = -hy, hx
 	local r = P.K.lat + P.K.need
 
-	return walkable(g, x + nx * r, y + ny * r) and walkable(g, x - nx * r, y - ny * r)
+	-- (the narrowest of three cuts 24 px apart along the way: one cut runs out through a doorway in the side wall -
+	-- the 64 px hallway past room 6 counted as wide and the pairs bumped the whole way)
+	local function free(sd, o)
+		local d = 0
+
+		while d < r + 32 and walkable(g, x + hx * o + nx * sd * (d + 4), y + hy * o + ny * sd * (d + 4)) do
+			d = d + 4
+		end
+
+		return d
+	end
+
+	local dp, dm = math.min(free(1, -24), free(1, 0), free(1, 24)), math.min(free(-1, -24), free(-1, 0), free(-1, 24))
+
+	if dp + dm < 2 * r + P.K.wideSlack then
+		-- (only adds pairs where every cut is wide: the old check alone, from the trail line, otherwise - in the 64 px
+		-- hallway the narrow verdict put the dead end's turnarounds in single file: 13 -> 32 bumps)
+		return P.K.wideOld and walkable(g, x + nx * r, y + ny * r) and walkable(g, x - nx * r, y - ny * r) or false, 0
+	end
+
+	return true, math.max(0, r - dm) - math.max(0, r - dp)
 end
 
 ---------------------------------------------------------------- the trail (where the leader walked)
@@ -318,14 +347,6 @@ local function blobGoal(g, tx, ty, speed)
 	p.pace = (p.pace or want) + (want - (p.pace or want)) * math.min(1, dt * P.K.paceEase)
 	g.moveSpeed = p.pace
 
-	-- (walking: aim where he walks - once he really walks, not at the first nudge)
-	if speed > 0 and g.body then
-		local vx, vy = g.body:getLinearVelocity()
-
-		if vx * vx + vy * vy > 25 ^ 2 then
-			p.faceWant = nil
-		end
-	end
 end
 
 local function stand(g)
@@ -404,6 +425,16 @@ end
 -- walk towards (tx, ty) at speed px/s: straight when close and clear, else the game's path (with the steering)
 local function walkTo(st, g, tx, ty, speed)
 	g._pt.direct = nil
+
+	-- (walking: aim where he walks - once he really walks, not at the first nudge. Here, not only in blobGoal: a man
+	-- walking straight to his place kept the stand-facing - the corner's right-hand men walked a whole leg looking back)
+	if speed > 0 and g.body then
+		local vx, vy = g.body:getLinearVelocity()
+
+		if vx * vx + vy * vy > 25 ^ 2 then
+			g._pt.faceWant = nil
+		end
+	end
 
 	if P.MODE == "blob" then
 		g._pt.speed = speed
@@ -567,14 +598,72 @@ local function reform(sq, nx, ny)
 		order[#order + 1] = o.g
 	end
 
-	-- each pair (ranks 2+3, 4+5): the one standing on the left of the new way gets the left place (even rank), so
-	-- easing into the formation never crosses them over
-	for r = 2, #order - 1, 2 do
-		local ax, ay = order[r]:getCenter()
-		local bx, by = order[r + 1]:getCenter()
+	-- the followers' ranks: whichever order needs the least walking (sum of squared distances) from where each man
+	-- stands to his new place, wide or single file as the way is just behind the leader. (Ranking by depth plus a
+	-- left/right swap per pair forced crossings: in the alley the old leader stood right behind the new one, where
+	-- the new number 2 belongs, and the man beside the leader walked round him.)
+	if P.K.assignTurn and #order > 2 and #order <= 6 then
+		local lx, ly = order[1]:getCenter()
+		local n = #order
+		local wide, shift = wideAt(order[1], lx - nx * K.row, ly - ny * K.row, nx, ny)
+		local spots = {}
 
-		if (ax - bx) * -ny + (ay - by) * nx > 0 then
-			order[r], order[r + 1] = order[r + 1], order[r]
+		for r = 2, n do
+			local b, l = slot(r, n, wide)
+
+			l = l ~= 0 and l + shift or l
+			spots[r] = { lx - nx * b - ny * l, ly - ny * b + nx * l }
+		end
+
+		local rest, best, bestC = {}, nil, math.huge
+
+		for r = 2, n do
+			rest[#rest + 1] = order[r]
+		end
+
+		local used, cur = {}, {}
+
+		local function try(r, c)
+			if c >= bestC then
+				return
+			end
+
+			if r > n then
+				best, bestC = {}, c
+
+				for k = 1, #cur do
+					best[k] = cur[k]
+				end
+
+				return
+			end
+
+			for k, m in ipairs(rest) do
+				if not used[k] then
+					local mx, my = m:getCenter()
+
+					used[k], cur[r - 1] = true, m
+					try(r + 1, c + (mx - spots[r][1]) ^ 2 + (my - spots[r][2]) ^ 2)
+					used[k] = nil
+				end
+			end
+		end
+
+		try(2, 0)
+
+		for r = 2, n do
+			order[r] = best[r - 1]
+		end
+	else
+		-- each pair (ranks 2+3, 4+5): the one standing on the left of the new way gets the left place (even rank), so
+		-- easing into the formation never crosses them over
+		for r = 2, #order - 1, 2 do
+			local ax, ay = order[r]:getCenter()
+			local bx, by = order[r + 1]:getCenter()
+
+			if (ax - bx) * -ny + (ay - by) * nx > 0 then
+				order[r], order[r + 1] = order[r + 1], order[r]
+			end
 		end
 	end
 
@@ -607,6 +696,7 @@ local function reform(sq, nx, ny)
 		p.back = math.max(0, (lx - mx) * nx + (ly - my) * ny)
 		p.lat = (mx - lx) * -ny + (my - ly) * nx
 		p.snap, p.keepBack, p.keepLat, p.slow = nil, nil, nil, nil
+		p.fromTurn = true
 
 		if r > 1 and K.turnMode == "mirror" then
 			p.keepBack, p.keepLat = p.back, p.lat
@@ -854,9 +944,13 @@ local function followStep(st, g, sq)
 
 	-- the formation where he'd stand: wide enough there for pairs?
 	local fx, fy, hx, hy = trailAt(tr, S - K.row * math.floor(p.rank / 2), g)
-	local wide = wideAt(g, fx, fy, hx, hy)
+	local wide, shift = wideAt(g, fx, fy, hx, hy)
 
 	wantBack, wantLat = slot(p.rank, sq.n or #sq.members, wide)
+
+	if wantLat ~= 0 then
+		wantLat = wantLat + shift
+	end
 
 	if p.keepBack and wide then -- (mirror: the shape they turned round in, for the whole leg)
 		wantBack, wantLat = p.keepBack, p.keepLat
@@ -881,8 +975,23 @@ local function followStep(st, g, sq)
 			p.lat = p.lat + math.max(-e, math.min(e, (wantLat - p.lat) * f))
 		else
 			local el = math.min(e, K.latEase * math.max(dt, 0)) -- (sideways slower: the fan-out into pairs swung them)
+			local eb = e
 
-			p.back = p.back + math.max(-e, math.min(e, wantBack - p.back))
+			-- (his place drops back no faster than the leader walks on: it never moves backwards on the ground. After a
+			-- turnaround the man beside the new leader had his place eased 40 px back while the leader stood, then walked
+			-- back to it and turned round again - most of the wiggle and touching after turns)
+			if K.backWithLead and p.fromTurn and wantBack > p.back and lead.body then
+				local vx, vy = lead.body:getLinearVelocity()
+
+				eb = math.min(e, math.sqrt(vx * vx + vy * vy) * math.max(dt, 0))
+			end
+
+			p.back = p.back + math.max(-e, math.min(eb, wantBack - p.back))
+
+			if math.abs(wantBack - p.back) < 2 then
+				p.fromTurn = nil -- (in place after the turn: the rule is only for the reform's easing - at a stop where the
+				-- way narrows a man must drop back into file beside a standing leader)
+			end
 			p.lat = p.lat + math.max(-el, math.min(el, wantLat - p.lat))
 		end
 
@@ -971,7 +1080,11 @@ local function followStep(st, g, sq)
 	-- (hysteresis: stands within `stand` px, walks again only past 14: hovering at the line flipped his aim)
 	local still = sq.phase == "wait" or sq.phase == "settle"
 
-	p.standing = still and (d < K.stand or (p.standing and d < 14)) or nil
+	-- (ahead of his spot by more than `stand` while the squad stands: no hysteresis, he steps back into it - the file
+	-- in the dead end stood nose to tail, 24 px, all wait)
+	local ahead = -((tx - x) * ax + (ty - y) * ay)
+
+	p.standing = still and (d < K.stand or (p.standing and d < 14 and ahead <= K.stand)) or nil
 
 	if p.standing or (sq.phase == "settle" and sq.turnFace) then
 		stand(g)
@@ -987,13 +1100,28 @@ local function followStep(st, g, sq)
 
 	-- how far behind (+) / ahead (-) of his spot along the way
 	local along = (tx - x) * ax + (ty - y) * ay
+
+	p.wayAng = math.deg(math.atan2(ay, ax))
 	local speed
+
+	-- his spot behind him along the way: never walk back against the squad, only sideways; the spot comes to him.
+	-- (After a turnaround the spots ease sideways while the squad settles: a man walked back 20-30 px, then swung
+	-- round forward - S-curves and bumps in every case's first 3 s after a turn.)
+	if P.MODE ~= "rigid" and K.noBack and along < 0 then
+		tx, ty = tx - ax * along, ty - ay * along
+		d = math.sqrt((tx - x) ^ 2 + (ty - y) ^ 2)
+		along = 0
+	end
 
 	if P.MODE ~= "rigid" then
 		speed = math.max(0, math.min(K.catch, leadSpeed + K.gain * along))
 
 		if along < 0 and d < 12 then
 			speed = math.max(0, leadSpeed * 0.5) -- (ahead of his spot: ease off, don't stop dead)
+		end
+
+		if still and along < -K.stand then
+			speed = K.backStep -- (the squad stands, he overran his spot: step back into it)
 		end
 
 		if d > 24 then
@@ -1073,6 +1201,11 @@ function P.update(st, dt)
 			if p.hvx * p.hvx + p.hvy * p.hvy > 15 ^ 2 then
 				want = math.deg(math.atan2(p.hvy, p.hvx))
 
+				-- (a follower stepping sideways into his place keeps looking down the squad's way: his aim swung with
+				-- every sidestep after a turn)
+				if p.wayAng and p.rank > 1 and math.abs((want - p.wayAng + 180) % 360 - 180) > P.K.sideLook then
+					want = p.wayAng
+				end
 			end
 		end
 
@@ -1105,7 +1238,16 @@ function P.install(stateClass)
 			end
 		end
 
-		return base(self, dt, ...)
+		local r = base(self, dt, ...)
+		local g = self.actor
+
+		-- (blob: the combat state's own vision code turned a walking leader's view in the game - a +-60 deg sweep every
+		-- 1.5 s; the sim stubs it out. The patrol's aim again after it, so it holds.)
+		if P.MODE == "blob" and g and g._pt and g._pt.aim and not g.dead then
+			faceTo2(g, g._pt.aim)
+		end
+
+		return r
 	end)
 end
 

@@ -722,17 +722,6 @@ events:addFunctionReceiver({}, function()
 	players.suspendCollision(players.COLLIDE_GRACE)
 end, cutscene.EVENTS.CLEANUP_DONE)
 
---@iv2 start
--- Runs after the primary's own update (main_state only updates game.playerActor).
-local function tickOthers(dt)
-	applyCollisionMode()
-
-	COOP.input.poll(dt)
-
-	if players.pendingSpawn and (game.levelTime or 0) > players.SPAWN_DELAY then
-		players.pendingSpawn = false
---@iv2 end
---@iv3 start
 -- New players come in after SPAWN_DELAY. IV3 halts the game during an intro cutscene (main_state skips the player
 -- update, so tickOthers below doesn't run, and the level clock stops): a joiner arriving then waited the whole scene
 -- (83 s). So this also runs from co-op's own per-frame hook and counts real time.
@@ -746,7 +735,6 @@ local function spawnPending()
 	if (game.levelTime or 0) > players.SPAWN_DELAY or players.spawnWaited > players.SPAWN_DELAY then
 		players.pendingSpawn = false
 		players.spawnWaited = 0
---@iv3 end
 
 		for slot = 2, COOP.MAX_PLAYERS do
 			if COOP.sources[slot] and not P[slot] then
@@ -754,7 +742,6 @@ local function spawnPending()
 			end
 		end
 	end
---@iv3 start
 end
 
 table.insert(COOP.frameFns, function()
@@ -771,7 +758,6 @@ local function tickOthers(dt)
 
 	COOP.input.poll(dt)
 	spawnPending()
---@iv3 end
 
 	for _, p in ipairs(players.others()) do
 		local src = COOP.sources[p.coopSlot]
@@ -1237,6 +1223,12 @@ function playerActor._die(self, info)
 	-- PVP: never the game's own death (slow motion, "press R"); the mode respawns or restarts the round itself.
 	if not survivor and not (pvpG and pvpG.match) then
 		return origDie(self, info)
+	end
+
+	-- The game's _die drops what this screen's player was selecting / holding an interaction on (IV3 does it first
+	-- thing); a quiet death skipped it, so a hold or door bash carried on into spectating.
+	if self == P[1] and objectSelector.reset then
+		COOP.log.guard("down selector reset", objectSelector.reset, objectSelector)
 	end
 
 	actor._die(self)

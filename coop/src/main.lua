@@ -4,10 +4,10 @@
 
 COOP = {
 	--@iv2 start
-	VERSION = "0.5.82",
+	VERSION = "0.5.83",
 	--@iv2 end
 	--@iv3 start
-	VERSION = "iv3-0.1.19", -- IV3 port of IV2 co-op 0.5.81; distinct so IV2 and IV3 builds never handshake
+	VERSION = "iv3-0.1.20", -- same source as IV2 co-op (coop/src); distinct so IV2 and IV3 builds never handshake
 	--@iv3 end
 	WORKSHOP_ID = "3814521793",
 	DEBUG = true, -- test build: agent bridge, overlay, F6/F7/F11 helpers, localhost menu (package.py sets false)

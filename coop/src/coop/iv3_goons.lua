@@ -149,34 +149,6 @@ do
 	end
 end
 
--- IV3 shows a "DEAD" banner from the player's own death (createDeadIndicator). Remember it per player for the level,
--- so the team-wipe code (coop/spectate.lua) doesn't put its "MISSION FAILURE" banner on top of it.
-do
-	local origKey = "__coopOrig_createDeadIndicator"
-	local origDead = rawget(playerActor, origKey) or playerActor.createDeadIndicator
-
-	if origDead then
-		rawset(playerActor, origKey, origDead)
-		playerActor.createDeadIndicator = function(self, ...)
-			self.coopDeadIndicator = true
-
-			return origDead(self, ...)
-		end
-	end
-
-	events:addFunctionReceiver({}, function()
-		for _, p in ipairs(COOP.players.api.all()) do
-			p.coopDeadIndicator = nil
-		end
-	end, game.EVENTS.MAP_LOADED)
-
-	events:addFunctionReceiver({}, function()
-		for _, p in ipairs(COOP.players.api.all()) do
-			p.coopDeadIndicator = nil
-		end
-	end, game.EVENTS.FINISHED_LOAD)
-end
-
 -- The loader's warning for an IV3 build this port wasn't tested on: shown once, the first time the main menu is up.
 table.insert(COOP.frameFns, function()
 	local warn = rawget(G, "IV2PORT_VERSION_WARNING")

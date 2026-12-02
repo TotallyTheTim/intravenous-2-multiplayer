@@ -37,19 +37,12 @@ local pointer = {
 	FONT = "pixellari_world_13",
 	-- More than MINI_OVER players: each teammate is one bar MINI_H HUD units tall (10 px at 1080p), 1 px border in
 	-- their colour, name over it; the bars shrink to the zone (never below MINI_MIN px), the rest is cut off.
-	--@iv2 start
-	MINI_OVER = 4,
-	MINI_H = 5.6,
-	MINI_MIN = 4,
-	--@iv2 end
-	--@iv3 start
 	MINI_OVER = 8, -- the player cap: up to here the boxes scale (drawBar), never the one-line bars
 	MINI_H = 5.6,
 	MINI_MIN = 4,
 	-- Teammate box scale by teammate count (index 1 = 2 players): roomier with few, the rest shrink to fit (drawBar).
 	SCALE_MAX = { 1.25, 1.12, 1 },
 	SCALE_MIN = 0.5,
-	--@iv3 end
 }
 COOP.pointer = pointer
 
@@ -581,13 +574,8 @@ end
 -- about once a second), so a normal frame compares a few values and builds no strings.
 local labels = setmetatable({}, { __mode = "k" })
 
---@iv2 start
-local function nameLabel(mate, w)
---@iv2 end
---@iv3 start
 local function nameLabel(mate, w, sc)
 	sc = sc or 1
---@iv3 end
 	local n = COOP.players.api.netId(mate)
 	local name = nameOf(mate)
 	local ms = n and COOP.net.players.states[n]
@@ -602,28 +590,17 @@ local function nameLabel(mate, w, sc)
 
 	local L = labels[mate]
 
-	--@iv2 start
-	if L and L.name == name and L.paused == paused and L.lives == lives and L.ping == ping and L.w == w then
-	--@iv2 end
-	--@iv3 start
 	if L and L.name == name and L.paused == paused and L.lives == lives and L.ping == ping and L.w == w and L.sc == sc then
-	--@iv3 end
 		return L
 	end
 
 	local suffix = (paused and ("  " .. COOP.T("(paused)")) or "")
 		.. (lives and ("  " .. COOP.T("%d lives", lives)) or "")
 		.. (ping and ("  " .. ping .. "ms") or "")
-	--@iv2 start
-	local font = pointer.barFont(name .. suffix)
-	local lines = wrapLines(font, name, w, pointer.NAME_LINES)
-	--@iv2 end
-	--@iv3 start
 	-- More players: smaller boxes (pointer.drawBar), the name in Pixellari at the box's scale, one line when small.
 	local font = sc == 1 and pointer.barFont(name .. suffix)
 		or COOP.wideFont(pointer.miniFont(math.max(8, math.floor(COOP.native.G.fonts.get(pointer.FONT):getHeight() * sc * 0.85 + 0.5))), name .. suffix)
 	local lines = wrapLines(font, name, w, sc >= 0.8 and pointer.NAME_LINES or 1)
-	--@iv3 end
 	local last = #lines
 
 	-- The status goes after the name when it fits there, else on its own line: the name gives way, not the ping.
@@ -639,12 +616,7 @@ local function nameLabel(mate, w, sc)
 		L.text:release()
 	end
 
-	--@iv2 start
-	L = { name = name, paused = paused, lives = lives, ping = ping, w = w, text = love.graphics.newText(font, table.concat(lines, "\n")) }
-	--@iv2 end
-	--@iv3 start
 	L = { name = name, paused = paused, lives = lives, ping = ping, w = w, sc = sc, text = love.graphics.newText(font, table.concat(lines, "\n")) }
-	--@iv3 end
 	labels[mate] = L
 
 	return L
@@ -874,27 +846,17 @@ local function joinRequestBox(entry, boxW)
 	end
 end
 
---@iv2 start
-local function mateBox(mate, boxW)
---@iv2 end
---@iv3 start
 local function mateBox(mate, boxW, sc)
 	sc = sc or 1
---@iv3 end
 	local G = COOP.native.G
 	local g = love.graphics
 	local sh = G._SH or function(v) return v end
 	local u = math.max(1, math.floor(sh(1)))
 	local edge = math.max(2, math.floor(sh(2)))
-	--@iv2 start
-	local barW, barH = sh(pointer.BAR_W), sh(pointer.BAR_H)
-	--@iv2 end
-	--@iv3 start
 	local function sv(v) -- vertical sizes: the box gets shorter with more players, never narrower
 		return sh(v) * sc
 	end
 	local barW, barH = sh(pointer.BAR_W), sv(pointer.BAR_H)
-	--@iv3 end
 	local status, bleedFrac, out = bleedStatus(mate)
 	local bleeding = status and not out
 	-- No status text (it made the box huge): bleeding out, the bar drains and a drop pulses where the gun was; out,
@@ -903,47 +865,26 @@ local function mateBox(mate, boxW, sc)
 	local slotX = sh(pointer.WELL_W) -- from the box's left edge: right of the bar well's bracket
 	local slotW = boxW - slotX - sh(pointer.ICON_EDGE)
 	local innerW = slotX - sh(pointer.BAR_X) - sh(2) -- text stops short of the gun column
-	--@iv2 start
-	local rowH = sh(pointer.ROW_H)
-	local dropS = bleeding and math.min(slotW, rowH) * 0.4
-	-- unlock padlock: over the gun's bottom-right corner (drawn last), so the name keeps its room
-	local unlockW, drawUnlock = unlockIcon(mate, math.floor(G.fonts.get(pointer.FONT):getHeight() * 0.8))
-	local unlockH = drawUnlock and math.floor(G.fonts.get(pointer.FONT):getHeight() * 0.8)
-	local label = nameLabel(mate, innerW)
-	--@iv2 end
-	--@iv3 start
 	local rowH = sv(pointer.ROW_H)
 	local dropS = bleeding and math.min(slotW, rowH) * 0.4
 	-- unlock padlock: over the gun's bottom-right corner (drawn last), so the name keeps its room
 	local unlockH = math.floor(G.fonts.get(pointer.FONT):getHeight() * 0.8 * sc)
 	local unlockW, drawUnlock = unlockIcon(mate, unlockH)
 	local label = nameLabel(mate, innerW, sc)
-	--@iv3 end
 	local textH = label.text:getHeight()
 	-- Zombie maps: the score sits between the name and the HP bar, so the box grows by one line.
 	local zmod = G.ZOMBIES
 	local score = zmod and zmod.isMap and zmod.isMap() and zmod.scoreOf and tostring(zmod.scoreOf(mate))
 	local scoreObj = score and textObject(G.fonts.get(pointer.FONT), score)
 	local scoreH = score and scoreObj:getHeight() + sh(2) or 0
-	--@iv2 start
-	local slotH = textH + sh(2) + scoreH + rowH -- the gun stands upright over all the rows
-	local boxH = sh(pointer.BAR_Y) + slotH + sh(pointer.BAR_Y)
-	--@iv2 end
-	--@iv3 start
 	local slotH = textH + sv(2) + scoreH + rowH -- the gun stands upright over all the rows
 	local boxH = math.floor(sv(pointer.BAR_Y) + slotH + sv(pointer.BAR_Y) + 0.5)
-	--@iv3 end
 	local k = tex and iw > 0 and ih > 0 and math.min(slotW / ih, slotH / iw)
 
 	k = k and (k >= 1 and math.floor(k) or k) -- whole-number upscales keep the pixel art sharp
 
 	return boxH, function(bx, by)
-		--@iv2 start
-		local x, y = math.floor(bx + sh(pointer.BAR_X)), by + sh(pointer.BAR_Y)
-		--@iv2 end
-		--@iv3 start
 		local x, y = math.floor(bx + sh(pointer.BAR_X)), by + sv(pointer.BAR_Y)
-		--@iv3 end
 		local frac = (bleeding or status) and bleedFrac or math.max(0, math.min(1, (mate.health or 0) / math.max(1, mate.maxHealth or 1)))
 		local glow = bleeding and pulse(mate, bleedFrac) or 1
 
@@ -951,12 +892,7 @@ local function mateBox(mate, boxW, sc)
 		-- left edge in the teammate's pointer colour
 		local hs = hudSprites()
 		local ss = barW / pointer.BAR_W -- sprite px to screen px, as the HUD scales its own
-		--@iv2 start
-		local rowY = y + textH + sh(2) + scoreH
-		--@iv2 end
-		--@iv3 start
 		local rowY = y + textH + sv(2) + scoreH
-		--@iv3 end
 
 		g.setColorRaw(COOP.layout.color("hud"))
 		g.rectangle("fill", bx, by, boxW, boxH)
@@ -968,12 +904,7 @@ local function mateBox(mate, boxW, sc)
 			g.rectangle("fill", x, rowY, barW, barH)
 		elseif hs then
 			g.setColorRaw(1, 1, 1, 1)
-			--@iv2 start
-			g.draw(hs.well.s.texture, hs.well.q, bx, rowY - sh(pointer.BAR_Y), 0, ss, ss)
-			--@iv2 end
-			--@iv3 start
 			g.draw(hs.well.s.texture, hs.well.q, bx, rowY - sv(pointer.BAR_Y), 0, ss, ss * sc)
-			--@iv3 end
 		end
 
 		g.setColorRaw(colorOf(mate, 1))
@@ -985,12 +916,7 @@ local function mateBox(mate, boxW, sc)
 			drawShadowed(label.text, x, y, u, rgb(209, 198, 173))
 		end
 
-		--@iv2 start
-		rowY = y + textH + sh(2)
-		--@iv2 end
-		--@iv3 start
 		rowY = y + textH + sv(2)
-		--@iv3 end
 
 		if score then
 			drawShadowed(scoreObj, x, rowY, u, 0.9, 0.15, 0.12, 1)
@@ -1009,18 +935,10 @@ local function mateBox(mate, boxW, sc)
 
 				hs.bar.q:setViewport(s.x, s.y, s.w * frac, s.h, s.imgW, s.imgH)
 				g.setColorRaw(v, v, v, 1)
-				--@iv2 start
-				g.draw(s.texture, hs.bar.q, x, barY, 0, ss, ss)
-
-				if hs.cap and frac < 1 then
-					g.draw(hs.cap.s.texture, hs.cap.q, x + sh(pointer.BAR_W * frac - 1), barY, 0, ss, ss)
-				--@iv2 end
-				--@iv3 start
 				g.draw(s.texture, hs.bar.q, x, barY, 0, ss, ss * sc)
 
 				if hs.cap and frac < 1 then
 					g.draw(hs.cap.s.texture, hs.cap.q, x + sh(pointer.BAR_W * frac - 1), barY, 0, ss, ss * sc)
-				--@iv3 end
 				end
 			else
 				g.setColorRaw(v * 0.8, v * 0.125, v * 0.125, 1)
@@ -1213,10 +1131,8 @@ local function miniFont(size)
 	return miniFonts[size] or COOP.native.G.fonts.get(pointer.FONT)
 end
 
---@iv3 start
 pointer.miniFont = miniFont -- nameLabel (above) uses it for scaled boxes
 
---@iv3 end
 -- Name cut to the bar (whole UTF-8 characters, see fit), rebuilt only when the name, tag or width changes.
 local miniLabels = setmetatable({}, { __mode = "k" })
 
@@ -1387,13 +1303,6 @@ function pointer.drawBar()
 		end
 	end
 
-	--@iv2 start
-	for _, mate in ipairs(mini and {} or list) do
-		-- while you're down the camera follows a teammate; your own bleed-out is the centred line instead
-		if mate ~= COOP.players[1] then
-			local h, draw = mateBox(mate, boxW)
-	--@iv2 end
-	--@iv3 start
 	-- Box scale by teammate count (Tim, 2026-12-01): 2 players get the roomiest box, every extra player a bit less, and
 	-- 2-8 players all fit one column: the stack grows only a little past 4 players, the boxes shrink to fit it.
 	-- While you're down the camera follows a teammate; your own bleed-out is the centred line instead.
@@ -1420,7 +1329,6 @@ function pointer.drawBar()
 	for _, mate in ipairs(others) do
 		do
 			local h, draw = mateBox(mate, boxW, sc)
-	--@iv3 end
 
 			layout.add("mates", h, 10, faded(draw))
 		end

@@ -27,23 +27,16 @@ local SMART_WAIT = 0.4
 local SMART_LOCK = 0.1 -- the aim locks this long into the wait
 local SMART_FOLLOW = 3 -- after the lock the aim may still drift this many degrees toward the target, over the rest
 local LAST_STAND = 0.3 -- Last Stand: below this share of max health
---@iv2 start
-local DRILL_UNITS = 32 * 0.7 * 1.2 -- depth a DRILL card lets a bullet through (Tim 2026-11-07: 30% less than 2 walls of 16)
-local DRILL_WALL = 16 -- each wall hit drills this far at DRILL_SPEED
---@iv2 end
---@iv3 start
 -- DRILL (Tim 2026-12-02): damage is what a bullet drills with. Each unit of wall costs DRILL_LOSS_FLAT damage plus
 -- DRILL_LOSS_PCT of what's left; under DRILL_MIN the bullet dies inside. Walls are 16 units: a Rogue shot (35) gets
 -- through one with ~8 damage left, 50 ~1.6 walls, 100 ~51 units (3 walls), 300 ~129 (8). Measured on COOP_TEST with 0.9
 -- flat first: 100 lost 25 per wall, 5 walls deep (too far, 2026-12-02). Inside it moves at its speed / (1 + slow): slow 0 at 300 damage,
 -- 0.5 at 100, 2 at 50, ~7.5 at 25, from DRILL_SLOW_A * ((300 / damage) ^ DRILL_SLOW_P - 1).
 local DRILL_WALL = 16 -- a drill with no measured length goes this far
---@iv3 end
 local DRILL_OBJECT = 0.5 -- an object (crate, table, door...) costs half a wall's depth
 -- Block, numbers from ROUNDS (Block.cs and its card prefabs, decompiled 2026-11-08). 1 ROUNDS unit = 20 units here.
 -- Block and newer card numbers, in one table: LuaJIT allows 200 locals per chunk and this file reached that.
 local K = {}
---@iv3 start
 K.DRILL_MIN = 5
 K.DRILL_LOSS_FLAT = 1.6
 K.DRILL_LOSS_PCT = 0.005
@@ -109,7 +102,6 @@ do
 	assert(near(pvp.rlDrillAfter(100, pvp.rlDrillReach(100)), K.DRILL_MIN, 0.01), "drill reach")
 	assert(pvp.rlDrillReach(100) > 40 and pvp.rlDrillReach(100) < 65 and pvp.rlDrillReach(300) > 110, "drill depth")
 end
---@iv3 end
 
 K.BLOCK_WINDOW = 0.21 -- immune this long from each block; every bullet stopped restarts it (ROUNDS' 0.3 less 30%, Tim 2026-11-08)
 K.BLOCK_CD = 4 -- cooldown from the press; +BLOCK_ADD per block card, Blink and Defender x0.7 instead
@@ -205,9 +197,6 @@ local HITLAG_CAP, HITLAG_COOL = 0.04, 0.3
 local SLAM_V, SLAM_PER, SLAM_MAXD = 180, 35, 35 -- into a wall faster than SLAM_V: 1 damage per SLAM_PER over it, max
 local RECOIL = 5 -- own shot: units per plain 50-damage bullet's worth fired
 local addFx, sendFx, localFx -- the effects helpers (defined with the block code, used earlier too)
---@iv2 start
-local DRILL_SPEED = 16 / 0.8 * 0.7 -- speed inside a wall (units/s): each wall face takes about 1.14 s (a tile wall has two)
---@iv2 end
 local PHOENIX_DELAY = 2 -- seconds dead before a Phoenix respawn
 local PHOENIX_GRACE = 1.5 -- host: a respawn just announced still counts as alive while its health arrives
 local RADIUS = 15 -- the player's hit circle (hitboxW 30 / 2)
@@ -270,7 +259,7 @@ local CARDS = {
 	{ id = "mole", tier = "r", kind = "body", name = "Mole", text = "While prone, push into a wall to crawl into it. Go anywhere up to 4 walls from open floor, out into whatever is on the other side (outlined while prone). A bit faster than crawling, you can't stand up inside. Each extra card doubles the speed." },
 	{ id = "fake", tier = "l", kind = "body", name = "Fake Corpse", text = "Dropping below 50% health leaves a corpse of you, jumps you away from it and drops you prone, nearly invisible and immune for 0.5 s. You fade back in over 5 s, or at once by standing up. Your health bar reads empty to others for 2 s. Once a round per card. Extra cards: +0.25 s immune, 30 units farther." },
 	--@iv2 start
-	{ id = "iv3prone", tier = "r", kind = "gun", name = "IV 3 Prone", text = "Shoot while lying prone, once you're fully down (not while getting down or up). While prone: half the accuracy, half the fire rate, reloads take twice as long." },
+	{ id = "iv3prone", tier = "r", kind = "gun", once = true, name = "IV 3 Prone", text = "Shoot while lying prone, once you're fully down (not while getting down or up). While prone: half the accuracy, half the fire rate, reloads take twice as long." },
 	--@iv2 end
 	--@iv3 start
 	{ id = "iv3prone", tier = "r", kind = "gun", once = true, name = "Prone shooting", text = "Shoot while lying prone, once you're fully down (not while getting down or up)." },
@@ -287,12 +276,7 @@ local CARDS = {
 	{ id = "combo", tier = "r", kind = "fight", name = "Empower", text = "Blocking makes the fastest bullet of your next shot do +100% damage and fly 75% faster. Where it first hits, your block cards go off. +0.25 s block cooldown." },
 	{ id = "photo", tier = "r", kind = "body", name = "Photosynthesis", text = "In the light, heal up to 4% of your max health a second (at most 12 health) after 2 s without damage. Nothing in the dark." },
 	{ id = "thief", tier = "r", kind = "fight", name = "Thief Hands", text = "Bullets you block go into your mag, and can overfill it. +0.25 s block cooldown." },
-	--@iv2 start
-	{ id = "drill", tier = "l", kind = "gun", name = "DRILL", text = "Bullets slowly drill through walls about 1.5 walls thick (each card adds as much). They know before going in: the sparks die down just before one breaks out, too thick and it stops inside. No ricochets. Quickshot drills faster and deeper." },
-	--@iv2 end
-	--@iv3 start
 	{ id = "drill", tier = "l", kind = "gun", once = true, name = "DRILL", text = "Bullets drill through walls. Every bit of wall costs damage and the bullet dies inside when it runs out: a 100 damage shot gets through about 3 walls, 300 about 8; any shot of 20 or more at least about 1.7 walls, less below. Weak bullets drill slowly, strong ones barely slow down. No ricochets." },
-	--@iv3 end
 	{ id = "slow", tier = "c", kind = "gun", name = "Cold Bullets", text = "Hits slow the target 0.5% per point of the bullet's damage (25% a plain bullet), adding up to 90% at most. Fades over 4 s. Reloading takes 0.25 s longer." },
 	{ id = "lastbreath", tier = "l", kind = "body", name = "Last Breath", text = "When you die, stay alive for 2 more seconds." },
 	{ id = "count", tier = "r", kind = "gun", name = "Make It Count", text = "65% fewer bullets in the mag (rounded up), triple the damage." },
@@ -300,11 +284,9 @@ local CARDS = {
 	{ id = "spin", tier = "r", kind = "gun", name = "Spin 'r up!", text = "Fire rate starts at -50% and spins up while you keep firing, to +100% after 1.5 s of continuous fire (any fire mode). Each extra card: +50% more top speed, 1 s more to get there. Stop for a moment and it winds down. +50% bullets per magazine, -35% damage." },
 	{ id = "camper", tier = "c", kind = "gun", name = "Camper", text = "Standing still: twice as accurate, 30% faster bullets. Less the faster you move: nothing at a run, worse than normal at a sprint." },
 	{ id = "rewind", tier = "r", kind = "fight", name = "Rewind", text = "After your other block cards, a block rewinds you to where you were 3 s ago (+3 s per card), with the health and ammo you had then. +5 s block cooldown." },
-	--@iv3 start
 	-- Resolved by the host when picked (addPick): neither stays in your cards.
 	{ id = "lucky", tier = "r", kind = "fight", name = "Lucky Draw", text = "Draw 3 random cards. Good or bad: any card can come up, glitches too (never Lucky Draw itself)." },
 	{ id = "steal", tier = "m", kind = "fight", name = "Thief", text = "Steal 2 random cards from the other players. With more players some may lose none; in a 1v1 both come from the same player." },
-	--@iv3 end
 	{ id = "big", tier = "c", kind = "gun", name = "Big Bullets", text = "Your bullets hit anyone who comes within 10 units of them (+10 per card), even around a corner. A faint red ring shows their reach." },
 }
 -- Starting weapons (Tim 2026-11-22): the host allows some in the lobby; with more than one each player picks before
@@ -1053,34 +1035,19 @@ local function prone(p)
 end
 
 -- 4 different cards, at random.
---@iv2 start
--- Rarity: a slot is common 60%, rare 30%, legendary 10% (of the tiers that still have a card left), then any card of
--- that tier. 4 different cards.
-local TIERS = { { "c", 60 }, { "r", 30 }, { "l", 10 } }
-
-function pvp.rlOffer(rnd)
---@iv2 end
---@iv3 start
 -- Rarity: a slot is common 60, rare 30, legendary 6, mythic 0.25 (weights over the tiers that still have a card left;
 -- legendary was 10 until 2026-12-02), then any card of that tier. 4 different cards. have: the player's card counts
 -- (pvp.rlCnt[n]): a card that works only once (once = true) isn't offered again.
 local TIERS = { { "c", 60 }, { "r", 30 }, { "l", 6 }, { "m", 0.25 } }
 
 function pvp.rlOffer(rnd, have)
---@iv3 end
 	local left = {}
 
 	for _, cd in ipairs(CARDS) do
-		--@iv2 start
-		left[cd.tier] = left[cd.tier] or {}
-		table.insert(left[cd.tier], cd.id)
-		--@iv2 end
-		--@iv3 start
 		if not (cd.once and have and (have[cd.id] or 0) > 0) then
 			left[cd.tier] = left[cd.tier] or {}
 			table.insert(left[cd.tier], cd.id)
 		end
-		--@iv3 end
 	end
 
 	local out = {}
@@ -1123,14 +1090,8 @@ do
 
 	assert(#o == 4 and o[1] ~= o[2] and o[2] ~= o[3] and o[1] ~= o[3] and o[4] ~= o[1] and o[4] ~= o[3])
 
-	--@iv2 start
-	-- The first slot's tiers over many offers: about 60 / 30 / 10.
-	local seed, n = 11, { c = 0, r = 0, l = 0 }
-	--@iv2 end
-	--@iv3 start
 	-- The first slot's tiers over many offers: about 62 / 31 / 6 / 0.25.
 	local seed, n = 11, { c = 0, r = 0, l = 0, m = 0 }
-	--@iv3 end
 
 	for _ = 1, 3000 do
 		local first = pvp.rlOffer(function()
@@ -1142,10 +1103,6 @@ do
 		n[CARD[first].tier] = n[CARD[first].tier] + 1
 	end
 
-	--@iv2 start
-	assert(n.c > 1600 and n.c < 2000 and n.r > 700 and n.r < 1100 and n.l > 180 and n.l < 420)
-	--@iv2 end
-	--@iv3 start
 	assert(n.c > 1700 and n.c < 2050 and n.r > 780 and n.r < 1080 and n.l > 110 and n.l < 280 and n.m < 30, "offer tiers")
 
 	-- A once-card the player has is never offered again.
@@ -1154,7 +1111,6 @@ do
 			assert(id ~= "drill" and id ~= "iv3prone", "once-card offered twice")
 		end
 	end
-	--@iv3 end
 end
 
 -- The Rogue gun --------------------------------------------------------------------------------------------------
@@ -1692,11 +1648,9 @@ do
 			iconCount = 5,
 			burst = 3,
 			icon = "hud_firemode_bullet",
-			--@iv3 start
 			-- IV3 draws the lit bullets with their own sprite; without it the HUD crashed when Burst was picked
 			-- (hud_ammo_display setupFiremodeSprites, quad nil, PVP_TILES2 2026-12-01).
 			activeIcon = "hud_firemode_bullet_color",
-			--@iv3 end
 			iconScale = 1,
 			activeIcons = 3, -- always 3 on the HUD, however long the burst: full auto shows 5
 			onSwitch = function(_, w)
@@ -2142,8 +2096,8 @@ local function addPick(n, id, round)
 		if not ok then
 			return
 		end
-	elseif not (CARD[id] and mayPick(n, round)) then
-		return
+	elseif not (CARD[id] and mayPick(n, round)) or (CARD[id].once and count(n, id) > 0) then
+		return -- once-cards: the offer leaves them out, the host makes sure (a stale offer, a late prlc)
 	else
 		pvp.rlPicked = pvp.rlPicked or {}
 		pvp.rlPicked[n] = round
@@ -2155,9 +2109,14 @@ local function addPick(n, id, round)
 		list[i] = v
 	end
 
-	--@iv3 start
 	if id == "lucky" or id == "steal" then
-		local got = id == "lucky" and pvp.rlLuckyDraw(n, list, math.random) or pvp.rlSteal(n, list, math.random)
+		local here = {}
+
+		for _, m in ipairs(rosterIds()) do
+			here[m] = true
+		end
+
+		local got = id == "lucky" and pvp.rlLuckyDraw(n, list, math.random) or pvp.rlSteal(n, list, math.random, here)
 
 		setCards(n, list)
 		sendCards()
@@ -2167,12 +2126,10 @@ local function addPick(n, id, round)
 		return
 	end
 
-	--@iv3 end
 	list[#list + 1] = id
 	setCards(n, list)
 	sendCards()
 	coop().log.info("pvp: P" .. tostring(n) .. " picked " .. id)
---@iv3 start
 end
 
 -- Cards Lucky Draw and Thief can hand out: not guns, not the ones that act when picked (a gun pick, these two).
@@ -2212,8 +2169,9 @@ function pvp.rlLuckyDraw(n, list, rnd)
 end
 
 -- Thief (host): 2 cards taken at random out of every card the other players (not your team) hold, each card as likely
--- as any other, so with more players some lose none. Returns them.
-function pvp.rlSteal(n, list, rnd)
+-- as any other, so with more players some lose none. here: { [netId] = true } of the players still in the session
+-- (nil: everyone; a player who left keeps a card list nobody can see). Returns them.
+function pvp.rlSteal(n, list, rnd, here)
 	local has, got = {}, {}
 
 	for _, v in ipairs(list) do
@@ -2224,7 +2182,7 @@ function pvp.rlSteal(n, list, rnd)
 		local pool = {}
 
 		for m, cards in pairs(pvp.rlCards) do
-			if m ~= n and not pvp.sameTeam(m, n) then
+			if m ~= n and not pvp.sameTeam(m, n) and (not here or here[m]) then
 				for i, id in ipairs(cards) do
 					if pvp.rlMovable(id) and not (CARD[id].once and has[id]) then
 						pool[#pool + 1] = { m = m, i = i }
@@ -2312,7 +2270,6 @@ do
 
 	assert(#mine == 6 and #pvp.rlCards[2] == 0 and stolen[2] == "@2" and stolen[4] == "@2", "thief: both from the only other player")
 	pvp.rlCards, pvp.rlCnt, pvp.sameTeam = saved, savedCnt, savedTeam
---@iv3 end
 end
 
 -- This screen ------------------------------------------------------------------------------------------------------
@@ -2356,12 +2313,7 @@ local function choose(id)
 		if mayPick(me, o.round) then
 			pvp.rlOpen = { round = o.round, offer = pvp.rlOffer(function()
 				return G.love.math.random()
-			--@iv2 start
-			end), at = now() }
-			--@iv2 end
-			--@iv3 start
 			end, pvp.rlCnt[me]), at = now() }
-			--@iv3 end
 
 			return
 		end
@@ -2486,12 +2438,7 @@ function mode.takeKit()
 		-- floors (floors.lua), so every round's reset dealt the same 4 cards (Tim 2026-11-07).
 		pvp.rlOpen = { round = round, offer = pvp.rlOffer(function()
 			return G.love.math.random()
-		--@iv2 start
-		end), at = now() }
-		--@iv2 end
-		--@iv3 start
 		end, pvp.rlCnt[me]), at = now() }
-		--@iv3 end
 	else
 		pvp.markReady()
 	end
@@ -5845,6 +5792,9 @@ function mode.install(c)
 			return
 		end
 
+		local me = session.myId()
+		local before = table.concat(pvp.rlCards[me] or {}, ",")
+
 		pvp.rlCards, pvp.rlCnt = {}, {}
 
 		for _, e in ipairs(msg.c) do
@@ -5860,6 +5810,12 @@ function mode.install(c)
 				setCards(tonumber(e[1]), list)
 			end
 		end
+
+		-- My cards changed by the host (Lucky Draw / Thief, mine or someone stealing from me) before the round: the gun
+		-- again, magazine full (choose() tuned it with the cards it guessed).
+		if pvp.phase ~= "live" and table.concat(pvp.rlCards[me] or {}, ",") ~= before and c.players[1] then
+			c.log.guard("pvp cards tune", tuneGun, c.players[1], true)
+		end
 	end)
 
 	--   prlp (reliable, player -> host): { card = id, r = round } this player's pick
@@ -5869,7 +5825,6 @@ function mode.install(c)
 		end
 	end)
 
-	--@iv3 start
 	--   prlx (reliable, host -> all): { n = netId, k = "lucky"|"steal", g = what they got } (pvp.rlAnnounce)
 	session.on("prlx", function(msg)
 		if not session.isHost() and (msg.k == "lucky" or msg.k == "steal") then
@@ -5877,7 +5832,6 @@ function mode.install(c)
 		end
 	end)
 
-	--@iv3 end
 	--   prlm (reliable, player -> host -> all): { m = fire mode id, w = netId (the host adds it when it passes it on) }
 	session.on("prlm", function(msg)
 		local who = session.isHost() and msg.n or tonumber(msg.w) or msg.n
@@ -6329,14 +6283,8 @@ function mode.install(c)
 		bulletCls.pvpRLSet = INSTALL
 
 		function bulletCls.setWeapon(self, ...)
-			--@iv2 start
-			self.rlDrillLeft, self.rlDrilling, self.rlDrillSpeed, self.rlPause, self.rlHomeT = nil, nil, nil, nil, nil
-			self.rlDrillCards, self.rlDrillQ = nil, nil
-			--@iv2 end
-			--@iv3 start
 			self.rlDrilling, self.rlDrillSpeed, self.rlPause, self.rlHomeT = nil, nil, nil, nil
-			self.rlDrillCards, self.rlDrillD0, self.rlDrillG0, self.rlDrillMult, self.rlDrillUsed, self.rlDrillFired = nil, nil, nil, nil, nil, nil
-			--@iv3 end
+			self.rlDrillCards, self.rlDrillD0, self.rlDrillG0, self.rlDrillMult, self.rlDrillUsed, self.rlDrillFired, self.rlDrillK = nil, nil, nil, nil, nil, nil, nil
 			self.rlGrowN, self.rlGrowD, self.rlTimedN, self.rlBigN, self.rlPrevX, self.rlPrevY, self.rlAge = nil, nil, nil, nil, nil, nil, nil
 
 			-- Only undo a size this mod set (rlSized). Clearing every bullet's scale / tracerSize broke other mods' bullets
@@ -6385,13 +6333,8 @@ function mode.install(c)
 				return
 			end
 
-			--@iv2 start
-			if self.rlGrowN > 0 and (self.rlGrowD or 0) < K.GROW_MAX then
-			--@iv2 end
-			--@iv3 start
 			-- Not inside a wall (DRILL): the drill sets the damage there, and the distance doesn't count toward GROW_MAX.
 			if self.rlGrowN > 0 and (self.rlGrowD or 0) < K.GROW_MAX and not self.rlDrilling then
-			--@iv3 end
 				local step = (self.speed or 0) * (self.speedMult or 1) * dt
 				local f = math.exp(K.GROW_RATE * self.rlGrowN * step)
 
@@ -6409,32 +6352,22 @@ function mode.install(c)
 			self.scaleX, self.scaleY = (bulletCls.scaleX or 1) * size, (bulletCls.scaleY or 1) * size
 			self.tracerSize, self.rlSized = (bulletCls.tracerSize or 8) * size, true
 
-			--@iv2 start
-			-- DRILL: up to DRILL_WALL units through each wall at DRILL_SPEED, then full speed again. Out of depth
-			-- part way (rlDrillLen short): it stops inside the wall.
-			--@iv2 end
-			--@iv3 start
 			-- DRILL: through the wall losing damage with every unit, slower the weaker it gets, then its own speed again.
 			-- Out of damage part way (rlDrillStop): it dies inside the wall.
-			--@iv3 end
 			if self.rlDrilling then
 				self.rlDrillGone = (self.rlDrillGone or 0) + (self.speed or 0) * (self.speedMult or 1) * dt
 
-				--@iv2 start
-				if self.rlDrillGone >= (self.rlDrillLen or DRILL_WALL) then
-					self.rlDrilling = nil
-				--@iv2 end
-				--@iv3 start
-				local d0 = self.rlDrillD0 or self.damage or 0
-				local d = math.max(K.DRILL_MIN, pvp.rlDrillAfter(d0, self.rlDrillGone * (self.rlDrillMult or 1)))
+				-- In the damage the shot really does (rlDrillK: cards and pellet fade, drillHit); never above what it came in with.
+				local k = self.rlDrillK or 1
+				local d0 = self.rlDrillD0 or (self.damage or 0) * k
+				local d = math.min(d0, math.max(K.DRILL_MIN, pvp.rlDrillAfter(d0, self.rlDrillGone * (self.rlDrillMult or 1))))
 
-				self:setDamage(d, (self.rlDrillG0 or 0) * d / math.max(1, d0))
+				self:setDamage(d / k, (self.rlDrillG0 or 0) * d / math.max(1, d0))
 				self:setSpeed((self.rlDrillSpeed or self.speed) / (1 + pvp.rlDrillSlow(d)))
 
 				if self.rlDrillGone >= (self.rlDrillLen or DRILL_WALL) then
 					self.rlDrilling = nil
 					self.rlDrillUsed = (self.rlDrillUsed or 0) + self.rlDrillGone * (self.rlDrillMult or 1)
-				--@iv3 end
 
 					if self.rlDrillStop then
 						self:makeInactive()
@@ -6491,7 +6424,7 @@ function mode.install(c)
 			-- Block: a bullet reaching a blocking player turns straight back and is theirs now, on every screen (ROUNDS'
 			-- Block.blocked). It restarts the window; it can be blocked again by someone else, or by its shooter. It keeps
 			-- its damage (a hit multiplies by the attacker's cards, the blocker now: divided out here), and a DRILL bullet
-			-- stays one, with its full depth again.
+			-- stays one (what's left of its minimum depth carries over, rlDrillUsed).
 			for bn, untilT in pairs(pvp.rlBlockUntil) do
 				local p = now() < untilT and c.players.api.actorFor(bn)
 
@@ -6511,10 +6444,6 @@ function mode.install(c)
 					self.rlParries = (self.rlParries or 0) + 1
 					self.rlParryDev = (r * 2 - 1) * (w.spread or 0) * 0.5
 					self.rlDrillCards = self.rlDrillCards or countOf(w.owner, "drill")
-					--@iv2 start
-					self.rlDrillQ = self.rlDrillQ or countOf(w.owner, "quick")
-					self.rlDrillLeft = nil
-					--@iv2 end
 					self.rlEmpower = nil -- ROUNDS: a blocked bullet doesn't set off the shooter's block cards
 					self.rlSwap = nil
 					self.rlParriedBy = p
@@ -6737,62 +6666,36 @@ function mode.install(c)
 	-- mult DRILL_OBJECT, costs half): the bullet drills slowly through and out, its sparks dying down just before
 	-- (rl_fx_flat). Not enough: it drills what it has and stops inside, sparking to the end. True: keep the bullet going.
 	local function drillHit(bullet, w, mult)
-		--@iv2 start
-		-- Quickshot: +25% depth and +50% drill speed per card.
-		-- A blocked bullet keeps what it was fired as (rlDrillCards / rlDrillQ), not what the blocker has.
-		local q = bullet.rlDrillQ or countOf(w.owner, "quick")
-
-		bullet.rlDrillLeft = bullet.rlDrillLeft or DRILL_UNITS * (bullet.rlDrillCards or countOf(w.owner, "drill")) * (1 + 0.25 * q)
-
-		--@iv2 end
 		if bullet.rlDrilling then
 			return true
 		end
 
-		--@iv2 start
-		if bullet.rlDrillLeft < 0.5 then
-		--@iv2 end
-		--@iv3 start
-		local d = bullet.damage or 0
+		-- The damage this shot really does (the card text's "a 100 damage shot"): the gun's number times the shooter's
+		-- damage cards (Make It Count, Heavy ...) and the Shotgun's pellet fade. bullet.damage stays in the gun's terms.
+		local k = math.max(0.01, outMult(netOf(w.owner)) * pvp.rlPelletFade(bullet))
+		local d = (bullet.damage or 0) * k
 		local reach = math.max(pvp.rlDrillReach(d), pvp.rlDrillMinUnits(bullet.rlDrillFired or d) - (bullet.rlDrillUsed or 0)) / mult
 
 		bullet.rlDrillFired = bullet.rlDrillFired or d -- the minimum goes by the damage it entered its first wall with
 
 		if reach < 0.5 then
-		--@iv3 end
 			return false
 		end
 
 		local a = math.rad(bullet.angle or 0)
 		local dx, dy = math.cos(a), math.sin(a)
-		--@iv2 start
-		local reach = bullet.rlDrillLeft / mult
-		--@iv2 end
 		local thick = bullet.x and MOLE.through(bullet.x, bullet.y, dx, dy, reach)
 
 		if thick then
 			bullet.rlDrillLen, bullet.rlDrillStop = thick, nil
 			bullet.rlDrillOut = { x = bullet.x + dx * thick, y = bullet.y + dy * thick }
-			--@iv2 start
-			bullet.rlDrillLeft = math.max(0, bullet.rlDrillLeft - thick * mult)
 		else
 			bullet.rlDrillLen, bullet.rlDrillStop, bullet.rlDrillOut = reach, true, nil
-			bullet.rlDrillLeft = 0
-			--@iv2 end
-			--@iv3 start
-		else
-			bullet.rlDrillLen, bullet.rlDrillStop, bullet.rlDrillOut = reach, true, nil
-			--@iv3 end
 		end
 
 		bullet.rlDrilling, bullet.rlDrillSpeed, bullet.rlDrillGone = true, bullet.speed, 0
-		--@iv2 start
-		bullet:setSpeed(DRILL_SPEED * (1 + 0.5 * q) / (bullet.speedMult or 1))
-		--@iv2 end
-		--@iv3 start
-		bullet.rlDrillD0, bullet.rlDrillG0, bullet.rlDrillMult = d, bullet.gibDamage or 0, mult
+		bullet.rlDrillD0, bullet.rlDrillG0, bullet.rlDrillMult, bullet.rlDrillK = d, bullet.gibDamage or 0, mult, k
 		bullet:setSpeed(bullet.speed / (1 + pvp.rlDrillSlow(d)))
-		--@iv3 end
 
 		return true
 	end
@@ -7087,18 +6990,10 @@ local function drawFace(L, cd, x, y, cw, ch, u, o)
 	local band = 26 * u
 	local dark = { 0.08, 0.08, 0.1 }
 	-- Rarity: rare a blue edge and glow, legendary a gold one plus a shine.
-	--@iv2 start
-	local glow = cd.tier == "l" and { 0.95, 0.78, 0.3 } or cd.tier == "r" and { 0.45, 0.7, 1 } or nil
-
-	if glow then
-		local pulse = cd.tier == "l" and (0.75 + 0.25 * math.sin(now() * 3)) or 1
-	--@iv2 end
-	--@iv3 start
 	local glow = cd.tier == "m" and { 0.85, 0.45, 1 } or cd.tier == "l" and { 0.95, 0.78, 0.3 } or cd.tier == "r" and { 0.45, 0.7, 1 } or nil
 
 	if glow then
 		local pulse = (cd.tier == "l" or cd.tier == "m") and (0.75 + 0.25 * math.sin(now() * 3)) or 1
-	--@iv3 end
 
 		for i = 4, 1, -1 do
 			local o = i * 3 * u
@@ -7119,12 +7014,7 @@ local function drawFace(L, cd, x, y, cw, ch, u, o)
 	g.setColorRaw(kr, kg, kb, 0.92 * a)
 	g.rectangle("fill", x, y, cw, band)
 
-	--@iv2 start
-	local tierName = cd.tier == "l" and "LEGENDARY" or cd.tier == "r" and "RARE" or nil
-	--@iv2 end
-	--@iv3 start
 	local tierName = cd.tier == "m" and "MYTHIC" or cd.tier == "l" and "LEGENDARY" or cd.tier == "r" and "RARE" or nil
-	--@iv3 end
 	local tag = T(kd[4]) .. (tierName and ("  " .. T(tierName)) or "")
 
 	L.text(tag, x + 10 * u, y + (band - L.textOf(tag):getHeight() * kB) / 2, kB, dark, a)
@@ -7170,14 +7060,8 @@ local function drawFace(L, cd, x, y, cw, ch, u, o)
 		centred(L, T("OWNED x%d", o.have), cx, y + ch - 14 * u - L.textOf("A"):getHeight() * kB, kB, "gold", a)
 	end
 
-	--@iv2 start
-	-- Legendary shine: a slanted light band crossing the card every 2.5 s (kept inside it with a scissor).
-	if cd.tier == "l" then
-	--@iv2 end
-	--@iv3 start
 	-- Legendary / mythic shine: a slanted light band crossing the card every 2.5 s (kept inside it with a scissor).
 	if cd.tier == "l" or cd.tier == "m" then
-	--@iv3 end
 		local cycle = (now() % 2.5) / 2.5
 		local sx = x - cw * 0.5 + cycle * cw * 2
 		local ox, oy, ow, oh = g.getScissor()
@@ -7193,14 +7077,8 @@ local function drawFace(L, cd, x, y, cw, ch, u, o)
 		end
 	end
 
-	--@iv2 start
-	if (cd.tier == "l" or cd.tier == "r") and pvp.rlFxLib and pvp.rlFxLib.cardShine then
-		pcall(pvp.rlFxLib.cardShine, g, x, y, cw, ch, cd.tier, now())
-	--@iv2 end
-	--@iv3 start
 	if (cd.tier == "l" or cd.tier == "r" or cd.tier == "m") and pvp.rlFxLib and pvp.rlFxLib.cardShine then
 		pcall(pvp.rlFxLib.cardShine, g, x, y, cw, ch, cd.tier == "m" and "l" or cd.tier, now())
-	--@iv3 end
 		g.setColorRaw(1, 1, 1, 1)
 		g.setBlendMode("alpha")
 	end
@@ -7438,16 +7316,9 @@ local function drawCards(L)
 			end
 
 			-- Rarity as on the cards: rare a blue edge, legendary a gold one with a faint glow.
-			--@iv2 start
-			local edge = c.cd.tier == "l" and { 0.95, 0.78, 0.3 } or c.cd.tier == "r" and { 0.45, 0.7, 1 } or nil
-
-			if c.cd.tier == "l" then
-			--@iv2 end
-			--@iv3 start
 			local edge = c.cd.tier == "m" and { 0.85, 0.45, 1 } or c.cd.tier == "l" and { 0.95, 0.78, 0.3 } or c.cd.tier == "r" and { 0.45, 0.7, 1 } or nil
 
 			if c.cd.tier == "l" or c.cd.tier == "m" then
-			--@iv3 end
 				g.setColorRaw(edge[1], edge[2], edge[3], 0.12 + 0.06 * math.sin(now() * 3))
 				g.rectangle("fill", cxx - 3 * u, cy - 3 * u, c.w + 6 * u, chipH + 6 * u)
 			end

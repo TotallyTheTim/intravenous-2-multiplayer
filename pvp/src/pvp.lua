@@ -41,14 +41,9 @@ do
 	g = g and g.G
 
 	for id in pairs(g and g.weapons and g.weapons.registeredByID or {}) do
-		--@iv2 start
-		BASE_GUN[id] = id ~= "rogue" or nil -- Roguelike's own gun: a hot reload finds it registered
-		--@iv2 end
-		--@iv3 start
 		-- Roguelike's own guns ("rogue", "rogue_shotgun", ...): registered by now when this runs again (hot reload, a later
 		-- load), and they rolled into Gunfight kits and Gun Game ladders.
 		BASE_GUN[id] = not id:find("^rogue") or nil
-		--@iv3 end
 	end
 
 	for id in pairs(g and g.weapons and g.weapons.registeredModsByID or {}) do
@@ -4761,12 +4756,7 @@ function pvp.extraGear()
 	local g, m = {}, {}
 
 	for id in pairs(weapons.registeredByID or {}) do
-		--@iv2 start
-		if not BASE_GUN[id] and id ~= "rogue" then
-		--@iv2 end
-		--@iv3 start
 		if not BASE_GUN[id] and not id:find("^rogue") then -- the Rogue's guns are this mod's own, never in other modes
-		--@iv3 end
 			g[#g + 1] = id
 		end
 	end
@@ -5276,45 +5266,25 @@ function pvp.mapChoices()
 		t[#t + 1] = id
 	end
 
-	--@iv2 start
-	for _, list in ipairs({ made, own, rest }) do
-	--@iv2 end
-	--@iv3 start
 	-- group: the heading the lobby's map list shows above each kind (Tim, 2026-12-01).
 	for i, list in ipairs({ made, own, rest }) do
-	--@iv3 end
 		for _, id in ipairs(list) do
 			local src = pvp.mapSource(id, true)
 
-			--@iv2 start
-			out[#out + 1] = { id = id, label = pvp.mapLabel(id, seen, src:sub(1, 3) == "by "), shared = shared[id] == true, custom = true, source = src }
-			--@iv2 end
-			--@iv3 start
 			out[#out + 1] = { id = id, label = pvp.mapLabel(id, seen, src:sub(1, 3) == "by "), shared = shared[id] == true, custom = true, source = src,
 				group = i == 1 and "PVP maps" or "Custom maps" }
-			--@iv3 end
 		end
 	end
 
 	for _, id in ipairs(pvp.maps()) do
-		--@iv2 start
-		out[#out + 1] = { id = id, label = pvp.mapLabel(id, seen), shared = true, custom = false, source = "built-in" }
-		--@iv2 end
-		--@iv3 start
 		out[#out + 1] = { id = id, label = pvp.mapLabel(id, seen), shared = true, custom = false, source = "built-in",
 			group = id:find("^iv3_") and "IV3 maps" or "IV2 maps" }
-		--@iv3 end
 	end
 
 	local dlc = pvp.dlcShared()
 
 	for _, id in ipairs(pvp.dlcMaps()) do
-		--@iv2 start
-		out[#out + 1] = { id = id, label = pvp.mapLabel(id, seen), shared = dlc, custom = false, source = "DLC" }
-		--@iv2 end
-		--@iv3 start
 		out[#out + 1] = { id = id, label = pvp.mapLabel(id, seen), shared = dlc, custom = false, source = "DLC", group = "IV1 Remaster maps (DLC)" }
-		--@iv3 end
 	end
 
 	return out
@@ -6020,7 +5990,10 @@ local function install()
 	-- A thrown knife that hits someone still standing turns them toward the thrower: getEnemyInSight, setSightPos,
 	-- setDestPos, which only goons have. On a player that errored inside the physics callback before the knife was
 	-- stopped and marked collided, so it flew on (no rest spot sent, nothing to pick up). A player reports "already
-	-- sees an enemy" for the length of the call, which skips that part.
+	-- sees an enemy" for the length of the call, which skips that part. Checked on setSightPos (players never have it):
+	-- IV3 gives every actor a getEnemyInSight, so testing that one skipped the fix and the error came back.
+	-- IV3 also scales the knife's damage by the victim's getDifficultyDamageMult (a player's: the difficulty's
+	-- realPlayerDamage); PVP's knife damage is the raw 30-90 (pvp.knifeDamage, the real-HP rescale), so 1 for the call.
 	local knifeObj = G.objects and G.objects.registeredByID.throwing_knife
 	local origKnifeHit = knifeObj and knifeObj.onCollide
 
@@ -6029,18 +6002,22 @@ local function install()
 			return true
 		end
 
+		local function one()
+			return 1
+		end
+
 		function knifeObj.onCollide(self, fixture, ...)
 			local ud = fixture and fixture:getUserData()
 
-			if not (type(ud) == "table" and ud.PLAYER and ud.getEnemyInSight == nil) then
+			if not (type(ud) == "table" and ud.PLAYER and ud.setSightPos == nil) then
 				return origKnifeHit(self, fixture, ...)
 			end
 
-			ud.getEnemyInSight = seen
+			ud.getEnemyInSight, ud.getDifficultyDamageMult = seen, one
 
 			local ok, err = pcall(origKnifeHit, self, fixture, ...)
 
-			ud.getEnemyInSight = nil
+			ud.getEnemyInSight, ud.getDifficultyDamageMult = nil, nil
 
 			if not ok then
 				error(err, 0)
@@ -7049,6 +7026,7 @@ local function install()
 		end
 	end
 
+	local origRegen = playerActor.addHealthRegen
 	local origRegenTick = playerActor.regenerateHealth
 
 	if origRegen then

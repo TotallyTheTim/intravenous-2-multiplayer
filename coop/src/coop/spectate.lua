@@ -203,14 +203,9 @@ local function enterGameOver()
 
 	-- The game's own "MISSION FAILURE / [R] Reset" comes from onGameOver, which this path skips: the one player who
 	-- can restart wasn't told how.
-	--@iv2 start
-	if session.isHost() and p.createGameOverIndicator then
-	--@iv2 end
-	--@iv3 start
-	-- IV3: when this player died last, the game's own death already showed its "DEAD" banner (with the [R] prompt);
+	-- When this player died last, the game's own death already showed its "DEAD" banner (with the [R] prompt);
 	-- a second, "MISSION FAILURE", banner was drawn right over it (both texts overlapping).
 	if session.isHost() and p.createGameOverIndicator and not p.coopDeadIndicator then
-	--@iv3 end
 		COOP.log.guard("game over indicator", p.createGameOverIndicator, p)
 	end
 
@@ -409,4 +404,32 @@ end
 -- A new world (level, reload, reset): nothing to watch from before.
 for _, event in ipairs({ game.EVENTS.MAP_LOADED, game.EVENTS.FINISHED_LOAD, game.EVENTS.RESET_STARTED }) do
 	events:addFunctionReceiver({}, sp.stop, event)
+end
+
+-- The game shows a "DEAD" banner from the player's own death (createDeadIndicator, IV2 and IV3). Remember it per player for the level,
+-- so the team-wipe code (coop/spectate.lua) doesn't put its "MISSION FAILURE" banner on top of it.
+do
+	local origKey = "__coopOrig_createDeadIndicator"
+	local origDead = rawget(playerActor, origKey) or playerActor.createDeadIndicator
+
+	if origDead then
+		rawset(playerActor, origKey, origDead)
+		playerActor.createDeadIndicator = function(self, ...)
+			self.coopDeadIndicator = true
+
+			return origDead(self, ...)
+		end
+	end
+
+	events:addFunctionReceiver({}, function()
+		for _, p in ipairs(COOP.players.api.all()) do
+			p.coopDeadIndicator = nil
+		end
+	end, game.EVENTS.MAP_LOADED)
+
+	events:addFunctionReceiver({}, function()
+		for _, p in ipairs(COOP.players.api.all()) do
+			p.coopDeadIndicator = nil
+		end
+	end, game.EVENTS.FINISHED_LOAD)
 end

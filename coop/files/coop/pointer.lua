@@ -15,7 +15,7 @@ local pointer = {
 	DISTANCE = 70, -- from your player's centre to the start of the line
 	NEAR = 500, -- world units to the teammate where the line is at its biggest, FAR at its smallest
 	FAR = 2500,
-	MARKER_SIZE = 7, -- bleed-out drop / bled-out skull, world units
+	MARKER_SIZE = 7, -- bleed-out drop, world units
 	MARKER_ABOVE = 34, -- how far above a body's centre its marker sits
 	VENT_ALPHA = 0.5, -- outline strength for a player in a vent
 	MARGIN = 12, -- screen pixels: teammate this close to the screen edge counts as off screen
@@ -42,6 +42,14 @@ local pointer = {
 	MINI_MIN = 4,
 }
 COOP.pointer = pointer
+
+-- IV3's HUD panel (hud_frame.lua setup): health bar at 5,4 and 110x9; its hud_full sprite has no IV2 bracket well
+-- at the top left, so the box draws its own inner panel (mateBox). The gun column starts right of the longer bar.
+if COOP.layout and COOP.layout.THEME == "iv3" then
+	pointer.BAR_X, pointer.BAR_Y, pointer.BAR_W, pointer.BAR_H = 5, 4, 110, 9
+	pointer.WELL_W = 120
+	pointer.ROW_H = 10 -- just the health bar: no IV2 well with an armor row under it
+end
 
 local function toScreen(x, y)
 	return (x - camera.x) * camera.scaleX, (y - camera.y) * camera.scaleY
@@ -96,9 +104,14 @@ local function drawPointer(me, mate)
 	local k = camera.scaleX or 1
 
 	if mx > pointer.MARGIN and mx < w - pointer.MARGIN and my > pointer.MARGIN and my < h - pointer.MARGIN then
-		-- on screen: the outline shows them; downed or bled out, a marker above the body too
+		-- on screen: the outline shows them; downed, a marker above the body too
 		pointer.drawMarker(mate, mx, my - pointer.MARKER_ABOVE * k, k)
 
+		return
+	end
+
+	-- Dead for good (bled out, killed in PVP): nobody to go to.
+	if select(3, COOP.revive.stateOf(mate)) then
 		return
 	end
 
@@ -115,8 +128,12 @@ local function drawPointer(me, mate)
 	local x1, y1 = px + c * pointer.DISTANCE * k, py + s * pointer.DISTANCE * k
 	local len = pointer.LENGTH * (1.6 - t) * k
 
-	g.setLineWidth(pointer.WIDTH * (1.5 - 0.75 * t) * k)
-	g.line(x1, y1, x1 + c * len, y1 + s * len)
+	-- The host can turn the line off for everyone (PVP balance). A downed teammate's marker below stays: it's how you
+	-- find them.
+	if COOP.rules.pointers ~= false then
+		g.setLineWidth(pointer.WIDTH * (1.5 - 0.75 * t) * k)
+		g.line(x1, y1, x1 + c * len, y1 + s * len)
+	end
 
 	-- just past the arrow's tip
 	local gap = len + pointer.MARKER_SIZE * 1.2 * k
@@ -246,8 +263,18 @@ function outline:draw()
 			g.setShader(edgeShader)
 			-- In a vent (crawling, entering, leaving, down inside): half strength, they're out of sight.
 			local inVent = p.state and tostring(p.state.id):find("vent") ~= nil
+			-- Another mod can recolour a line for a moment (PVP Roguelike hitlag: white): pointer.lineColor(p) ->
+			-- { r, g, b, a } or nil for the roster colour.
+			-- pointer.lineTint(p) -> { r, g, b } or nil: the line's colour instead of the roster's (PVP teams).
+			local okC, col = pcall(pointer.lineColor or function() end, p)
+			local okT, tint = pcall(pointer.lineTint or function() end, p)
 
-			edgeShader:send("lineColor", { colorOf(p, inVent and pointer.VENT_ALPHA or 1) })
+			if not (okC and type(col) == "table") and okT and type(tint) == "table" then
+				col = { tint[1], tint[2], tint[3], inVent and pointer.VENT_ALPHA or 1 }
+				okC = true
+			end
+
+			edgeShader:send("lineColor", okC and type(col) == "table" and col or { colorOf(p, inVent and pointer.VENT_ALPHA or 1) })
 			g.setColorRaw(1, 1, 1, 1)
 			g.draw(buffer, 0, 0)
 		elseif err then
@@ -363,11 +390,30 @@ function pointer.tick()
 
 	-- Living and downed players (still revivable) get one; a bled-out body doesn't, nor anyone a cutscene drives.
 	-- The host can turn them off for everyone (COOP.rules.outlines).
-	if show and COOP.rules.outlines then
+	-- A line another mod forces on (pointer.lineColor: PVP's hitlag flash) shows even with the rule off (PVP turns
+	-- outlines off so they don't give enemies away).
+	-- pointer.lineShow(p) -> true: another mod shows this line whatever the rule (PVP teams: your teammates).
+	local forced = pointer.lineColor
+	local shown = pointer.lineShow
+
+	if show then
 		for _, p in ipairs(COOP.players.api.all()) do
 			local scripted = p.state and p.state.id == "player_dummy"
+			local want = COOP.rules.outlines
 
-			if p.avatar and not scripted and not (p.dead and select(3, COOP.revive.stateOf(p))) then
+			if not want and shown then
+				local okS, on = pcall(shown, p)
+
+				want = okS and on == true
+			end
+
+			if not want and forced then
+				local okF, col = pcall(forced, p)
+
+				want = okF and type(col) == "table"
+			end
+
+			if want and p.avatar and not scripted and not (p.dead and select(3, COOP.revive.stateOf(p))) then
 				list[#list + 1] = p
 			end
 		end
@@ -626,20 +672,38 @@ end
 -- p holds something extracting would unlock on this screen's campaign (coop/gear.lua wouldUnlock), `h` px tall.
 -- Returns its width and draw(x, y) (top left of an `h` tall row), or 0 when there's nothing to show.
 local function unlockIcon(p, h)
-	local ok, would = pcall(COOP.gear.wouldUnlock, p)
-	local s = ok and would and COOP.native.G.quadLoader:getQuadStructure("ui_hint_locked_weapon")
+	-- Never in PVP: nothing is extracted, and its own guns (the Roguelike starting weapons) aren't campaign unlocks.
+	local pv = COOP.native.G.PVP
 
-	if not s then
+	if pv and pv.match then
 		return 0
 	end
 
-	local k = h / s.h
+	local ok, would = pcall(COOP.gear.wouldUnlock, p)
 
-	k = k >= 1 and math.floor(k) or k -- whole-number upscales keep the pixel art sharp
+	if not (ok and would) then
+		return 0
+	end
 
-	return math.ceil(s.w * k), function(x, y)
-		love.graphics.setColorRaw(1, 1, 1, 1)
-		love.graphics.draw(s.texture, s.quad, math.floor(x), math.floor(y + (h - s.h * k) / 2), 0, k, k)
+	-- A small padlock (6 x 8 pixels at u), drawn over the corner of the gun picture: it never takes layout room, so
+	-- nothing shifts when it comes and goes (Tim 2026-12-01: the old gun+padlock hint moved the boxes around).
+	local u = math.max(1, math.floor(h / 8))
+
+	return 6 * u, function(x, y)
+		local g = love.graphics
+		local r, gg, b = COOP.layout.color("gold")
+
+		x, y = math.floor(x), math.floor(y + (h - 8 * u) / 2)
+		g.setColorRaw(0, 0, 0, 0.85) -- outline, readable on any gun colour
+		g.rectangle("fill", x - u, y + 2 * u, 8 * u, 7 * u)
+		g.rectangle("fill", x, y - u, 6 * u, 4 * u)
+		g.setColorRaw(r, gg, b, 1)
+		g.rectangle("fill", x + u, y, 4 * u, u) -- shackle
+		g.rectangle("fill", x + u, y, u, 3 * u)
+		g.rectangle("fill", x + 4 * u, y, u, 3 * u)
+		g.rectangle("fill", x, y + 3 * u, 6 * u, 5 * u) -- body
+		g.setColorRaw(0, 0, 0, 0.85)
+		g.rectangle("fill", x + 2 * u + math.floor(u / 2), y + 5 * u, u, 2 * u) -- keyhole
 	end
 end
 
@@ -699,8 +763,8 @@ end
 
 pointer.statusOf = bleedStatus -- tests: what this screen shows for a player (nil: nothing)
 
--- Marker for a downed teammate: a red blood drop pulsing like their bleed-out bar; bled out, a grey skull. Drawn
--- above the body (on screen) or past the tip of the arrow pointing at them (off screen). `k` is the screen scale.
+-- Marker for a downed teammate: a red blood drop pulsing like their bleed-out bar; bled out, none. Drawn above the
+-- body (on screen) or past the tip of the arrow pointing at them (off screen). `k` is the screen scale.
 function pointer.drawMarker(p, x, y, k)
 	if p == COOP.players[1] then
 		return -- your own body: the centred BLEEDING OUT line covers it
@@ -708,23 +772,14 @@ function pointer.drawMarker(p, x, y, k)
 
 	local status, frac, out = bleedStatus(p)
 
-	if not status then
+	if not status or out then
 		return
 	end
 
-	local g = love.graphics
-	local s = pointer.MARKER_SIZE * k
-
-	if out then
-		pointer.drawSkull(x, y, s)
-
-		return
-	end
-
-	pointer.drawDrop(x, y, s, pulse(p, frac))
+	pointer.drawDrop(x, y, pointer.MARKER_SIZE * k, pulse(p, frac))
 end
 
--- A grey skull `s` big centred on x, y: a bled-out teammate (world marker, HUD box, mini bar).
+-- A grey skull `s` big centred on x, y: a bled-out teammate (HUD box, mini bar).
 function pointer.drawSkull(x, y, s)
 	local g = love.graphics
 
@@ -802,9 +857,10 @@ local function mateBox(mate, boxW)
 	local innerW = slotX - sh(pointer.BAR_X) - sh(2) -- text stops short of the gun column
 	local rowH = sh(pointer.ROW_H)
 	local dropS = bleeding and math.min(slotW, rowH) * 0.4
-	-- unlock icon at the end of the name's first line, one line tall; the name gives way to it
-	local unlockW, drawUnlock = unlockIcon(mate, G.fonts.get(pointer.FONT):getHeight())
-	local label = nameLabel(mate, innerW - (drawUnlock and unlockW + sh(2) or 0))
+	-- unlock padlock: over the gun's bottom-right corner (drawn last), so the name keeps its room
+	local unlockW, drawUnlock = unlockIcon(mate, math.floor(G.fonts.get(pointer.FONT):getHeight() * 0.8))
+	local unlockH = drawUnlock and math.floor(G.fonts.get(pointer.FONT):getHeight() * 0.8)
+	local label = nameLabel(mate, innerW)
 	local textH = label.text:getHeight()
 	-- Zombie maps: the score sits between the name and the HP bar, so the box grows by one line.
 	local zmod = G.ZOMBIES
@@ -831,7 +887,12 @@ local function mateBox(mate, boxW)
 		g.setColorRaw(COOP.layout.color("hud"))
 		g.rectangle("fill", bx, by, boxW, boxH)
 
-		if hs then
+		if COOP.layout.THEME == "iv3" then
+			-- IV3: the dark track behind the bar, exactly the bar's size like the HUD's own (a taller panel here read
+			-- as a grey shadow under the bar, Tim 2026-12-01)
+			g.setColorRaw(COOP.layout.color("hudInner"))
+			g.rectangle("fill", x, rowY, barW, barH)
+		elseif hs then
 			g.setColorRaw(1, 1, 1, 1)
 			g.draw(hs.well.s.texture, hs.well.q, bx, rowY - sh(pointer.BAR_Y), 0, ss, ss)
 		end
@@ -843,10 +904,6 @@ local function mateBox(mate, boxW)
 			drawShadowed(label.text, x, y, u, 0.6, 0.6, 0.6, 1)
 		else
 			drawShadowed(label.text, x, y, u, rgb(209, 198, 173))
-		end
-
-		if drawUnlock then
-			drawUnlock(x + innerW - unlockW, y)
 		end
 
 		rowY = y + textH + sh(2)
@@ -893,6 +950,17 @@ local function mateBox(mate, boxW)
 			end
 
 			g.draw(tex, iq, math.floor(bx + slotX + slotW / 2), math.floor(y + slotH / 2), math.pi / 2, k, k, iw / 2, ih / 2)
+		end
+
+		if drawUnlock and not out then
+			drawUnlock(bx + boxW - unlockW - sh(2), by + boxH - unlockH - sh(2))
+		end
+
+		-- IV3: the frame's 1 px edge, so the box reads as part of the HUD under it
+		if COOP.layout.THEME == "iv3" then
+			g.setColorRaw(COOP.layout.color("hudEdge"))
+			g.setLineWidth(u)
+			g.rectangle("line", bx + u / 2, by + u / 2, boxW - u, boxH - u)
 		end
 	end
 end
@@ -1027,16 +1095,24 @@ for _, c in ipairs({ { 64, 649, 10, 10, 64 }, { 64, 432, 7, 6, 64 }, { 64, 486, 
 	assert(h == c[4] and shown == c[5] and h * shown <= c[2], "miniBars " .. table.concat(c, " "))
 end
 
--- Pixellari at the bar's own height (the game's sizes are all too tall for a 10 px bar); Roboto for non-ASCII
--- names via COOP.wideFont, as on the full boxes.
+-- Pixellari at the bar's own height (the game's sizes are all too tall for a 10 px bar), with the game's own
+-- per-letter fallback (Roboto Bold, game/fonts.lua): without it a name with a dash or an ellipsis went all Roboto.
 local miniFonts = {}
 
 local function miniFont(size)
 	if miniFonts[size] == nil then
-		local ok, f = pcall(COOP.native.G.love.graphics.newFont, "fonts/Pixellari.ttf", size)
+		local g = COOP.native.G.love.graphics
+		local ok, f = pcall(g.newFont, "fonts/Pixellari.ttf", size)
 
 		if ok then
 			f:setFilter("nearest", "nearest", 0)
+
+			local okB, bold = pcall(g.newFont, "fonts/RobotoCondensed-Bold.ttf", size)
+
+			if okB then
+				pcall(f.setFallbacks, f, bold)
+				miniFonts[-size] = bold -- kept alive with the font that falls back on it
+			end
 		end
 
 		miniFonts[size] = ok and f or false
@@ -1180,22 +1256,18 @@ function pointer.drawBar()
 	pointer.mateAlpha = pointer.mateAlpha + ((near and 0.2 or 1) - pointer.mateAlpha) * 0.2
 	drawn.x1, drawn.y1, drawn.x2, drawn.y2 = nil, nil, nil, nil
 
-	-- Your own unlock icon: a small tab in the HUD body's colour on the frame's right, under the teammates' boxes.
+	-- Your own unlock padlock: on the bottom-right corner of the HUD's gun picture, above the gun's name strip. It sits
+	-- on the game's panel, not in the teammate stack, so the boxes above never move when it comes and goes.
 	local G = COOP.native.G
 	local sh = G._SH or function(v) return v end
-	local unlockW, drawUnlock = unlockIcon(COOP.players[1], G.fonts.get(pointer.FONT):getHeight())
+	local lockH = math.floor(G.fonts.get(pointer.FONT):getHeight() * 0.8)
+	local unlockW, drawUnlock = unlockIcon(COOP.players[1], lockH)
+	local frame = G.game.playerActor and G.game.playerActor.hudFrame
+	local wep = frame and frame.weaponHUD
 
-	if drawUnlock then
-		local padX, padY = math.floor(sh(3)), math.floor(sh(2))
-		local tabW, tabH = unlockW + padX * 2, G.fonts.get(pointer.FONT):getHeight() + padY * 2
-
-		-- the mini bars are sized to the zone: leave them the room the tab takes, or the whole stack wouldn't fit
-		zoneH = zoneH - tabH - math.max(1, math.floor(G._S and G._S(layout.GAP) or layout.GAP))
-		layout.add("mates", tabH, 5, faded(function(bx, by, w, h)
-			love.graphics.setColorRaw(layout.color("hud"))
-			love.graphics.rectangle("fill", bx + w - tabW, by, tabW, h)
-			drawUnlock(bx + w - tabW + padX, by + padY)
-		end))
+	if drawUnlock and wep and wep.w and frame.isVisible and layout.hudUp() then
+		-- right of the gun, left of the magazine pips; the bottom ~17 units are the name strip
+		drawUnlock(wep.x + wep.w - unlockW - sh(16), wep.y + wep.h - lockH - sh(19))
 	end
 
 	if mini then

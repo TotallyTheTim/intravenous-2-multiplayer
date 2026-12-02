@@ -1101,7 +1101,7 @@ local function onJoinerLoaded()
 
 		if snapshot.preloadSeq and not snapshot.resetting and p and not p.dead and not pvpOn then
 			COOP.log.guard("preload spawn", function()
-				p:setPos(p:adjustSpawnPosition(p.x + COOP.players.api.SPAWN_OFFSET, p.y))
+				p:setPos(COOP.players.api.freeSpot(p, p.x, p.y))
 			end)
 		end
 

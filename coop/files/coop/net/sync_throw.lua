@@ -213,6 +213,68 @@ local function place(o, x, y)
 	end
 end
 
+-- A grenade cooked too long only played its blast and hurt the holder (flashbang.onCookFailed): no blast damage, no
+-- shrapnel, nobody else flashed. It now becomes a real grenade with a 0 s fuse in the holder's hand, made through
+-- createThrownObject so "thr"/"thrx" carry it to the other screens. A teammate's copy cooks too (replayed aim key):
+-- it only drops its throw, the real one arrives as "thr". The gas grenade has its own onCookFailed (real gas already).
+local origCookFailed = weaponClass and weaponClass.onCookFailed
+
+if origCookFailed then
+	function weaponClass.onCookFailed(self, ...)
+		local owner = self.owner
+		local cls = owner and self.grenadeClass and G.objects.getClassData(self.grenadeClass)
+
+		if not (cls and cls._explode) then
+			return origCookFailed(self, ...)
+		end
+
+		self:clearThrowState()
+		self:setCooking(false)
+		owner:removeAmmo(self.ammoType, self.ammoOnThrow)
+
+		if not (online() and P.api.isCoopPlayer(owner) and not mine(owner)) then
+			self.fuseTimeOverride = 0
+
+			local ok, o = pcall(self.createThrownObject, self, owner:getShootAngle())
+
+			self.fuseTimeOverride = nil
+
+			if ok and o then
+				place(o, owner:getPos())
+				o.fuseTime = 0
+				COOP.log.guard("cooked grenade goes off", o._explode, o)
+			else
+				COOP.log.error("cooked grenade: " .. tostring(o))
+			end
+		end
+
+		-- A real flashbang hurts nobody; keep the game's sting for holding one too long. A frag's own blast does it.
+		if self.grenadeClass == "flashbang_thrown" and self.cookFailDamage then
+			owner:takeDamage(self.cookFailDamage)
+		end
+
+		if not owner:isDead() then
+			self:verifyWeaponState()
+		end
+	end
+end
+
+-- Dragon breath / flare gun: a flare that hits an NPC sets it burning, one that hits a player did nothing (solo it never
+-- could). It now starts a fire at that player's feet: fire is host-decided (below), so only the host's hit counts.
+local flare = G.objects.registeredByID.flare_projectile
+local origFlareHit = flare and flare._onHitBullet
+
+if origFlareHit then
+	function flare._onHitBullet(self, hit, ...)
+		if online() and P.api.isCoopPlayer(hit) and not hit.dead and self.createFire then
+			COOP.log.guard("flare sets a player alight", self.createFire, self,
+				{ x = hit.x, y = hit.y, xNormal = 0, yNormal = 0 }, self.firer)
+		end
+
+		return origFlareHit(self, hit, ...)
+	end
+end
+
 -- In flight the worlds bounce differently; snap copies to the thrower's path a few times a second.
 local THRP_RATE = 0.12
 

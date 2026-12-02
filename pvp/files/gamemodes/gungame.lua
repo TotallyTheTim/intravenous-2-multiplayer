@@ -1,6 +1,6 @@
--- Gun Game: one ladder of 19 guns and then the throwing knife, the same for everyone, rolled by the host each match.
+-- Gun Game: one ladder of 19 guns, the throwing knife, then the VP9 (Tim 2026-11-21: worse than a knife), the same for everyone, rolled by the host each match.
 -- Every kill moves the killer one step up; a melee or knife death (and a suicide) moves the victim one step down.
--- The first kill with the knife wins. Dead players come back after RESPAWN seconds at a spot only they see, close
+-- The first kill with the last rung wins. Dead players come back after RESPAWN seconds at a spot only they see, close
 -- to the others but out of their sight. Health comes back slowly once a player stops getting hit.
 -- Loaded by main.lua; the shared locals come from pvp.S.
 
@@ -12,6 +12,7 @@ local S = pvp.S
 -- burst trigger: worse than the same gun on auto), pistols, the knife. FRAG_CHANCE of the matches swap one shotgun or
 -- weak rung for a frag grenade (it comes back FRAG_REFILL seconds after it's gone; molotovs and other fire never).
 local KNIFE = "throwing_knife"
+local LAST = "vp9" -- the final rung, after the knife
 local FRAG = "frag"
 local FRAG_CHANCE = 0.4
 local FRAG_REFILL = 2
@@ -21,7 +22,7 @@ local TIERS = {
 	{ n = 5, ids = { "mac10", "mini_uzi", "mp5", "mp5sd", "mp7", "scorpionevo3", "ump40", "glock18" } },
 	{ n = 3, ids = { "auto5", "m1014", "remington_870", "saiga12k", "sawn_off_shotgun" } },
 	{ n = 1, ids = { "r700" } },
-	{ n = 4, ids = { "deagle", "glock20", "hs2000", "p320", "p89", "sf19", "sw457s", "usp", "vp9", "mk4" } },
+	{ n = 4, ids = { "deagle", "glock20", "hs2000", "p320", "p89", "sf19", "sw457s", "usp", "mk4" } },
 }
 local BURST = { burst_trigger_group = true, burst_trigger_group_var2 = true, burst_trigger_group_var3 = true,
 	doubleshot_trigger_group = true }
@@ -66,8 +67,8 @@ local rgbOf = S.rgbOf
 local quadArt = S.quadArt
 local CELL = S.CELL
 
-local mode = { id = "gungame", label = "Gun Game", respawns = true, lines = {
-	"Every kill gives you the next gun. 19 guns, then the knife.",
+local mode = { id = "gungame", label = "Gun Game", respawns = true, noDrop = true, lines = {
+	"Every kill gives you the next gun. 19 guns, the knife, then the VP9.",
 	"Respawns on. A knife or melee death sets you back one gun.",
 } }
 
@@ -120,7 +121,7 @@ local function dress(rnd, id, slots, priceOf, modPrice)
 	return { id = id, mods = mods, price = price }, burst
 end
 
--- pool: pvp.kitPool()'s shape (only its guns are used: base game, buyable). Returns the rungs, knife last.
+-- pool: pvp.kitPool()'s shape (only its guns are used: base game, buyable). Returns the rungs, the knife then the VP9 last.
 function pvp.ggLadder(rnd, pool, priceOf, modPrice)
 	local have = {}
 
@@ -206,6 +207,10 @@ function pvp.ggLadder(rnd, pool, priceOf, modPrice)
 
 	ladder[#ladder + 1] = { id = KNIFE, mods = {} }
 
+	if have[LAST] then
+		ladder[#ladder + 1] = (dress(rnd, LAST, pool.mods[LAST] or {}, priceOf, modPrice))
+	end
+
 	return ladder
 end
 
@@ -218,6 +223,8 @@ do
 			table.insert(pool.primary, id)
 		end
 	end
+
+	table.insert(pool.primary, LAST)
 
 	local function price(id)
 		return id == "r700" and 99999 or 1000
@@ -246,8 +253,8 @@ do
 		end
 
 		frags = frags + (seen[FRAG] and 1 or 0)
-		-- 20 rungs, knife last; the sniper after every shotgun and before every pistol, however dear.
-		assert(#l == 20 and l[#l].id == KNIFE and pos.r700)
+		-- 21 rungs, the knife then the VP9 last; the sniper after every shotgun and before every pistol, however dear.
+		assert(#l == 21 and l[#l].id == LAST and l[#l - 1].id == KNIFE and pos.r700)
 
 		local lastShotgun, firstPistol = 0, #l
 
@@ -288,11 +295,11 @@ do
 			for i, it in ipairs(l) do
 				if it.id == "test_modded_pistol" then
 					hits = hits + 1
-					assert(i > 10 and i < #l, i)
+					assert(i > 10 and i < #l - 1, i)
 				end
 			end
 
-			assert(#l == 20)
+			assert(#l == 21)
 		end
 
 		assert(hits > 10, hits)
@@ -321,6 +328,13 @@ local function newLadder()
 	end
 
 	return { gg = ladder }
+end
+
+-- Player n is on the knife rung.
+local function onKnife(n, ladder)
+	local it = ladder and ladder[math.min(pvp.ggLv[n] or 1, #ladder)]
+
+	return it ~= nil and it.id == KNIFE
 end
 
 local function level(n)
@@ -836,7 +850,7 @@ function mode.tick(c, me, t)
 			local thr = o.class == KNIFE and o.thrower
 			local n = thr and c.players.api.isCoopPlayer(thr) and c.players.api.netId(thr)
 
-			if o.class == KNIFE and (not n or thr.dead or level(n) < #ladder) then
+			if o.class == KNIFE and (not n or thr.dead or not onKnife(n, ladder)) then
 				gone[#gone + 1] = o
 			end
 		end
@@ -962,7 +976,7 @@ function mode.install(c)
 		playerActor.pvpGGDrop = true
 
 		function playerActor.dropWeapon(self, ...)
-			if pvp.match and pvp.mode == "gungame" then
+			if pvp.match and pvp.modeDef().noDrop then
 				return
 			end
 
@@ -977,7 +991,7 @@ function mode.install(c)
 		sp.pvpGG = true
 
 		function sp.deathDrop(p, ...)
-			if pvp.match and pvp.mode == "gungame" then
+			if pvp.match and pvp.modeDef().noDrop then
 				return
 			end
 
@@ -996,7 +1010,7 @@ function mode.install(c)
 			if pvp.match and pvp.mode == "gungame" then
 				local ladder = pvp.kit and pvp.kit.gg
 
-				if not (ladder and p == c.players[1] and self.thrower == p and level(session.myId()) >= #ladder) then
+				if not (ladder and p == c.players[1] and self.thrower == p and onKnife(session.myId(), ladder)) then
 					return false
 				end
 			end

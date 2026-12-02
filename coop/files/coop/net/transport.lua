@@ -66,6 +66,12 @@ function E.connect(address)
 end
 
 function E.close()
+	-- Out first: disconnect_now throws away what is still queued (session.leave's "bye": a clean leave, not a lost
+	-- connection the other side would hold a slot for).
+	if E.host then
+		pcall(E.host.flush, E.host)
+	end
+
 	for _, peer in pairs(E.peers) do
 		pcall(peer.disconnect_now, peer)
 	end
@@ -131,7 +137,7 @@ function E.poll(onData, onConnect, onDisconnect)
 				E.peers[key] = nil
 				onDisconnect(key)
 			end
-		elseif event.type == "receive" then
+		elseif event.type == "receive" and not transport.cut() then
 			onData(event.data, key)
 		end
 
@@ -221,11 +227,16 @@ if steam and steam.available and bitser then
 end
 
 local function stSend(peer, t, reliable)
+	if transport.cut() then
+		return
+	end
+
 	steam.send(peer.id, bitser.dumps({ t = t, ts = love.timer.getTime() }), reliable)
 end
 
 function St.listen()
 	St.role, St.peers = "host", {}
+	St.timedOut, St.goneAt = {}, {} -- joiners dropped for silence this hosting (key -> when), _gone replies
 	St.acceptTimer = 0
 	St.strangers, St.strangerBan = {}, {}
 	transport.traceUntil = love.timer.getTime() + transport.TRACE_SECS
@@ -408,7 +419,7 @@ local function clientSyn(dt, now, onDisconnect)
 	St.synCount = St.synCount + 1
 
 	-- Reliable: Steam drops unreliable packets until a session exists, and this one opens it.
-	local sent = steam.send(target.id, bitser.dumps({ t = "_syn", ts = now }), true)
+	local sent = not transport.cut() and steam.send(target.id, bitser.dumps({ t = "_syn", ts = now }), true)
 	local state = steam.sessionState(target.id)
 
 	COOP.log.info(string.format("steam: join request #%d to %s sent=%s | %s", St.synCount, target.name, tostring(sent), state))
@@ -441,6 +452,11 @@ function St.poll(onData, onConnect, onDisconnect)
 	while St.role do
 		local data, sender = steam.read()
 
+		-- Simulated outage (transport.cut): everything that comes in is thrown away, so the peer goes silent.
+		while data and transport.cut() do
+			data, sender = steam.read()
+		end
+
 		if not data then
 			break
 		end
@@ -455,7 +471,14 @@ function St.poll(onData, onConnect, onDisconnect)
 
 		local peer = key and St.peers[key]
 
-		if not peer then
+		-- Host: a joiner it timed out is still talking (it froze, then woke up: it still thinks it's connected). Tell it
+		-- once a second (_gone) so it reconnects now instead of after its own STEAM_TIMEOUT.
+		local gone = St.role == "host" and not peer and key and St.timedOut and St.timedOut[key] and t ~= "_syn"
+
+		if gone and now - (St.goneAt[key] or 0) >= 1 then
+			St.goneAt[key] = now
+			pcall(steam.send, sender, bitser.dumps({ t = "_gone", ts = now }), true)
+		elseif not peer and not gone then
 			COOP.log.info(string.format("steam: packet %s from %s (%s)", tostring(t), steam.friendName(sender), steam.key(sender)))
 		end
 
@@ -493,9 +516,9 @@ function St.poll(onData, onConnect, onDisconnect)
 				steam.send(peer.id, bitser.dumps({ t = "_pong", ts = msg.ts }), false)
 			elseif t == "_pong" then
 				peer.rttMs = math.floor((now - msg.ts) * 1000)
-			elseif t == "_bye" then
+			elseif t == "_bye" or t == "_gone" then
 				St.peers[key] = nil
-				onDisconnect(key)
+				onDisconnect(key, t == "_bye" and "bye" or "timeout")
 
 				if not St.role then
 					return
@@ -543,7 +566,12 @@ function St.poll(onData, onConnect, onDisconnect)
 
 		if now - (peer.lastHeard or now) > transport.STEAM_TIMEOUT then
 			St.peers[key] = nil
-			onDisconnect(key)
+
+			if St.role == "host" then
+				St.timedOut[key] = now
+			end
+
+			onDisconnect(key, "timeout")
 		end
 	end
 end
@@ -616,6 +644,12 @@ end
 transport.simQueue = {}
 transport.simLastReliable = {}
 
+-- Test builds: COOP.netSim.cut = true is a dead link on this copy (nothing in or out; Steam then times out after
+-- STEAM_TIMEOUT, enet keeps its own keepalive and never does). The reconnect tests use it.
+function transport.cut()
+	return COOP.DEBUG and COOP.netSim and COOP.netSim.cut == true or false
+end
+
 local function sim()
 	local s = COOP.DEBUG and COOP.netSim
 
@@ -676,7 +710,7 @@ end
 -- bulk: a big one-off transfer (a world copy), reliable on its own channel. It may arrive after gameplay
 -- messages sent behind it. channel: a channel of its own instead (transport.CHAT_CHANNEL).
 function transport.send(msg, reliable, to, bulk, channel)
-	if not backend or next(backend.peers) == nil then
+	if not backend or next(backend.peers) == nil or transport.cut() then
 		return false
 	end
 

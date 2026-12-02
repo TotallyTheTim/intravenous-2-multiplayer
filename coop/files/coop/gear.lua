@@ -213,6 +213,25 @@ end
 
 local session = COOP.net.session
 
+-- In a session, no "You have not unlocked this weapon yet" tip (its icon sat on your own HUD) for the gun you hold:
+-- not needed with the team's unlock icons. Skipped, not marked seen, so solo play still shows it once.
+local tc = COOP.native.G.tipController
+local QUIET_TIPS = { lockedwep = true, uniquewep = true }
+
+if tc then
+	-- The game's own function kept across hot reloads (a flag stayed set while the reload put the original back).
+	local addTip = tc.coopAddTip or tc.addTip
+
+	tc.coopAddTip = addTip
+	tc.addTip = function(self, id, ...)
+		if QUIET_TIPS[id] and session.role then
+			return
+		end
+
+		return addTip(self, id, ...)
+	end
+end
+
 session.on("gear", function(msg)
 	if session.isHost() then
 		return

@@ -11,7 +11,8 @@
 local chat = {
 	COMMAND = "coop_chat",
 	MAX_BYTES = 150, -- per line (UTF-8 bytes)
-	LOG_LINES = 10, -- lines the host resends; also what an open chat shows
+	LOG_LINES = 10, -- lines the host resends
+	KEEP = 40, -- lines kept on screen (a /help is one line per command); the open chat shows what fits the zone
 	RESEND = 1, -- s
 	SHOW = 10, -- s a line stays up while the chat is closed
 	open = false,
@@ -41,6 +42,27 @@ local function nameColors(hex)
 	return color.fromOklch(math.max(L, 0.82), C, H), color.fromOklch(0.3, C * 0.6, H)
 end
 
+-- Mute (this screen only): by SteamID, so it follows the player across rejoins; by network ID without Steam.
+local muted = {}
+
+local function muteKey(n)
+	return n and (session.playerSteamId(n) or ("n" .. tostring(n))) or nil
+end
+
+function chat.mute(n, on)
+	local k = muteKey(tonumber(n))
+
+	if k then
+		muted[k] = on and true or nil
+	end
+end
+
+function chat.isMuted(n)
+	local k = muteKey(tonumber(n))
+
+	return k ~= nil and muted[k] == true
+end
+
 local function show(n, s)
 	local bright, dark
 
@@ -48,10 +70,10 @@ local function show(n, s)
 		bright, dark = nameColors(session.playerColor(n))
 	end
 
-	lines[#lines + 1] = { name = n and session.playerName(n), bright = bright, dark = dark, s = s,
+	lines[#lines + 1] = { name = n and session.playerName(n), bright = bright, dark = dark, s = s, mk = muteKey(n),
 		at = love.timer.getTime(), time = COOP.native.G.os.date("%H:%M") } -- local time it arrived
 
-	if #lines > chat.LOG_LINES then
+	if #lines > chat.KEEP then
 		table.remove(lines, 1)
 	end
 end
@@ -77,16 +99,42 @@ local function hostAdd(n, c, s)
 	show(n, s)
 end
 
--- Test bridge (chat_test.py).
-function chat.debugLines()
-	return lines
+-- The lines this screen shows (muted players' left out). Also the lobby's chat box and the test bridge (chat_test.py).
+local function visible()
+	if next(muted) == nil then
+		return lines
+	end
+
+	local out = {}
+
+	for _, l in ipairs(lines) do
+		if not (l.mk and muted[l.mk]) then
+			out[#out + 1] = l
+		end
+	end
+
+	return out
 end
 
--- Enter on the open line.
+function chat.debugLines()
+	return visible()
+end
+
+-- A yellow line on this screen only (chat command replies).
+function chat.system(s)
+	show(nil, tostring(s))
+end
+
+-- Enter on the open line. A "/" command keeps the line open (empty) for the next one; chat closes it.
 function chat.submit()
 	local s = chat.text
 
-	chat.close()
+	if s:match("^%s*/") and COOP.chatCommand then
+		chat.text = ""
+	else
+		chat.close()
+	end
+
 	chat.say(s)
 end
 
@@ -95,6 +143,13 @@ function chat.say(s)
 	s = session.cleanName(s, chat.MAX_BYTES):match("^%s*(.-)%s*$")
 
 	if s == "" or not session.role then
+		return
+	end
+
+	-- "/..." goes to whoever handles chat commands (PVP's commands.lua), never to the others.
+	if s:sub(1, 1) == "/" and COOP.chatCommand then
+		COOP.log.guard("chat command", COOP.chatCommand, s)
+
 		return
 	end
 
@@ -235,14 +290,88 @@ keyBinding:assignCallbackToCommand(chat.COMMAND, function()
 	return true
 end)
 
+-- Tab on a "/" line (host, PVP's commands.lua): the word becomes the first match, Tab again the next (Shift+Tab back).
+-- One match: it and a space. Any other edit changes chat.text and ends the cycle.
+local tabCyc -- { text = line after the last Tab, head, items, i }
+
+local function tabComplete(back)
+	local cyc = tabCyc
+
+	if not (cyc and cyc.text == chat.text) then
+		local start, items = COOP.chatComplete(chat.text)
+
+		if not start or #items == 0 then
+			return
+		end
+
+		cyc = { head = chat.text:sub(1, start - 1), items = items, i = 0 }
+
+		if #items == 1 then
+			chat.text, tabCyc = cyc.head .. items[1].v .. " ", nil
+
+			return
+		end
+	end
+
+	local n = #cyc.items
+
+	cyc.i = back and (cyc.i <= 1 and n or cyc.i - 1) or (cyc.i % n + 1)
+	chat.text = cyc.head .. cyc.items[cyc.i].v
+	cyc.text, tabCyc = chat.text, cyc
+end
+
+-- What fits the word being typed, for the line above the input (the usage when nothing does); while Tab cycles, the
+-- current match in [ ], kept in view.
+chat.HINTS = 8
+
+local function hintLine()
+	if not (COOP.chatComplete and chat.text:sub(1, 1) == "/") then
+		return nil
+	end
+
+	local items, cur = nil, nil
+
+	if tabCyc and tabCyc.text == chat.text then
+		items, cur = tabCyc.items, tabCyc.i
+	else
+		local start, usage
+
+		start, items, usage = COOP.chatComplete(chat.text)
+
+		if not start then
+			return nil
+		elseif #items == 0 then
+			return usage
+		end
+	end
+
+	local from = math.max(1, (cur or 0) - chat.HINTS + 1)
+	local last = math.min(#items, from + chat.HINTS - 1)
+	local out = {}
+
+	for i = from, last do
+		out[#out + 1] = i == cur and ("[" .. items[i].label .. "]") or items[i].label
+	end
+
+	return (from > 1 and "…   " or "") .. table.concat(out, "   ") .. (last < #items and "   …" or "")
+end
+
+chat.debugHint = hintLine -- test bridge
+
 local origKeyPress = inputService.handleKeyPress
 
 -- Releases still reach the game, so a key held when the chat opened doesn't stay held.
 function inputService.handleKeyPress(self, key, ...)
 	if not chat.open then
-		-- Menus (the lobby) don't run key bindings: open from here, unless a text box has the keyboard.
-		if session.role and not game.worldObject and key == keyBinding:getCommandKey(chat.COMMAND, true)
-			and not love.keyboard.hasTextInput() then
+		local chatKey = session.role and key == keyBinding:getCommandKey(chat.COMMAND, true) and not love.keyboard.hasTextInput()
+
+		-- The lobby (also the pause menu's Players window) has its own chat box: the key goes there.
+		if chatKey and COOP.lobbyUI and COOP.lobbyUI.focusChat and COOP.lobbyUI.focusChat() then
+			return true
+		end
+
+		-- Other menus don't run key bindings: open from here, unless a text box has the keyboard.
+		if chatKey and not game.worldObject then
 			chat.openLine()
 
 			return true
@@ -255,6 +384,8 @@ function inputService.handleKeyPress(self, key, ...)
 		chat.submit()
 	elseif key == "escape" then
 		chat.close()
+	elseif key == "tab" and COOP.chatComplete and chat.text:sub(1, 1) == "/" then
+		COOP.log.guard("chat complete", tabComplete, love.keyboard.isDown("lshift", "rshift"))
 	elseif key == "backspace" then
 		-- Drop the last whole UTF-8 character.
 		chat.text = chat.text:gsub("[%z\1-\127\194-\244][\128-\191]*$", "")
@@ -285,8 +416,8 @@ local function rgb(hex)
 end
 
 -- Always the game's Roboto (readable, has Cyrillic), sized so an average character is CHAR_W of the screen width
--- (~10.5 px at 1920). One font per screen width.
-chat.CHAR_W = 0.0055
+-- (~9 px at 1920). One font per screen width.
+chat.CHAR_W = 0.0047
 local fontW, font = nil, nil
 local SAMPLE = "The quick brown fox jumps over the lazy dog"
 
@@ -309,7 +440,10 @@ local function chatFont(w)
 end
 
 function chat.draw()
-	if #lines == 0 and not chat.open then
+	-- The lobby shows the chat itself (coop/menu_lobby.lua).
+	local lines = visible()
+
+	if #lines == 0 and not chat.open or not chat.open and COOP.lobbyUI and COOP.lobbyUI.isOpen() then
 		return
 	end
 
@@ -319,16 +453,19 @@ function chat.draw()
 	local f = chatFont(w)
 	local lh = f:getHeight()
 	local d = math.max(1, math.floor(lh / 20)) -- shadow offset and padding unit
+	layout.ZONES.chat.tall = chat.open
+
 	local _, _, zoneW = layout.rect("chat")
 	local maxW = zoneW - 4 * d -- the backing panel adds 2d each side
 	local now = love.timer.getTime()
 	local rows, total = {}, 0
 
 	-- Open: the whole history (the last LOG_LINES lines), faded ones included. Closed: only lines still fading out.
-	local function row(lead, name, body, a, bright, dark, yellow)
+	local function row(lead, name, body, a, bright, dark, yellow, hint)
 		local _, wrapped = f:getWrap(lead .. name .. body, maxW)
 
-		rows[#rows + 1] = { lead = lead, name = name, wrapped = wrapped, a = a, bright = bright, dark = dark, yellow = yellow }
+		rows[#rows + 1] = { lead = lead, name = name, wrapped = wrapped, a = a, bright = bright, dark = dark, yellow = yellow,
+			hint = hint }
 		total = total + #wrapped * lh
 	end
 
@@ -347,6 +484,12 @@ function chat.draw()
 	if chat.open then
 		local cursor = math.floor(now * 2) % 2 == 0 and "_" or ""
 
+		local hint = hintLine()
+
+		if hint then
+			row("", "", hint, 1, nil, nil, nil, true)
+		end
+
 		row("", "", "> " .. chat.text .. cursor, 1)
 	end
 
@@ -354,9 +497,14 @@ function chat.draw()
 		return
 	end
 
-	-- Left column under the game's phone dialogue, newest line at the bottom (the zone grows up).
-	layout.add("chat", total, 10, function(zx, y)
+	-- Left column under the game's phone dialogue, newest line at the bottom (the zone grows up). The zone is "fit":
+	-- taller than the room left, the slot shrinks and the oldest lines are cut at the top (whole lines), so the input
+	-- line and the hint row always show.
+	layout.add("chat", total, 10, function(zx, zy, _, zh)
+		local y = zy + zh - total
 		local x = zx + 2 * d
+
+		g.setScissor(zx, y + math.ceil((zy - y) / lh) * lh, maxW + 4 * d, total)
 
 		-- The game caches setFont (engine/extralove.lua): pop() alone restores the real font but not the cache, and the
 		-- next frame's setFont(f) was then skipped, drawing the chat in the game's pixel font. Set it back by hand.
@@ -368,7 +516,8 @@ function chat.draw()
 		for _, r in ipairs(rows) do
 			local a = r.a
 
-			layout.panel(zx, y, maxW + 4 * d, #r.wrapped * lh, 0.7 * a)
+			-- 0.7 let bright floors (IV3's lit courtyards) wash the white text out; this is still see-through
+			layout.panel(zx, y, maxW + 4 * d, #r.wrapped * lh, 0.95 * a)
 
 			local nx = x + f:getWidth(r.lead)
 
@@ -379,7 +528,11 @@ function chat.draw()
 				g.print(r.name, nx + d, y + d)
 			end
 
-			g.setColorRaw(1, 1, r.yellow and 0.33 or 1, a)
+			if r.hint then
+				g.setColorRaw(0.7, 0.85, 1, a) -- light blue: not a chat line
+			else
+				g.setColorRaw(1, 1, r.yellow and 0.33 or 1, a)
+			end
 
 			for j, l in ipairs(r.wrapped) do
 				g.print(l, x, y + (j - 1) * lh)

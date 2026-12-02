@@ -21,7 +21,7 @@ local up = S.up
 
 local mode = { id = "classic", label = "Showdown", lines = {
 	"Earn cash, buy better gear each round.",
-	"Stay inside the zone. First to 5 wins.",
+	"Stay inside the zone. First to %d wins.",
 } }
 
 pvp.modes[#pvp.modes + 1] = mode

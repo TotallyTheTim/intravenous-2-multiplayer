@@ -390,6 +390,24 @@ local function drawGuard(where, fn)
 	end
 end
 
+gui.register("CoopHudLayer", {
+	canHover = false,
+	ignoreMouse = true,
+	draw = function()
+		local g = love.graphics
+
+		g.push("all")
+		g.origin()
+		g.setShader()
+		log.guard("pointer", function()
+			COOP.pointer.draw()
+			COOP.pointer.drawBar()
+		end)
+		g.pop()
+		log.guard("hud layout", COOP.layout.flush, { mates = true })
+	end,
+}, "Panel")
+
 function render.onFrameFinished(self, ...)
 	log.drawCalls = log.drawCalls + 1
 
@@ -399,18 +417,21 @@ function render.onFrameFinished(self, ...)
 		log.guard("frame", fn, dt)
 	end
 
-	-- Player-facing screen-space drawing (teammate pointer), before the debug overlay.
-	drawGuard("pointer", function()
-		if COOP.pointer then
-			local g = love.graphics
+	-- Teammate names, pointers and boxes draw on the game's HUD layer (CoopHudLayer, just above the health bar's
+	-- gui depth), so fades, the loadout menu, darkeners and cutscene fades cover them like the game's own HUD
+	-- (Tim 2026-11-22: they were drawn here, over everything). Re-added whenever a level rebuilt the gui.
+	drawGuard("hud layer", function()
+		local el = log.hudLayer
 
-			g.push("all")
-			g.origin()
-			g.setCanvas()
-			g.setShader()
-			COOP.pointer.draw()
-			COOP.pointer.drawBar()
-			g.pop()
+		if COOP.pointer and game.worldObject and game.hudController and not (el and el:isValid()) then
+			el = gui.create("CoopHudLayer")
+			el:setPos(0, 0)
+			el:setSize(love.graphics.getWidth(), love.graphics.getHeight())
+			el:addDepth(playerActor.HUD_DEPTH + 1)
+			game.addHUDElement(el)
+			log.hudLayer = el
+		elseif el and el:isValid() and (el.w ~= love.graphics.getWidth() or el.h ~= love.graphics.getHeight()) then
+			el:setSize(love.graphics.getWidth(), love.graphics.getHeight())
 		end
 	end)
 

@@ -3,7 +3,7 @@
 -- here and shares state through the COOP global (mod files share one env table).
 
 COOP = {
-	VERSION = "0.5.62",
+	VERSION = "0.5.82",
 	WORKSHOP_ID = "3814521793",
 	DEBUG = true, -- test build: agent bridge, overlay, F6/F7/F11 helpers, localhost menu (package.py sets false)
 	NET_LOG = true, -- desync state log (coop_sync_states_p<n>.txt) + handshake TRACE lines
@@ -113,6 +113,65 @@ do
 			COOP.boot("test: co-op alone, " .. (#skip - 2) .. " Workshop mods skipped")
 		end
 
+		-- "Match the host's mods" (coop/mods.lua) restarted the game: its one-launch list, read and deleted here.
+		-- Workshop mods are skipped like the second copy; local folders after this one through loadLocalMod, which
+		-- love.filesystem.loadMods looks up for each folder. Folders before this one (and Workshop items before it)
+		-- have already loaded.
+		local once = G.os.getenv("APPDATA") and (G.os.getenv("APPDATA") .. "/intravenous2/coop_skip_once.txt")
+		local f = once and G.io.open(once, "rb")
+
+		if f then
+			local text = f:read("*a") or ""
+			local skipLocal, nW = {}, 0
+
+			f:close()
+			G.os.remove(once)
+			COOP.skipOnce = { join = nil, skipLocal = skipLocal }
+
+			for line in text:gmatch("[^\r\n]+") do
+				local wid = line:match("^skip w:(%d+)$")
+				local lname = line:match("^skip l:(.+)$")
+				local key, secret = line:match("^join (%S+) ?(%x*)$")
+
+				if wid then
+					skip[#skip + 1] = wid
+					skip[#skip + 1] = tonumber(wid)
+					nW = nW + 1
+				elseif lname then
+					skipLocal[lname] = true
+				elseif key then
+					COOP.skipOnce.join = { key = key, secret = secret ~= "" and secret or nil }
+				end
+			end
+
+			COOP.boot("matching the host's mods: " .. nW .. " Workshop mods skipped this launch")
+
+			local lf = G.love.filesystem
+			local origLocal = lf.loadLocalMod
+
+			if next(skipLocal) and origLocal then
+				lf.loadLocalMod = function(path, name, ...)
+					if skipLocal[name] then
+						return false
+					end
+
+					return origLocal(path, name, ...)
+				end
+				events:addFunctionReceiver({}, function()
+					lf.loadLocalMod = origLocal
+
+					-- Not a failed mod: skipped for this launch (the game's mod menu lists failed ones).
+					local failed = lf.failedLoadModDirectories or {}
+
+					for i = #failed, 1, -1 do
+						if skipLocal[failed[i]] then
+							table.remove(failed, i)
+						end
+					end
+				end, game.EVENTS.POST_MODS_LOADED)
+			end
+		end
+
 		COOP.skippedMods = skip -- not loaded this launch: coop/mods.lua leaves them out of the mod comparison
 
 		for _, id in ipairs(skip) do
@@ -131,7 +190,7 @@ require("coop/hot") -- before the rest: it records what each module patches, for
 for _, module in ipairs({ "coop/log", "coop/layout", "coop/i18n", "coop/context", "coop/input", "coop/players", "coop/ai", "coop/camera",
 	"coop/debug", "coop/net/steam", "coop/net/lobby", "coop/net/transport", "coop/net/session", "coop/net/own", "coop/net/snapshot",
 	"coop/net/sync_players", "coop/net/sync_npcs", "coop/net/sync_world", "coop/net/sync_throw", "coop/net/hits", "coop/net/sync_dialogue", "coop/net/sync_log", "coop/revive", "coop/spectate", "coop/chat", "coop/ping",
-	"coop/pointer", "coop/gear", "coop/menu", "coop/menu_mp", "coop/menu_browser", "coop/mods", "coop/agent" }) do
+	"coop/pointer", "coop/gear", "coop/menu", "coop/menu_request", "coop/menu_mp", "coop/menu_find", "coop/menu_lobby", "coop/menu_ended", "coop/mods", "coop/agent" }) do
 	COOP.boot("loading " .. module)
 	COOP.hot.require(module)
 end

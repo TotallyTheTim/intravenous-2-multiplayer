@@ -20,6 +20,10 @@ COOP.layout = layout
 
 local G = COOP.native and COOP.native.G
 
+-- Which game's look to match: IV3 (Borderline) has the HUD scaling module (scaling.hudLeft), IV2 doesn't. The same
+-- files ship in both ports; only the theme differs.
+layout.THEME = G and type(rawget(G, "scaling")) == "table" and G.scaling.hudLeft ~= nil and "iv3" or "iv2"
+
 -- anchor: t/b then l/c/r; x/y: margin from that edge. grow: "down" (default) or "up". hud: only while the game's HUD
 -- is up (not hidden, no cutscene, no weapon wheel). below/above: clamp to the space another zone used this frame.
 -- frame: the rect comes from the HUD frame (its x, w in HUD units, bottom just above it or above the charge displays).
@@ -30,7 +34,8 @@ layout.ZONES = {
 	card = { anchor = "tr", x = 8, y = 8, w = 300, bottom = 53, below = "topright", fit = true }, -- PVP loadout / damage card
 	mates = { frame = true, w = 106, y = 300, miniY = 50, grow = "up", hud = true }, -- teammate boxes, join requests; the frame sprite's body is 106 of its 112 px
 	-- mini (set by coop/pointer.lua with more than 4 players): the top moves up to miniY so 64 one-line bars fit
-	chat = { anchor = "tl", x = 11, y = 227, w = 383, h = 193, grow = "up", above = "mates" },
+	chat = { anchor = "tl", x = 11, y = 227, w = 383, h = 193, grow = "up", above = "mates", fit = true,
+		tallY = 80 }, -- tall (set by coop/chat.lua while open): the top moves up to tallY, over the objective tracker
 	bottomright = { anchor = "br", x = 8, y = 11, w = 400, h = 40, grow = "up", hud = true }, -- lives
 }
 
@@ -76,13 +81,22 @@ local function rect(z, W, H)
 
 		for _, el in ipairs(frame.chargeElements or {}) do
 			if el.isVisible then
-				bottom = math.min(bottom, frame.y + el.y)
+				-- frame-relative (negative, above it) or already a screen position (IV3's charge displays): the
+				-- teammate boxes ran over IV3's weapon counter when this added frame.y to a screen y
+				bottom = math.min(bottom, el.y < 0 and frame.y + el.y or el.y)
 			end
 		end
 
 		local y = math.floor(S(z.mini and z.miniY or z.y))
+		local w = math.ceil(SH(z.w))
+		local wep = frame.weaponHUD
 
-		return frame.x, y, math.ceil(SH(z.w)), bottom - SH(4) - y
+		-- IV3's frame is wider than IV2's 106-unit body: line the boxes up with its weapon panel's right edge.
+		if layout.THEME == "iv3" and wep and wep.w then
+			w = math.ceil(wep.x + wep.w - frame.x)
+		end
+
+		return frame.x, y, w, bottom - SH(4) - y
 	end
 
 	local w = math.floor(S(z.w))
@@ -90,6 +104,10 @@ local function rect(z, W, H)
 	local v, hz = z.anchor:sub(1, 1), z.anchor:sub(2, 2)
 	local x = hz == "l" and S(z.x) or hz == "r" and W - S(z.x) - w or (W - w) / 2
 	local y = v == "t" and S(z.y) or H - S(z.y) - h
+
+	if z.tall then
+		y, h = S(z.tallY), h + math.floor(S(z.y - z.tallY))
+	end
 
 	if z.bottom then
 		h = H - S(z.bottom) - y
@@ -146,17 +164,26 @@ end
 
 layout.onError = nil -- set by the host mod: fn(where, err)
 
-function layout.flush()
+-- only: a set of zone names to draw now (the rest stay queued). The teammate boxes draw early, on the HUD's gui
+-- layer (coop/log.lua's CoopHudLayer); everything else at the frame's end. used carries over between the two calls
+-- of a frame (chat sits above mates) and resets after the full one.
+layout.used = {}
+
+function layout.flush(only)
 	local g = love.graphics
 	local W, H = g.getDimensions()
-	local used = {} -- zone -> top/bottom of what it drew, for below/above
+	local used = layout.used -- zone -> top/bottom of what it drew, for below/above
 	local hud = nil
 	local gap = math.max(1, math.floor(S(layout.GAP)))
 
 	for _, name in ipairs(layout.ORDER) do
 		local z, list = layout.ZONES[name], items[name]
 
-		items[name] = nil
+		if only and not only[name] then
+			list = nil
+		else
+			items[name] = nil
+		end
 
 		if list and #list > 0 then
 			local x, y, w, h = rect(z, W, H)
@@ -236,6 +263,10 @@ function layout.flush()
 			end
 		end
 	end
+
+	if not only then
+		layout.used = {}
+	end
 end
 
 -- Palette, from the game's own UI colours (0-1 floats). Names: panel, text, shadow, accent, red, gold, dim, white,
@@ -248,8 +279,15 @@ local NAMES = {
 local FALLBACK = {
 	panel = { 27, 43, 51 }, text = { 190, 193, 184 }, shadow = { 20, 21, 21 }, accent = { 204, 230, 255 }, red = { 255, 76, 73 },
 	gold = { 208, 179, 89 }, dim = { 150, 150, 150 }, white = { 255, 255, 255 }, green = { 137, 181, 85 }, important = { 247, 226, 190 },
-	hud = { 18, 20, 24 },
+	hud = { 18, 20, 24 }, hudInner = { 18, 20, 24 }, hudEdge = { 18, 20, 24 },
 }
+
+-- IV3's HUD frame: near-black body, lighter inner panels, 1 px edges (sampled from hud_frame at 1360x768).
+if layout.THEME == "iv3" then
+	FALLBACK.hud, FALLBACK.hudInner, FALLBACK.hudEdge = { 5, 6, 7 }, { 26, 27, 38 }, { 41, 43, 53 }
+end
+
+NAMES.hudInner, NAMES.hudEdge = false, false
 
 function layout.color(name)
 	local key = NAMES[name]

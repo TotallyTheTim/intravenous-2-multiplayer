@@ -9,6 +9,36 @@ local players = {
 	ticking = false,
 }
 COOP.players.api = players -- COOP.players doubles as the slot table; keep functions off the array part
+
+local RING = { { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 }, { 1, 1 }, { -1, 1 }, { 1, -1 }, { -1, -1 } }
+
+-- A spot next to (x, y) with room for a body and no wall in between, SPAWN_OFFSET then twice that away; (x, y)
+-- itself when none (players don't collide with each other). A fixed +32 to the right put teammates inside parked
+-- cars at mission starts (Tim 2026-11-22).
+-- ponytail: no floor/void check; the clear line from (x, y) keeps it on the same side of any wall.
+function players.freeSpot(p, x, y)
+	local sw, own = COOP.net and COOP.net.world, COOP.net and COOP.net.own
+
+	if not (sw and sw.roomFor and own and own.clearLine) then
+		return p:adjustSpawnPosition(x + players.SPAWN_OFFSET, y)
+	end
+
+	for _, r in ipairs({ players.SPAWN_OFFSET, players.SPAWN_OFFSET * 2 }) do
+		for _, d in ipairs(RING) do
+			local k = (d[1] ~= 0 and d[2] ~= 0) and 0.7071 or 1
+			local cx, cy = p:adjustSpawnPosition(x + d[1] * r * k, y + d[2] * r * k)
+			local ok, fine = pcall(function()
+				return sw.roomFor(cx, cy) and own.clearLine({ x = x, y = y }, { x = cx, y = cy })
+			end)
+
+			if ok and fine then
+				return cx, cy
+			end
+		end
+	end
+
+	return x, y
+end
 COOP.players.onSourceAttached = function(slot)
 	players.pendingSpawn = true
 end
@@ -219,7 +249,11 @@ function players.spawn(slot)
 	local pvpOn = COOP.native and COOP.native.G and COOP.native.G.PVP and COOP.native.G.PVP.match
 
 	-- PVP assigns a real spot. The +32 offset is what put the other player on top of you.
-	p2:setPos(p2:adjustSpawnPosition(x + (pvpOn and 0 or players.SPAWN_OFFSET), y))
+	if pvpOn then
+		p2:setPos(p2:adjustSpawnPosition(x, y))
+	else
+		p2:setPos(players.freeSpot(p2, x, y))
+	end
 	p2:setCameraEnabled(false)
 	p2.coopNet = COOP.sources[slot] and COOP.sources[slot].netId -- remote player: its network ID
 	P[slot] = p2
@@ -305,6 +339,19 @@ function players.applyRecord(p, rec)
 	data.dead, data.state, data.avatar = false, nil, nil
 	data.id = p.id -- each slot keeps its own object ID (nil here left the joiner's own player without one: goon crash)
 
+	-- This screen's player keeps what its own level's tasks forbade (no punching or kicking in a hideout or a prologue:
+	-- actionBlacklist). The record is the host's copy of it, which never had any, and the reset wiped it: joiners
+	-- could fight where nobody may (Tim 2026-11-22).
+	if p == P[1] and p.actionBlacklist then
+		local keep = {}
+
+		for k, v in pairs(p.actionBlacklist) do
+			keep[k] = v
+		end
+
+		data.actionBlacklist = keep
+	end
+
 	-- A record comes from the host: its health may be lower than now, which a joiner otherwise only takes from the
 	-- host's health stream (coop/net/sync_players.lua blocks local drops). A reloaded joiner came back at full health.
 	local sync = COOP.net.players
@@ -327,6 +374,24 @@ function players.applyRecord(p, rec)
 
 	if p.state and p.state.DEAD then
 		p:setState(p:getStateObject(p.startState))
+	end
+
+	-- A reset (it turns input on, the default state) landing inside a running cutscene freed the joiner mid-scene:
+	-- the level's start record can arrive after the host's intro began (Tim 2026-11-22: joiners walking in intros).
+	local cs = p == P[1] and cutscene.state:getCutscene()
+
+	if cs then
+		COOP.log.guard("reset in a cutscene", function()
+			p:goToDummyState()
+
+			if cs.addRevertableActor then
+				cs:addRevertableActor(p)
+			end
+
+			if cs.onStartShouldResetPlayer then
+				p:setInputState(false)
+			end
+		end)
 	end
 
 	players.standUp(p)
@@ -1081,7 +1146,7 @@ function players.reviveAll()
 
 	for _, p in ipairs(COOP.net.session.ready() and { P[1] } or players.all()) do
 		if p.dead then
-			local x, y = p:adjustSpawnPosition(alive.x + players.SPAWN_OFFSET, alive.y)
+			local x, y = players.freeSpot(p, alive.x, alive.y)
 
 			COOP.log.guard("revive", players.revive, p, x, y)
 		end

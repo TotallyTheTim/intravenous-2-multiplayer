@@ -21,7 +21,7 @@ local up = S.up
 
 local mode = { id = "gunfight", label = "Gunfight", lines = {
 	"Same random kit for everyone, new every 2 rounds.",
-	"Last one standing or hold the flag. First to 5 wins.",
+	"Last one standing or hold the flag. First to %d wins.",
 } }
 
 function mode.rollKit()
@@ -335,9 +335,14 @@ function pvp.flagTick(t)
 
 	local inside
 
+	-- Two players on it contest it, unless they're teammates (the first one in holds it for the team).
 	for _, p in ipairs(c.players.api.all()) do
 		if up(p) and not inVent(p) and (p.x - f.x) ^ 2 + (p.y - f.y) ^ 2 <= FLAG_R * FLAG_R then
-			inside = inside == nil and p or false
+			if inside == nil then
+				inside = p
+			elseif inside and not pvp.sameTeam(c.players.api.netId(inside), c.players.api.netId(p)) then
+				inside = false
+			end
 		end
 	end
 

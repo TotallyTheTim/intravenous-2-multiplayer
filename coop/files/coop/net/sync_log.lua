@@ -10,10 +10,15 @@
 --              lastOpener,touching now,last pusher,simulated here,claimed by this machine,x,y
 --              (actors: p<netId> or object ID, "+")
 --   o<id>    = owner,gen,previous owner while a hand-off runs   (every entity in the ownership table, own.lua)
+--   r<netId> = torso anim,legs anim,state,look (players: own on its screen, the copy everywhere else; look = animVar,
+--                                               "player" masked, "plyhair" bare-headed, empty = none)
+--   f<id>    = class,x,y                        (fires: spreading fire, burning barrels)
 --   i<key>   = class,x,y            (dropped guns keyed by their network tag "w<wid>", the rest by object ID)
 -- Other lines: "#S <date> <version> <role> p<n>" starts a session, "#W <host tick> <mapID>" a world (level, reload),
--- "#E <host tick> <local ms> <text>" an ownership event as it happens (coop/net/own.lua: own, hand, took, claim,
--- deny, timeouts), between the samples.
+-- "#E <host tick> <local ms> <text>" an event as it happens, between the samples: ownership (coop/net/own.lua: own,
+-- hand, took, claim, deny, timeouts), damage (coop/net/hits.lua: "dmg <target> <amount> k=<type> by=<attacker>
+-- apply|send|drop hp=<before>><after>", "hitin ..." a hit from another screen and what came of it) and every shot
+-- this screen sees ("shot <shooter> <weapon> mag=<n>": own, copies and NPCs).
 -- A tick is 1/60 s of the host's clock since the session start (the game has no fixed tick: players move every
 -- frame at any frame rate, NPCs think at 30 Hz). The host sends its tick ("tk") with every sample; a joiner
 -- counts on from the last one it got, so both machines sample on the same tick numbers.
@@ -49,6 +54,7 @@ local ITEMS = {
 	money_pickup = true, pizza = true, throwable_object = true,
 }
 local DOORS = { door = true, door_garage = true, door_sliding = true, keycard_door = true }
+local FIRES = { fire_spreading = true, burning_barrel = true }
 
 local function num(v)
 	if type(v) ~= "number" or v ~= v then
@@ -77,6 +83,11 @@ end
 
 local function flag(v)
 	return v and "1" or "0" -- nil and false are the same state; one side often has nil where the other has false
+end
+
+-- Animations by name: their IDs differ between machines with other mods or DLCs (coop/net/sync_npcs.lua).
+local function aname(a)
+	return a and G.tdas and G.tdas.nameByCount[a] or a
 end
 
 local function id(o)
@@ -135,6 +146,9 @@ local function collect()
 			local w = p.weapon
 
 			cur["p" .. n] = v(p.x) .. "," .. v(p.y) .. "," .. v(p.lookAngle)
+			local an = p.avatar and p.avatar.curSectionAnim or {}
+
+			cur["r" .. n] = v(aname(an[1])) .. "," .. v(aname(an[2])) .. "," .. v(p.state and p.state.id) .. "," .. v(p.animVar)
 			cur["q" .. n] = (w and (v(w:getID()) .. "," .. v(w.ammoType) .. "," .. v(w.mag) .. "," .. v(p.ammo and p.ammo[w.ammoType]))
 				or ",,,") .. "," .. v(p.health) .. "," .. flag(p.dead) .. "," .. v(p.standState)
 		end
@@ -147,7 +161,7 @@ local function collect()
 
 			cur["n" .. i] = v(npc.x) .. "," .. v(npc.y) .. "," .. v(npc.viewAngle)
 			cur["a" .. i] = v(npc.health) .. "," .. v(npc.alertnessID) .. "," .. v(npc.state and npc.state.id) .. ","
-				.. v(anim[1]) .. "," .. v(anim[2]) .. "," .. flag(av and av.sectionStates and av.sectionStates[1]) .. ","
+				.. v(aname(anim[1])) .. "," .. v(aname(anim[2])) .. "," .. flag(av and av.sectionStates and av.sectionStates[1]) .. ","
 				.. flag(npc.unconscious) .. "," .. flag(npc.dead) .. "," .. v(npc.suspicion) .. ","
 				.. (w and (v(w:getID()) .. "," .. v(w.mag)) or ",")
 		end
@@ -170,6 +184,8 @@ local function collect()
 			end
 
 			cur["e" .. id(o)] = doorInternals(o, now)
+		elseif FIRES[class] and o._isValid ~= false then
+			cur["f" .. id(o)] = class .. "," .. v(o.x) .. "," .. v(o.y)
 		elseif ITEMS[class] and o._isValid ~= false then
 			local x, y = o.x, o.y
 
@@ -334,12 +350,25 @@ local function hostTickNow()
 	end
 end
 
+sl.ref = ref
+
 function sl.event(text)
 	local tick = sl.active and hostTickNow()
 
 	if tick then
 		write(string.format("#E %d %d %s", tick, math.floor((love.timer.getTime() - sl.started) * 1000), text))
 	end
+end
+
+-- Every shot this screen sees (own, copies, NPCs). A fixed receiver, removed first: a hot reload runs this again.
+if weapons and weapons.EVENTS and weapons.EVENTS.FIRED then
+	G.COOP_SL_SHOT = G.COOP_SL_SHOT or {}
+	pcall(events.removeFunctionReceiver, events, G.COOP_SL_SHOT, weapons.EVENTS.FIRED)
+	events:addFunctionReceiver(G.COOP_SL_SHOT, function(_, w)
+		if sl.active and type(w) == "table" and w.owner then
+			sl.event("shot " .. tostring(ref(w.owner)) .. " " .. tostring(w.getID and w:getID()) .. " mag=" .. tostring(w.mag))
+		end
+	end, weapons.EVENTS.FIRED)
 end
 
 function sl.update(dt)

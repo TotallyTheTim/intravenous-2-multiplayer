@@ -8,7 +8,7 @@
 -- where they actually were a short moment ago. A miss on that check still hurts, at CHIP of the damage.
 -- Outlines stay off for the match. The off-screen line shows for 1 second out of every 6.
 
-local VERSION = "0.1.47"
+local VERSION = "0.1.124"
 local native = mapEditor:getMapConfigFileData("boot.lua")
 local G = native and native.G
 

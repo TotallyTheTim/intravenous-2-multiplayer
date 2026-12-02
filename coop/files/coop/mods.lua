@@ -150,14 +150,128 @@ session.on("modlist", function(msg)
 
 	mods.diff[n] = (#d.extra > 0 or #d.missing > 0) and d or nil
 
+	-- The joiner works out its own side too ("Match the host's mods").
+	local mine = {}
+
+	for _, m in ipairs(mods.list()) do
+		mine[#mine + 1] = { m.key, m.title }
+	end
+
+	session.send({ t = "modhost", m = mine }, true, n)
+
 	if mods.diff[n] then
 		COOP.notify(T("%s has different mods - see the player list", session.playerName(n)), 6)
 	end
 end)
 
+-- Joiner: the host's mods against this game's. hostDiff = { extra = the host's you don't have, missing = yours the
+-- host doesn't }, as the host's diff rows read from the viewer's side.
+--   modhost (host -> one joiner, reliable): { m = { { key, title }, ... } }, the answer to its modlist
+session.on("modhost", function(msg)
+	if session.isHost() then
+		return
+	end
+
+	local hostKeys, myKeys, d = {}, {}, { extra = {}, missing = {} }
+
+	for i, e in ipairs(type(msg.m) == "table" and msg.m or {}) do
+		local key = type(e) == "table" and type(e[1]) == "string" and e[1]
+
+		if i > mods.MAX then
+			break
+		elseif key and (key:match("^w:%d+$") or key:match("^l:[%w%._%- ]+$")) and not hostKeys[key] then
+			hostKeys[key] = true
+
+			if not mods.isMine(key) then
+				d.extra[#d.extra + 1] = entry(key, session.cleanName(e[2], 96) ~= "" and session.cleanName(e[2], 96) or key)
+			end
+		end
+	end
+
+	for _, m in ipairs(mods.list()) do
+		myKeys[m.key] = true
+
+		if not hostKeys[m.key] then
+			d.missing[#d.missing + 1] = m
+		end
+	end
+
+	mods.hostDiff = (#d.extra > 0 or #d.missing > 0) and d or nil
+
+	if mods.hostDiff then
+		COOP.notify(T("Your mods differ from the host's - see the host in the player list"), 6)
+	end
+end)
+
+function mods.isMine(key)
+	for _, m in ipairs(mods.list()) do
+		if m.key == key then
+			return true
+		end
+	end
+
+	return false
+end
+
+-- Joiner, Steam: restart without this game's mods the host doesn't run, then join the same host again. The list
+-- lasts one launch (coop/files/main.lua reads and deletes it), so the player's own mod settings never change. Steam
+-- starts the game again RELAUNCH_WAIT s after this one quits (a launch while the old process lives is ignored).
+mods.RELAUNCH_WAIT = 10
+mods.APP_ID = 2608270
+
+function mods.canRestart()
+	return session.isClient() and session.kind == "steam" and session.joinTarget ~= nil and mods.hostDiff ~= nil
+		and #mods.hostDiff.missing > 0 and G.os and G.os.execute ~= nil
+end
+
+function mods.restartMatching()
+	if not mods.canRestart() then
+		return false
+	end
+
+	local dir = G.os.getenv("APPDATA")
+	local f = dir and G.io.open(dir .. "/intravenous2/coop_skip_once.txt", "wb")
+
+	if not f then
+		COOP.log.error("mods: can't write the skip list")
+
+		return false
+	end
+
+	-- Never log the secret (logs get posted): the file is the player's own.
+	f:write("join " .. tostring(session.joinTarget) .. " " .. (session.joinSecret or "") .. "\n")
+
+	for _, m in ipairs(mods.hostDiff.missing) do
+		f:write("skip " .. m.key .. "\n")
+	end
+
+	f:close()
+	COOP.log.info("mods: restarting without " .. #mods.hostDiff.missing .. " mods the host doesn't run")
+	G.os.execute(string.format('start "" /min cmd /c "ping -n %d 127.0.0.1 >nul & start steam://rungameid/%d"',
+		mods.RELAUNCH_WAIT + 1, mods.APP_ID))
+	session.leave("restarting to match the host's mods")
+	-- A moment for the "bye" to go out.
+	mods.quitAt = G.love.timer.getTime() + 0.5
+
+	return true
+end
+
+table.insert(COOP.frameFns, function()
+	if mods.quitAt and G.love.timer.getTime() >= mods.quitAt then
+		mods.quitAt = nil
+		G.love.event.quit()
+	end
+end)
+
+-- After that restart: join the same host (steam.lua's launch join path, once the main menu has settled).
+if COOP.skipOnce and COOP.skipOnce.join and COOP.net.steam then
+	COOP.net.steam.pendingJoin, COOP.net.steam.pendingSecret = COOP.skipOnce.join.key, COOP.skipOnce.join.secret
+	COOP.log.info("mods: restarted to match the host's mods, joining again")
+end
+
 session.onState(function(state)
 	if state == "offline" then
-		mods.diff = {}
+		mods.diff, mods.hostDiff = {}, nil
 	elseif state == "ready" and session.isClient() then
 		mods.send()
 	end
@@ -185,11 +299,19 @@ end
 
 -- The list window. back: the Multiplayer window's view to return to.
 function mods.open(back)
-	local menu, ui = COOP.menu, COOP.menuUI.panel("Mod differences", { width = mods.WIDTH, class = "CoopMenuFrame" })
+	COOP.menuUI.overlay("Mod differences", mods.WIDTH, function(ui)
+		mods.fill(ui, back)
+	end)
+end
+
+function mods.fill(ui, back)
+	local menu = COOP.menu
 	local C, W = COOP.menuUI.COLORS, mods.WIDTH
 
-	ui.frame.coopBack = true -- X / Esc: back to the Multiplayer window
-	ui.paragraph("Joiners whose mods differ from yours. Map packs aren't compared.", C.GREY)
+	local joiner = not session.isHost()
+
+	ui.paragraph(joiner and "The host's mods against yours. Map packs aren't compared."
+		or "Joiners whose mods differ from yours. Map packs aren't compared.", C.GREY)
 
 	local function section(heading, list)
 		if #list == 0 then
@@ -219,7 +341,14 @@ function mods.open(back)
 	end
 
 	ui.scroll(mods.LIST_ROWS * 35, function()
-		for n = 1, COOP.MAX_PLAYERS do
+		local hd = joiner and mods.hostDiff
+
+		if hd then
+			section("The host has, you don't:", hd.extra)
+			section("You have, the host doesn't:", hd.missing)
+		end
+
+		for n = 1, joiner and 0 or COOP.MAX_PLAYERS do
 			local d = mods.diff[n]
 
 			if d then
@@ -233,10 +362,21 @@ function mods.open(back)
 	end, "mods")
 
 	ui.divider()
-	ui.buttonRow({ { "Back", function()
+
+	-- Only skipping is possible: a mod you're missing has to be subscribed to on its Workshop page first.
+	if joiner and mods.canRestart() then
+		ui.paragraph("Restart without your mods the host doesn't have, then join again. Only for this launch: your mod settings stay as they are. Mods that load before co-op can't be skipped.", C.GREY)
+	end
+
+	local row = { { "Back", function()
 		menu.open(back)
-	end } })
-	ui.finish()
+	end } }
+
+	if joiner and mods.canRestart() then
+		table.insert(row, 1, { "Restart to match the host", mods.restartMatching })
+	end
+
+	ui.buttonRow(row)
 end
 
 -- Test hooks (agent bridge). fakeN: this game claims N extra Workshop mods (ids 9000000001...) and resends.

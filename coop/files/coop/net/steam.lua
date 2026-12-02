@@ -55,6 +55,13 @@ if ffi then
 	pcall(ffi.cdef, "void SteamAPI_ISteamFriends_ActivateGameOverlayToWebPage(void*, const char*, int);")
 	pcall(ffi.cdef, "void* SteamAPI_ISteamClient_GetISteamUtils(void*, int32_t, const char*);")
 	pcall(ffi.cdef, "bool SteamAPI_ISteamUtils_IsOverlayEnabled(void*);")
+	pcall(ffi.cdef, [[
+		int SteamAPI_ISteamFriends_GetSmallFriendAvatar(void*, uint64_t);
+		int SteamAPI_ISteamFriends_GetMediumFriendAvatar(void*, uint64_t);
+		bool SteamAPI_ISteamFriends_RequestUserInformation(void*, uint64_t, bool);
+		bool SteamAPI_ISteamUtils_GetImageSize(void*, int, uint32_t*, uint32_t*);
+		bool SteamAPI_ISteamUtils_GetImageRGBA(void*, int, uint8_t*, int);
+	]])
 	pcall(ffi.cdef, "const char* GetCommandLineA();")
 	pcall(ffi.cdef, "uint32_t GetEnvironmentVariableA(const char*, char*, uint32_t);")
 
@@ -183,6 +190,54 @@ function steam.setHosting(on, status)
 	else
 		S.SteamAPI_ISteamFriends_ClearRichPresence(friends)
 	end
+end
+
+-- More rich presence keys at once ({ key = value }; values as text). Steam keeps at most 20 keys of 256 bytes each.
+function steam.setPresence(kv)
+	if not steam.available then
+		return
+	end
+
+	for k, v in pairs(kv) do
+		S.SteamAPI_ISteamFriends_SetRichPresence(friends, k, tostring(v))
+	end
+end
+
+-- A friend's co-op lobby as their rich presence describes it (session.presence on their side), or nil when they
+-- publish none (not in a session, an older version, or Steam can't tell). Their text: cleaned and capped here.
+function steam.friendLobbyInfo(id)
+	if not steam.available then
+		return nil
+	end
+
+	local function get(k, maxBytes)
+		local ok, v = pcall(function()
+			local c = S.SteamAPI_ISteamFriends_GetFriendRichPresence(friends, id, k)
+
+			return c ~= nil and ffi.string(c) or ""
+		end)
+
+		return ok and COOP.net.session.cleanName(v, maxBytes or 40) or ""
+	end
+
+	local mode = get("coop_mode")
+
+	if mode == "" then
+		return nil
+	end
+
+	return {
+		mode = mode,
+		modeLabel = get("coop_ml"),
+		map = get("coop_map"),
+		mapLabel = get("coop_mpl"),
+		n = tonumber(get("coop_n")),
+		max = tonumber(get("coop_max")),
+		inMatch = get("coop_st") == "match",
+		open = get("coop_open") == "1",
+		status = get("status", 120),
+		hosting = get("connect", 120) ~= "",
+	}
 end
 
 -- Invite codes: the host's SteamID and a per-session secret mixed into one code like "7KQ3-M0ZB-T1XA-9C4R"
@@ -558,6 +613,64 @@ function steam.openFriendsOverlay()
 	S.SteamAPI_ISteamFriends_ActivateGameOverlay(friends, "Friends")
 end
 
+-- Separate cdefs: an export the DLL lacks (the test mock) fails only its own call, inside the pcalls below.
+if ffi then
+	pcall(ffi.cdef, "void SteamAPI_ISteamFriends_ActivateGameOverlayToUser(void*, const char*, uint64_t);")
+	pcall(ffi.cdef, "void SteamAPI_ISteamFriends_ActivateGameOverlayInviteDialog(void*, uint64_t);")
+end
+
+-- A player's Steam profile (key: SteamID as a decimal string or uint64): the overlay's profile page, else the
+-- profile on steamcommunity.com in the overlay, else (real Steam only, not the mock) the system browser. False when
+-- nothing could open it.
+function steam.openProfile(key)
+	if not steam.available or key == nil or key == "" then
+		return false
+	end
+
+	key = type(key) == "string" and key or steam.key(key)
+
+	if not key:match("^%d+$") then
+		return false
+	end
+
+	local ok = pcall(function()
+		S.SteamAPI_ISteamFriends_ActivateGameOverlayToUser(friends, "steamid", steam.id(key))
+	end)
+	local url = "https://steamcommunity.com/profiles/" .. key
+
+	if not ok then
+		ok = steam.openWebPage(url)
+	end
+
+	if not ok and not steam.mock then
+		ok = pcall(COOP.native.G.love.system.openURL, url)
+	end
+
+	COOP.log.info("steam: profile " .. key .. (ok and " opened" or " couldn't be opened"))
+
+	return ok and true or false
+end
+
+-- Steam's invite dialog. It needs a Steam lobby: with our public listing up (coop/net/lobby.lua) that one, else the
+-- friends overlay (pick a friend there, or use the per-friend Invite buttons, which carry the invite code).
+function steam.openInviteOverlay()
+	if not steam.available then
+		return false
+	end
+
+	local lobby = COOP.net.lobby
+	local id = lobby and lobby.owned and lobby.id
+	local ok = id and pcall(function()
+		S.SteamAPI_ISteamFriends_ActivateGameOverlayInviteDialog(friends, id)
+	end)
+
+	if not ok then
+		ok = pcall(steam.openFriendsOverlay)
+	end
+
+	return ok and true or false
+end
+
 -- A web page in the Steam overlay. False when it can't show (overlay off, no Steam, the test mock): the caller
 -- falls back to the system browser.
 function steam.openWebPage(url)
@@ -567,6 +680,106 @@ function steam.openWebPage(url)
 		assert(utils ~= nil and S.SteamAPI_ISteamUtils_IsOverlayEnabled(utils), "overlay off")
 		S.SteamAPI_ISteamFriends_ActivateGameOverlayToWebPage(friends, url, 0)
 	end) or false
+end
+
+-- Profile pictures. steam.avatar(key or id) -> a LÖVE Image (medium 64x64, small 32x32 if that's all there is), or
+-- nil while Steam is still fetching it, when the user has none, or without Steam. Cheap enough to call every frame
+-- from a draw: a cache hit is a table lookup. Handles: 0 = none, -1 = loading (a non-friend first needs
+-- RequestUserInformation; Steam then downloads it, AvatarImageLoaded we can't receive, so: polling).
+steam.AVATAR_RETRY = 0.5 -- s between asks while loading
+steam.AVATAR_RECHECK = 10 -- s between handle checks once shown (a changed picture gets a new handle)
+steam.AVATAR_MAX = 300 -- cached users (friends lists can be long); past it the cache starts over
+
+local avatars, nAvatars, utils = {}, 0, nil
+
+local function avatarImage(h)
+	utils = utils or S.SteamAPI_ISteamClient_GetISteamUtils(S.SteamClient(), S.SteamAPI_GetHSteamPipe(), "SteamUtils009")
+	assert(utils ~= nil, "no ISteamUtils")
+
+	local w, hh = ffi.new("uint32_t[1]"), ffi.new("uint32_t[1]")
+
+	if not S.SteamAPI_ISteamUtils_GetImageSize(utils, h, w, hh) or w[0] == 0 or w[0] > 256 or hh[0] == 0 or hh[0] > 256 then
+		return nil
+	end
+
+	local size = w[0] * hh[0] * 4
+	local buf = ffi.new("uint8_t[?]", size)
+
+	if not S.SteamAPI_ISteamUtils_GetImageRGBA(utils, h, buf, size) then
+		return nil
+	end
+
+	local L = COOP.native.G.love
+	local img = L.graphics.newImage(L.image.newImageData(w[0], hh[0], "rgba8", ffi.string(buf, size)), { mipmaps = true })
+
+	-- Photos shrunk to ~26-40 px: linear + mipmaps; nearest only when blown up (the game's pixel look).
+	img:setFilter("linear", "nearest")
+	img:setMipmapFilter("linear")
+
+	return img
+end
+
+function steam.avatar(key)
+	if not steam.available or key == nil or key == "" then
+		return nil
+	end
+
+	key = type(key) == "string" and key or steam.key(key)
+
+	local e = avatars[key]
+	local now = love.timer.getTime()
+
+	if e and now < e.at then
+		return e.img
+	end
+
+	if not e then
+		if nAvatars >= steam.AVATAR_MAX then
+			avatars, nAvatars = {}, 0
+		end
+
+		e = { handle = 0 }
+		avatars[key], nAvatars = e, nAvatars + 1
+	end
+
+	local ok, err = pcall(function()
+		local id = steam.id(key)
+		local h = S.SteamAPI_ISteamFriends_GetMediumFriendAvatar(friends, id)
+
+		if h == 0 then
+			h = S.SteamAPI_ISteamFriends_GetSmallFriendAvatar(friends, id)
+		end
+
+		if h == -1 then
+			if not e.asked then
+				e.asked = true
+				S.SteamAPI_ISteamFriends_RequestUserInformation(friends, id, false)
+			end
+
+			e.at = now + steam.AVATAR_RETRY
+
+			return
+		end
+
+		e.at = now + steam.AVATAR_RECHECK
+
+		if h ~= e.handle then
+			e.img = h > 0 and avatarImage(h) or nil
+			e.handle = e.img and h or 0 -- a failed read is tried again at the next check
+		end
+	end)
+
+	if not ok then
+		-- A missing export (old Steam) or a bad image: no picture, don't try again soon.
+		e.at, e.img = now + 60, nil
+
+		if not steam.avatarError then
+			steam.avatarError = tostring(err)
+			COOP.log.info("steam: avatars unavailable: " .. steam.avatarError)
+		end
+	end
+
+	return e.img
 end
 
 function steam.send(id, data, reliable, channel)

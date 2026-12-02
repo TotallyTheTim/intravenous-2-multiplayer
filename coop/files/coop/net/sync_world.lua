@@ -612,7 +612,7 @@ do
 			if context.inSwap() then
 				COOP.log.info("loadout menu opened during a teammate replay: built for this screen")
 
-				return context.run(context.screenPlayer(), context.outerType, origCreate, ...)
+				return context.asScreen(origCreate, ...)
 			end
 
 			return origCreate(...)
@@ -1463,7 +1463,8 @@ session.onState(function(state)
 		sw.wasClientInLevel = false
 
 		-- Kicked / denied / timed out already has its own toast from session ("Kicked by the host").
-		if not (session.REASONS and session.REASONS[session.stateReason]) then
+		-- Reconnecting or following a new host (session.retry) has its own.
+		if not (session.REASONS and session.REASONS[session.stateReason]) and not session.retry then
 			COOP.notify("The host left the game", 6)
 		end
 
@@ -2184,7 +2185,10 @@ do
 			return
 		end
 
-		if not id or not game.worldObject or not game.playerActor or G.loadingScreen:isActive() then
+		-- In a vent or closet the game would only queue it and start it again later, which the start wrapper drops
+		-- as a local trigger: the joiner never saw the scene. It waits here until the player is out.
+		if not id or not game.worldObject or not game.playerActor or G.loadingScreen:isActive()
+			or (game.playerActor:getState() or {}).CUTSCENE_BLOCKER then
 			return
 		end
 
@@ -2862,6 +2866,7 @@ end
 
 local function stopWalk(p, arrived)
 	local face = arrived and walker and walker.face
+	local ang = walker and walker.lastAng
 	-- The NPC the scene last turned or aimed this player at while it walked (Tim, 2026-11-05: paced walks still ran
 	-- during the scene's face steps; it arrived facing the first target, not the current one).
 	local seen = arrived and walker and walker.lastFace
@@ -2887,11 +2892,23 @@ local function stopWalk(p, arrived)
 	end
 
 	if fx and p then
-		local ang = math.atan2(fy - p.y, fx - p.x)
+		ang = math.atan2(fy - p.y, fx - p.x)
+	elseif not ang and p then
+		-- No target and no angle from the scene (or it ended mid-walk): face the way the host's player faces.
+		local hs = COOP.net.players.states[HOST_ID]
 
+		ang = hs and tonumber(hs.look)
+	end
+
+	if ang and p then
 		p:setLookAngle(math.deg(ang))
 		p:setTargetViewAngle(ang)
 		p:setAngleRotation(math.deg(ang))
+
+		-- The cursor too: once input is back the mouse aim would turn it straight back.
+		if p == game.playerActor then
+			COOP.log.guard("walk end view", p.setViewTo, p)
+		end
 	end
 end
 
@@ -4021,6 +4038,23 @@ end
 do
 	local acts = G.cutscenePart and G.cutscenePart.registeredActionsByID or {}
 
+	-- A fixed angle the scene gave the player while it was still walking (set_look_angle): the walk's heading overwrote
+	-- it, and the joiner arrived looking the wrong way (Tim 2026-11-22).
+	local sla = acts.set_look_angle
+	local origSla = sla and sla.start
+
+	if origSla and not sla.coopOrig then
+		sla.coopOrig = origSla
+
+		sla.start = function(a, ...)
+			if walker and (a.player or a.actor == P[1]) and tonumber(a.lookAng) then
+				walker.lastFace, walker.lastAng = nil, math.rad(a.lookAng)
+			end
+
+			return origSla(a, ...)
+		end
+	end
+
 	for id, field in pairs({ face_actor = "faceTarget", fire_weapon = "shotTarget" }) do
 		local cls = acts[id]
 		local orig = cls and cls.start
@@ -4031,7 +4065,7 @@ do
 					and game.getObjectByID(a[field])))
 
 				if walker and o then
-					walker.lastFace = o
+					walker.lastFace, walker.lastAng = o, nil
 				end
 
 				if o and online() then
@@ -4519,6 +4553,15 @@ local function paceCutscenes()
 	-- happens in a world that player doesn't have yet.
 	local syncN = COOP.net.snapshot.syncingOther()
 
+	-- Joiner: the host's player in a cutscene (player_dummy) for over half a second while this one isn't in it (the
+	-- scene never reached it, or it finished first): it waits too, instead of walking around (Tim 2026-11-22).
+	local hs = isClient() and COOP.net.players.states[HOST_ID]
+	local tnow = love.timer.getTime()
+
+	sw.hostDummyAt = hs and hs.st == "player_dummy" and (sw.hostDummyAt or tnow) or nil
+
+	local hostScripted = sw.hostDummyAt ~= nil and tnow - sw.hostDummyAt > 0.5
+
 	if not nowCs and not ownLoad and p and not p.dead and p == game.playerActor then
 		if syncing then
 			waitWhy = "sync"
@@ -4526,7 +4569,7 @@ local function paceCutscenes()
 			waitWhy = "syncother"
 		elseif friendLoading() then
 			waitWhy = "load"
-		elseif friendInSameCutscene() then
+		elseif friendInSameCutscene() or hostScripted then
 			waitWhy = "cutscene"
 		end
 	end
@@ -4576,7 +4619,10 @@ local function paceCutscenes()
 	elseif not text and sw.waiting then
 		sw.waiting = false
 
-		if p and not p.dead then
+		-- Not when a cutscene took over meanwhile: the wait ended because the scene started, and turning input on
+		-- here undid the scene's own lock (onCutsceneReseting), so the joiner walked through it (Tim 2026-11-22).
+		-- The scene gives input back itself when it ends (verifyScreenClearance).
+		if p and not p.dead and not cutscene.state:getCutscene() then
 			p:setInputState(true)
 		end
 	end
@@ -4615,7 +4661,7 @@ events:addFunctionReceiver({}, function()
 
 	-- The wait can start inside the load (the new player exists, the host still lists us as loading): without
 	-- this release that player never got its input back.
-	if sw.waiting and P[1] and not P[1].dead then
+	if sw.waiting and P[1] and not P[1].dead and not cutscene.state:getCutscene() then
 		P[1]:setInputState(true)
 	end
 

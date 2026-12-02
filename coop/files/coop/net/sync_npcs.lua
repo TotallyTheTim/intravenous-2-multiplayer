@@ -40,6 +40,26 @@ COOP.net.npcs = sn
 
 local session = COOP.net.session
 local own = COOP.net.own
+
+-- Animation IDs are counters handed out in load order (tdas.count): a machine with other mods or a DLC numbers them
+-- differently, so a puppet played whatever had the owner's number (Tim's DLC playtest 2026-11-22: a joiner saw
+-- goons reloading over and over, the same animation 143 IDs apart). They travel by name; a number still works
+-- (an older build, an unnamed animation).
+local tdas = COOP.native.G.tdas
+
+local function animOut(id)
+	return id and tdas and tdas.nameByCount[id] or id
+end
+
+local function animIn(v)
+	if type(v) == "string" then
+		return tdas and tdas.countByName[v] or nil
+	end
+
+	return v
+end
+
+sn.animOut, sn.animIn = animOut, animIn
 local P = COOP.players
 local goon = actor.registeredByID and actor.registeredByID.goon
 
@@ -191,8 +211,8 @@ local function stateOf(npc)
 		va = math.floor(npc.viewAngle or 0),
 		-- Per-section animation IDs (1 legs, 2 body) and whether the legs are drawn: sitting is body "sit idle"
 		-- with the legs off. (avatar.animationName, sent before, is always nil.)
-		a1 = npc.avatar and npc.avatar.curSectionAnim and npc.avatar.curSectionAnim[1],
-		a2 = npc.avatar and npc.avatar.curSectionAnim and npc.avatar.curSectionAnim[2],
+		a1 = animOut(npc.avatar and npc.avatar.curSectionAnim and npc.avatar.curSectionAnim[1]),
+		a2 = animOut(npc.avatar and npc.avatar.curSectionAnim and npc.avatar.curSectionAnim[2]),
 		lg = npc.avatar and npc.avatar.sectionStates and npc.avatar.sectionStates[1] or false,
 		hp = npc.health,
 		unc = npc.unconscious and true or false,
@@ -436,6 +456,7 @@ session.on("npcs", function(msg)
 			end
 		elseif not s.dead and own.accept(s.id, msg.n, s.g) then
 			s.at = love.timer.getTime()
+			s.a1, s.a2 = animIn(s.a1), animIn(s.a2)
 			sn.targets[s.id] = s
 		end
 	end
@@ -780,7 +801,11 @@ if goon then
 
 			-- p.a: section -> animation, whatever the death changed (the body section, mostly; the legs go off)
 			for _, a in pairs(type(p.a) == "table" and p.a or { p.a }) do
-				av:setAnimation(a, 1, tdas.ANIMATION_TYPES.PLAYONCE, true)
+				a = animIn(a)
+
+				if a then
+					av:setAnimation(a, 1, tdas.ANIMATION_TYPES.PLAYONCE, true)
+				end
 			end
 		end)
 	end
@@ -809,7 +834,7 @@ if goon then
 
 				for i = 1, 2 do
 					if av.curSectionAnim[i] ~= before[i] then
-						a[i] = av.curSectionAnim[i]
+						a[i] = animOut(av.curSectionAnim[i])
 					end
 				end
 
@@ -1008,7 +1033,7 @@ local function sendCheck()
 			else
 				local s = stateOf(npc)
 
-				alive[#alive + 1] = { id = id, g = own.genOf(id), a1 = s.a1, a2 = s.a2, lg = s.lg, unc = s.unc }
+				alive[#alive + 1] = { id = id, g = own.genOf(id), a1 = animOut(s.a1), a2 = animOut(s.a2), lg = s.lg, unc = s.unc }
 			end
 		end
 	end
@@ -1199,6 +1224,8 @@ session.on("nchk", function(msg)
 	for _, h in ipairs(msg.l or {}) do
 		local npc = game.getObjectByID(h.id)
 		local av = npc and npc.avatar
+
+		h.a1, h.a2 = animIn(h.a1), animIn(h.a2)
 
 		if npc and not npc.dead and av and av.curSectionAnim and own.accept(h.id, msg.n, h.g) then
 			local t = sn.targets[h.id]

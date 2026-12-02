@@ -84,6 +84,25 @@ local function send(target, dmg, kind, attacker, ko)
 	end
 end
 
+-- Desync log (coop/net/sync_log.lua): what each damage call came to on this screen.
+local function logHit(fmt, ...)
+	local sl = COOP.net.syncLog
+
+	if sl and sl.active then
+		local args = { ... }
+
+		for i = 1, select("#", ...) do
+			local a = args[i]
+
+			args[i] = type(a) == "table" and tostring(sl.ref(a)) or type(a) == "number" and (math.floor(a * 10 + 0.5) / 10) or tostring(a)
+		end
+
+		sl.event(string.format(fmt, unpack(args, 1, select("#", ...))))
+	end
+end
+
+hits.log = logHit
+
 local function gate(orig)
 	return function(self, dmg, kind, attacker, ...)
 		-- Only the outermost call decides (goon/player takeDamage call actor.takeDamage inside).
@@ -92,12 +111,15 @@ local function gate(orig)
 		end
 
 		local what = hits.decide(self, kind, attacker)
+		local before = self.health
 
 		if what == "send" then
 			send(self, dmg, kind, attacker)
 		end
 
 		if what ~= "apply" then
+			logHit("dmg %s %s k=%s by=%s %s", self, dmg, kind, source(attacker) or attacker, what)
+
 			return
 		end
 
@@ -106,6 +128,8 @@ local function gate(orig)
 		local r = { pcall(orig, self, dmg, kind, attacker, ...) }
 
 		hits.depth = hits.depth - 1
+		logHit("dmg %s %s k=%s by=%s %s hp=%s>%s", self, dmg, kind, source(attacker) or attacker,
+			hits.applying and "applyin" or "apply", before, self.health)
 
 		if not r[1] then
 			error(r[2], 0)
@@ -172,8 +196,13 @@ session.on("hit", function(msg)
 
 	-- During a hand-off both owners take it; only the one that carries on matters.
 	if not target or not own.simulatesHere(target) or target.dead then
+		logHit("hitin %s %s by=%s from=p%s ko=%s ignored:%s", target or msg.id, msg.dmg, own.deref(msg.att) or msg.att, msg.n,
+			msg.ko, not target and "gone" or target.dead and "dead" or "not-mine")
+
 		return
 	end
+
+	logHit("hitin %s %s by=%s from=p%s ko=%s door=%s", target, msg.dmg, own.deref(msg.att) or msg.att, msg.n, msg.ko, msg.door)
 
 	local att = own.deref(msg.att)
 

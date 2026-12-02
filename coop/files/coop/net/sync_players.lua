@@ -18,6 +18,12 @@ local sp = {
 	SNAP_DIST = 64, -- farther than this from the reported position: teleport
 	LERP = 15, -- otherwise close the gap at this rate per second (0.25 a frame at 60 fps, as before)
 	LEAD_MAX = 0.25, -- aim at position + velocity * (packet age + half the round trip), at most this many seconds
+	-- Copy smoothing, tuned with test3_move.py (frame traces of both screens at 0-150 ms simulated lag):
+	STILL_SPEED = 5, -- px/s: below this the owner stands still (no prediction)
+	SPEED_CAP = 1.5, -- the copy moves at most this times the owner's speed ...
+	CATCH_UP = 40, -- ... plus this many px/s (to close a gap while the owner stands)
+	BACK_SPEED = 15, -- px/s: at most this fast against the owner's direction (overshoot after a turn or stop)
+	DEAD_ZONE = 0.5, -- px: closer than this the copy stays put (was 2: copies stopped up to 2 px off)
 	HP_RATE = 0.2, -- check for a change this often
 	HP_KEEP = 1, -- unchanged health still goes out this often
 	timer = 0,
@@ -58,6 +64,9 @@ local KEYBOARD = inputService.INPUT_TYPES.KEYBOARD
 -- except movement/aim (streamed), slow-mo (host world only), weapon/ammo selection (the game's menus: the
 -- result is sent as "wep"), the climb key (vaults are sent as "climb", door key actions as "dact") and weapon
 -- drops (sent as "wdrop" once the drop happened: a replayed key could drop a different gun or none).
+-- Replayed actions whose result depends on where the player stands (see the "act" handler).
+local POSITIONED = { handleFireKey = true, attemptMelee = true, handleDropArmor = true, attemptUnloadNearbyWeapons = true }
+
 local ACTIONS = {
 	"handleFireKey", "handleFireKeyRelease", "handleAimKey", "handleAimKeyRelease",
 	"attemptReload", "attemptReloadRelease", "attemptMelee", "attemptMeleeRelease",
@@ -186,6 +195,9 @@ local function sendState()
 		mg = mag,
 		rs = reserve,
 		st = p.state and p.state.id,
+		-- The look (animVar): "player" masked, "plyhair" bare-headed (maps, the balaclava cutscene). Copies start on
+		-- their type's default, so a teammate wore the mask on one screen only (Tim's playtest 2026-11-22). "" = nil.
+		av = p.animVar or "",
 		vi = p.state and p.state.id == "player_vent" and p.state.targetIndex or nil, -- tile along the vent shaft
 		-- Closet object id while entering/hiding: copies that missed the interact still look outside (PVP 2026-10-23).
 		ci = p.state and p.state.CLOSET and p.state.getCloset and p.state:getCloset() and p.state:getCloset().getID and p.state:getCloset():getID() or nil,
@@ -949,7 +961,14 @@ function playerActor.setState(self, state, ...)
 	local own = self == P[1] and self == game.playerActor and not context.inSwap() and sp.online()
 
 	if state and state.id == "player_climbing_over_wall" and own then
-		session.send({ t = "climb", x = self.x, y = self.y, lx = self.lookNormalX, ly = self.lookNormalY }, true)
+		-- The vault itself too (start, end, height, wall type): a copy whose own wall search failed (another
+		-- player type, its gun, a spot a few units off) still vaults (Tim's IV1 playtest 2026-11-22: copies just
+		-- slid through walls and doorways).
+		local c = self.climbCoords or {}
+		local wall = type(c[6]) == "table" and c[6].id or nil
+
+		session.send({ t = "climb", x = self.x, y = self.y, lx = self.lookNormalX, ly = self.lookNormalY,
+			c = c[1] and { c[1], c[2], c[3], c[4], c[5] } or nil, w = wall }, true)
 	end
 
 	local bashing = state and state.id == "player_closet_bashing" and P.api.isCoopPlayer(self) and closetOf(self)
@@ -1011,9 +1030,24 @@ session.on("climb", function(msg)
 
 	context.run(r, KEYBOARD, function()
 		local ok = r.state and r.state.handleClimb and r:findClimbableWall() and r.state:handleClimb()
+		local how = "own wall check"
 
-		if COOP.DEBUG then
-			COOP.log.info("climb replay: " .. (ok and "vaulting" or "no wall here"))
+		-- Its own check found nothing: the owner's vault as it was.
+		local wall = not ok and type(msg.c) == "table" and msg.w and walls and walls.getData and walls:getData(msg.w)
+
+		if wall and tonumber(msg.c[5]) then
+			if not (r.state and r.state.canClimb) and r.returnToNormal then
+				r:returnToNormal()
+			end
+
+			r.climbCoords = { msg.c[1], msg.c[2], msg.c[3], msg.c[4], msg.c[5], wall }
+			r.climbAvailable = true
+			ok = r.state and r.state.handleClimb and r.state:handleClimb()
+			how = "owner's coords"
+		end
+
+		if COOP.DEBUG or not ok then
+			COOP.log.info("climb replay P" .. tostring(msg.n) .. ": " .. (ok and ("vaulting (" .. how .. ")") or "no vault"))
 		end
 	end)
 end)
@@ -1056,6 +1090,18 @@ local function strikeAllowed(self, name)
 
 	if name == "attemptMelee" then
 		return not self:hasActionBlacklist(ids.WEAPONINTERACT)
+	end
+
+	-- The state's own gates (tutorial and cutscene states can't kick or punch): the click did nothing here, but the
+	-- copies (always in the main state) kicked on every other screen.
+	local st = self.state
+
+	if not self.weapon and name == "handleAimKey" and not (st and st.canKick) then
+		return false
+	end
+
+	if not self.weapon and name == "handleFireKey" and st and st.melee == false then
+		return false
 	end
 
 	-- An open weapon wheel takes the click (fire picks, aim cancels).
@@ -1102,13 +1148,23 @@ local function wrapAction(name, orig)
 			msg = nil
 		end
 
-		if msg and not wep then
+		-- A prone press that changed nothing here (a scripted state, mid-action: the IV1 prologue's player_dummy) went
+		-- out anyway, and the copy lay down for good: reconcile leaves a copy alone while its owner is scripted
+		-- (Tim's DLC playtest 2026-11-22). Prone is sent after the call, only when the posture changed.
+		local prone = msg and name == "attemptProne"
+		local was = prone and (tostring(self.standState) .. tostring(self.state and self.state.id))
+
+		if msg and not wep and not prone then
 			session.send(msg, true)
 		end
 
 		actDepth = actDepth + 1
 		local r = { pcall(orig, self, ...) }
 		actDepth = actDepth - 1
+
+		if prone and r[1] and was ~= (tostring(self.standState) .. tostring(self.state and self.state.id)) then
+			session.send(msg, true)
+		end
 
 		if wep then
 			wep[click] = own
@@ -1217,7 +1273,12 @@ session.on("act", function(msg)
 			r:snapLookAngle()
 		end
 
-		if msg.x and ((r.x - msg.x) ^ 2 + (r.y - msg.y) ^ 2) > 16 then
+		-- Only actions that put something into the world from the player's spot (shots, melee, armor drop, unloading
+		-- guns) take the owner's position: a sprint start/stop, aim or reload snapped a walking copy 5-7 px in one
+		-- frame every time (frametrace). The rest is left to the smooth follow in applyTargets.
+		local far = msg.x and ((r.x - msg.x) ^ 2 + (r.y - msg.y) ^ 2) or 0
+
+		if msg.x and (far > sp.SNAP_DIST ^ 2 or (POSITIONED[msg.a] and far > 16)) then
 			r:setPos(msg.x, msg.y)
 		end
 
@@ -1369,6 +1430,36 @@ do
 			ventAsk("in", { id = self:getID() }, function()
 				origInside(self, by, unpack(args, 1, n))
 			end)
+		end
+	end
+
+	-- Prone: the state marks every goon in view that can't see the prone player with the blue "hidden" icon (one icon
+	-- and one _PRONE_VIS flag per goon). A teammate's copy ran that scan on this screen too, so one player lying
+	-- down showed the icons to everyone (Tim 2026-11-22). Copies keep the rest of the update, without the goon list.
+	local proneState = G.npcStates.registeredByID.player_prone
+	local origProneUpdate = proneState and proneState.update
+
+	if origProneUpdate and not proneState.coopOrigUpdate then
+		proneState.coopOrigUpdate = origProneUpdate
+
+		local NONE = {}
+
+		function proneState.update(self, dt, ...)
+			if self.actor == context.screenPlayer() then
+				return origProneUpdate(self, dt, ...)
+			end
+
+			local list = self.actorVisObjList
+
+			self.actorVisObjList = NONE
+
+			local ok, err = pcall(origProneUpdate, self, dt, ...)
+
+			self.actorVisObjList = list
+
+			if not ok then
+				error(err, 0)
+			end
 		end
 	end
 
@@ -2007,6 +2098,14 @@ function sp.tick(dt)
 
 		if s and not r.dead then
 			reconcile(r, s, dt)
+
+			if s.av ~= nil then
+				local look = s.av ~= "" and s.av or nil
+
+				if r.animVar ~= look and r.setAnimVariant then
+					COOP.log.guard("copy look", r.setAnimVariant, r, look)
+				end
+			end
 			takeAmmo(r, s.wid, s.mg, s.rs)
 		end
 
@@ -2027,16 +2126,33 @@ function sp.tick(dt)
 			-- Toward where the owner is now, not where the packet said it was (as NPC puppets, sync_npcs applyTargets):
 			-- at 12 Hz the copy trailed a running owner by a whole packet and got pulled back between packets.
 			local half = (session.pingTo(r.coopNet) or COOP.net.transport.rtt() or 0) / 2000
-			local lead = math.min(sp.LEAD_MAX, love.timer.getTime() - (s.at or love.timer.getTime()) + half)
-			local dx, dy = s.x + (s.vx or 0) * lead - r.x, s.y + (s.vy or 0) * lead - r.y
+			local vx, vy = s.vx or 0, s.vy or 0
+			local speed = math.sqrt(vx * vx + vy * vy)
+			-- A stopped owner is where it says: predicting ahead of it only overshot (and pulled back).
+			local lead = speed < sp.STILL_SPEED and 0 or math.min(sp.LEAD_MAX, love.timer.getTime() - (s.at or love.timer.getTime()) + half)
+			local dx, dy = s.x + vx * lead - r.x, s.y + vy * lead - r.y
 			local d = math.sqrt(dx * dx + dy * dy)
 
 			if d > sp.SNAP_DIST then
 				r:setPos(s.x, s.y)
-			elseif d > 2 then
+			elseif d > sp.DEAD_ZONE then
 				local k = math.min(1, dt * sp.LERP)
+				local mx, my = dx * k, dy * k
+				local step = math.sqrt(mx * mx + my * my)
+				-- Never faster than the owner could go (a sprint start jumped the copy 7 px in one frame, the owner
+				-- moves ~1), and only crawling back against the owner's own direction: the prediction ran past a
+				-- turn or a stop, the owner's next packets bring it back without a visible bounce (frametrace).
+				local cap = (speed * sp.SPEED_CAP + sp.CATCH_UP) * dt
 
-				r:setPos(r.x + dx * k, r.y + dy * k)
+				if speed >= sp.STILL_SPEED and mx * vx + my * vy < 0 then
+					cap = sp.BACK_SPEED * dt
+				end
+
+				if step > cap then
+					mx, my = mx * cap / step, my * cap / step
+				end
+
+				r:setPos(r.x + mx, r.y + my)
 			end
 		end
 

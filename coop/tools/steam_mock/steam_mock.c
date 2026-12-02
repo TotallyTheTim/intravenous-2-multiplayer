@@ -392,8 +392,70 @@ EXPORT bool SteamAPI_ISteamFriends_InviteUserToGame(void *self, uint64_t id, con
 	return true;
 }
 
-EXPORT bool SteamAPI_ISteamFriends_SetRichPresence(void *self, const char *k, const char *v) { mlog("presence %s=%s", k, v); return true; }
-EXPORT void SteamAPI_ISteamFriends_ClearRichPresence(void *self) { mlog("presence cleared"); }
+/* Rich presence: this user's keys live in <registry>\rp_<steamid>.txt ("key\tvalue" lines), rewritten on every set,
+ * so the other copy reads them through GetFriendRichPresence as a friend would. Real Steam's limits: 20 keys, 256 bytes. */
+#define RP_MAX 20
+static char rpKey[RP_MAX][64], rpVal[RP_MAX][256];
+static int nRp;
+static char rpBuf[256];
+
+static void rpPath(char *out, uint64_t id) { snprintf(out, MAX_PATH, "%s\\rp_%llu.txt", regDir, (unsigned long long)id); }
+
+static void rpWrite(void) {
+	char path[MAX_PATH];
+	rpPath(path, myId);
+	FILE *f = fopen(path, "w");
+	if (!f) return;
+	for (int i = 0; i < nRp; i++) fprintf(f, "%s\t%s\n", rpKey[i], rpVal[i]);
+	fclose(f);
+}
+
+EXPORT bool SteamAPI_ISteamFriends_SetRichPresence(void *self, const char *k, const char *v) {
+	init();
+	if (!k || strlen(k) >= sizeof rpKey[0] || strlen(v ? v : "") >= sizeof rpVal[0] || strchr(k, '\t') || strchr(k, '\n')) return false;
+	int i = 0;
+	while (i < nRp && strcmp(rpKey[i], k) != 0) i++;
+	if (!v || !*v) { /* an empty value removes the key, as on Steam */
+		if (i < nRp) { memmove(rpKey[i], rpKey[i + 1], (nRp - i - 1) * sizeof rpKey[0]); memmove(rpVal[i], rpVal[i + 1], (nRp - i - 1) * sizeof rpVal[0]); nRp--; }
+	} else {
+		if (i == nRp) { if (nRp >= RP_MAX) return false; strcpy(rpKey[nRp++], k); }
+		strcpy(rpVal[i], v);
+		for (char *c = rpVal[i]; *c; c++) if (*c == '\n' || *c == '\r') *c = ' ';
+	}
+	rpWrite();
+	mlog("presence %s=%s", k, v ? v : "");
+	return true;
+}
+
+EXPORT void SteamAPI_ISteamFriends_ClearRichPresence(void *self) {
+	init();
+	nRp = 0;
+	char path[MAX_PATH];
+	rpPath(path, myId);
+	DeleteFileA(path);
+	mlog("presence cleared");
+}
+
+/* "" when the friend has no such key (or no presence at all), as on Steam. */
+EXPORT const char *SteamAPI_ISteamFriends_GetFriendRichPresence(void *self, uint64_t id, const char *k) {
+	init();
+	rpBuf[0] = 0;
+	if (strangersMode()) return rpBuf; /* not friends: Steam shows nothing */
+	char path[MAX_PATH], line[400];
+	rpPath(path, id);
+	FILE *f = fopen(path, "r");
+	if (!f) return rpBuf;
+	size_t kl = strlen(k);
+	while (fgets(line, sizeof line, f)) {
+		if (strncmp(line, k, kl) == 0 && line[kl] == '\t') {
+			line[strcspn(line, "\r\n")] = 0;
+			snprintf(rpBuf, sizeof rpBuf, "%s", line + kl + 1);
+			break;
+		}
+	}
+	fclose(f);
+	return rpBuf;
+}
 
 EXPORT bool SteamAPI_ISteamNetworking_SendP2PPacket(void *self, uint64_t to, const void *d, uint32_t n, int mode, int ch) {
 	pump();
@@ -553,6 +615,69 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID r) {
 		if (mockLog) fclose(mockLog);
 	}
 	return TRUE;
+}
+
+/* Avatars: a mirrored 5x5 identicon per SteamID (hue and pattern from the ID), medium 64x64 and small 32x32.
+ * The first ask for an ID returns -1 ("still loading", as Steam does for a non-friend before
+ * RequestUserInformation) so the mod's retry path runs. Handles: slot + 1 (medium), slot + 1001 (small).
+ * COOP_MOCK_NO_AVATAR=1: every user has none (0). */
+#define AV_MAX 64
+static uint64_t avIds[AV_MAX];
+static int nAv;
+
+static int avatarHandle(uint64_t id, int small) {
+	char v[8];
+	if (GetEnvironmentVariableA("COOP_MOCK_NO_AVATAR", v, sizeof v) && v[0] == '1') return 0;
+	if (!id) return 0;
+	for (int i = 0; i < nAv; i++) if (avIds[i] == id) return i + (small ? 1001 : 1);
+	if (nAv >= AV_MAX) return 0;
+	avIds[nAv++] = id;
+	return -1;
+}
+
+static int avatarFromHandle(int h, uint64_t *id) {
+	int small = h > 1000, i = (small ? h - 1001 : h - 1);
+	if (h <= 0 || i < 0 || i >= nAv) return 0;
+	*id = avIds[i];
+	return small ? 32 : 64;
+}
+
+EXPORT int SteamAPI_ISteamFriends_GetSmallFriendAvatar(void *self, uint64_t id) { init(); return avatarHandle(id, 1); }
+EXPORT int SteamAPI_ISteamFriends_GetMediumFriendAvatar(void *self, uint64_t id) { init(); return avatarHandle(id, 0); }
+EXPORT bool SteamAPI_ISteamFriends_RequestUserInformation(void *self, uint64_t id, bool nameOnly) { return false; }
+
+EXPORT bool SteamAPI_ISteamUtils_GetImageSize(void *self, int h, uint32_t *w, uint32_t *hh) {
+	uint64_t id;
+	int s = avatarFromHandle(h, &id);
+	if (!s) return false;
+	*w = *hh = (uint32_t)s;
+	return true;
+}
+
+EXPORT bool SteamAPI_ISteamUtils_GetImageRGBA(void *self, int h, uint8_t *dest, int size) {
+	uint64_t id;
+	int s = avatarFromHandle(h, &id);
+	if (!s || !dest || size < s * s * 4) return false;
+	uint64_t x = id * 0x9E3779B97F4A7C15ull;
+	x ^= x >> 29;
+	float hue = (float)(x % 360) / 60.0f;
+	int sector = (int)hue;
+	float f = hue - sector;
+	uint8_t c[3], hi = 230, lo = 60, up = (uint8_t)(lo + (hi - lo) * f), dn = (uint8_t)(hi - (hi - lo) * f);
+	uint8_t tab[6][3] = { { hi, up, lo }, { dn, hi, lo }, { lo, hi, up }, { lo, dn, hi }, { up, lo, hi }, { hi, lo, dn } };
+	memcpy(c, tab[sector % 6], 3);
+	int cell = s / 8; /* 5x5 pattern centred with a 1.5-cell margin */
+	for (int py = 0; py < s; py++) {
+		for (int px = 0; px < s; px++) {
+			int gx = (px * 2 - 3 * cell) / (2 * cell), gy = (py * 2 - 3 * cell) / (2 * cell);
+			int inside = px * 2 >= 3 * cell && py * 2 >= 3 * cell && gx < 5 && gy < 5;
+			int mx = gx < 3 ? gx : 4 - gx;
+			int on = inside && ((x >> (8 + gy * 3 + mx)) & 1);
+			uint8_t *o = dest + (py * s + px) * 4;
+			o[0] = on ? c[0] : 240; o[1] = on ? c[1] : 240; o[2] = on ? c[2] : 240; o[3] = 255;
+		}
+	}
+	return true;
 }
 
 /* ISteamMatchmaking lobbies + ISteamUtils call results (the server browser). */

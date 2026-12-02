@@ -44,6 +44,31 @@ function context.run(p, inputType, fn, ...)
 	return a, b, c
 end
 
+-- Run fn as this screen, all the way out of any swap: game.playerActor, input type and the swap guards (camera.lua:
+-- mouse visibility, blur, HUD) behave as for the screen's own player. A menu built inside a swap had its cursor
+-- swallowed by the setVisible guard (the weapons locker's loadout menu, Tim 2026-11-22).
+function context.asScreen(fn, ...)
+	if context.depth == 0 then
+		return fn(...)
+	end
+
+	local d, p, t, kb = context.depth, game.playerActor, inputService.inputType, inputService._isKeyboard
+
+	context.depth, game.playerActor = 0, context.outer
+	inputService.inputType = context.outerType
+	inputService._isKeyboard = context.outerType == inputService.INPUT_TYPES.KEYBOARD
+
+	local r = { pcall(fn, ...) }
+
+	context.depth, game.playerActor, inputService.inputType, inputService._isKeyboard = d, p, t, kb
+
+	if not r[1] then
+		error(r[2], 0)
+	end
+
+	return unpack(r, 2)
+end
+
 function context.inSwap()
 	return context.depth > 0
 end

@@ -1,24 +1,152 @@
 -- Co-op menu basics: the "Multiplayer" main-menu button, settings and host rules, the colour maths, and the
--- widgets and panel builder (COOP.menuUI) the windows are made of. The Multiplayer window itself is
--- coop/menu_mp.lua.
+-- widgets and panel builder (COOP.menuUI) the windows are made of. The windows are coop/menu_lobby.lua,
+-- coop/menu_find.lua, coop/menu_request.lua and coop/menu_mp.lua.
 
 local menu = {}
 COOP.menu = menu
--- Other mods (PVP) add lobby buttons only the host sees: { text, function }.
-menu.hostButtons = {}
 
 local G = COOP.native and COOP.native.G
 local mainMenu = G and G.mainMenu
 local session = COOP.net.session
 local T = COOP.T
 
+-- The multiplayer windows' text at 75% (Tim 2026-11-22: "quite large, make it 25% smaller to fit more on screen"): their
+-- builds and per-frame updates look every font up as the pixellari size nearest to 75% of the asked one (the fonts exist
+-- per size). Only the text: scaling the UI scale too shrank positions but not sizes (the gui scales those later).
+menu.SCALE = 0.75
+
+local FONT_SIZES = { 12, 14, 15, 16, 18, 19, 20, 22, 24, 26, 28, 30, 32, 34, 36, 40, 48, 72 }
+local smallerFont = {}
+
+local function smaller(name)
+	if type(name) ~= "string" then
+		return name
+	end
+
+	local hit = smallerFont[name]
+
+	if hit == nil then
+		local n = tonumber(name:match("^pixellari(%d+)$"))
+
+		hit = name
+
+		if n then
+			local want, best = n * menu.SCALE, nil
+
+			for _, s in ipairs(FONT_SIZES) do
+				if not best or math.abs(s - want) < math.abs(best - want) then
+					best = s
+				end
+			end
+
+			hit = "pixellari" .. best
+		end
+
+		smallerFont[name] = hit
+	end
+
+	return hit
+end
+
+function menu.scaled(fn, ...)
+	local sc, fonts = G and G.scaling, G and G.fonts
+
+	if menu.inScaled or not (sc and sc._uiScale and fonts and fonts.get) then
+		return fn(...)
+	end
+
+	local get = fonts.get
+
+	menu.inScaled, menu.fullFont = true, get
+	fonts.get = function(name, ...)
+		return get(smaller(name), ...)
+	end
+
+	local r = { pcall(fn, ...) }
+
+	fonts.get, menu.inScaled, menu.fullFont = get, nil, nil
+
+	if not r[1] then
+		error(r[2], 0)
+	end
+
+	return unpack(r, 2)
+end
+
+-- Screen pixels to move a label down so its smaller text sits centred where the full-size text did: the lobby's
+-- layout (rows, button heights) is still in the full-size units, and labels hang from their top edge.
+function menu.centreDy(name, font)
+	local full = menu.fullFont and type(name) == "string" and smaller(name) ~= name and menu.fullFont(name)
+	local ok, dy = pcall(function()
+		return (full:getHeight() - font:getHeight()) / 2
+	end)
+
+	return full and ok and math.floor(dy) or 0
+end
+
+function menu.scaledFn(fn)
+	return function(...)
+		return menu.scaled(fn, ...)
+	end
+end
+
+-- A registered window class's per-frame update with the same fonts (it relabels things in place).
+function menu.scaleThink(class)
+	local e = gui.elements and gui.elements[class]
+
+	if e and e.think and not e.coopScaled then
+		e.think, e.coopScaled = COOP.menu.scaledFn(e.think), true
+	end
+end
+
 gui.register("CoopMultiplayerButton", {
 	onClick = function(self, x, y, key)
 		if key == gui.mouseKeys.LEFT then
-			menu.open()
+			COOP.log.guard("multiplayer", COOP.lobbyUI.open)
+		end
+	end,
+	-- With a subtitle under it (coop/menu_mp.lua: "In lobby - Gunfight 2/8") the title moves up to make room.
+	updateTextPosition = function(self, ...)
+		local base = self.baseClass.updateTextPosition
+
+		if base then
+			base(self, ...)
+		end
+
+		-- Two centred lines, evenly spaced: the title in the button's font, the subtitle label under it.
+		local l = self.coopSubLabel
+
+		if self.coopSub and self.textY and self.fontObject and l and l:isValid() then
+			local th = self.fontObject:getHeight()
+			local lw, lh = l:getTextDimensions()
+			local gap = math.max(0, (self.h - th - lh) / 3)
+
+			self.textY = math.floor(gap + 0.5)
+			l:setPos(math.floor((self.w - lw) / 2), math.floor(2 * gap + th - 2 + 0.5))
 		end
 	end,
 }, "MainMenuButton")
+
+-- Host game / Join game: half-width main-menu buttons (same look as the game's) sharing the Multiplayer slot.
+gui.register("CoopMainMenuHalfButton", {
+	onClick = function(self, x, y, key)
+		if key == gui.mouseKeys.LEFT and self.coopAction then
+			COOP.log.guard("multiplayer", self.coopAction)
+		end
+	end,
+}, "MainMenuButton")
+
+-- The main menu entry itself (positionButtons places it): an invisible box holding either the Multiplayer button
+-- (in a session) or Host game + Join game (coop/menu_mp.lua swaps them). The pad's A on it clicks the visible one.
+gui.register("CoopMultiplayerSlot", {
+	onJoyClick = function(self, ...)
+		local b = self.coopMP and self.coopMP.isVisible and self.coopMP or self.coopHost
+
+		if b and b:isValid() then
+			b:onJoyClick(...)
+		end
+	end,
+}, "Panel")
 
 gui.register("CoopActionButton", {
 	onClick = function(self, x, y, key)
@@ -34,20 +162,56 @@ function menu.isOpen()
 end
 
 function menu.close()
-	if menu.frame then
-		menu.frame.coopBack = nil -- replaced, not closed by the player
+	local old = menu.detach()
+
+	if old and old.kill then
+		old:kill()
+	end
+end
+
+-- A rebuild (every lobby change, every option clicked) without the flicker: the old window stays up until the new
+-- one takes its place. detach() lets go of the open window without closing it; show(frame, old) puts the new one
+-- in the old one's slot of the game's window stack, at full opacity (setAlphaTarget(1) starts a window fully
+-- transparent and fades it in) and without the open sound. Killing first emptied the stack for a frame in a level:
+-- HUD back on, blur fading out, then off and in again.
+function menu.detach()
+	local old = menu.frame
+
+	if old then
+		old.coopBack = nil -- replaced, not closed by the player
 
 		-- The panels rebuild themselves on every lobby change: keep the lists where the player scrolled them.
-		for key, sp in pairs(menu.frame.coopScroll or {}) do
+		for key, sp in pairs(old.coopScroll or {}) do
 			COOP.menuUI.scrollAt[key] = sp:getScroll()
 		end
 	end
 
-	if menu.frame and menu.frame.kill then
-		menu.frame:kill()
+	menu.frame = nil
+
+	return old
+end
+
+function menu.show(frame, old)
+	local stack = frameController.allFrames
+	local live = old and old.isValid and old:isValid()
+
+	if live and stack and stack[#stack] == old and old.wasPushed then
+		stack[#stack] = frame
+		old.wasPushed = false -- its kill would pop the stack (gui.lua: a pushed frame pops on kill)
+		old:kill()
+		frame:setWasPushed(true)
+		frame:show()
+		game.setCurrentWindow(frame)
+		frame.alpha = frame.alphaTarget or 1
+	else
+		if live then
+			old:kill()
+		end
+
+		frameController:push(frame)
 	end
 
-	menu.frame = nil
+	menu.frame = frame
 end
 
 -- Settings: name, colour, max players. Saved as key=value lines in the save folder (%APPDATA%\intravenous2),
@@ -69,23 +233,89 @@ local function loadSettings()
 	s.maxPlayers = COOP.net.session.clampMax(s.maxPlayers)
 	s.ff = s.ff ~= "0"
 	s.outlines = s.outlines ~= "0"
+	s.pointers = s.pointers ~= "0"
+	s.autoFriends = s.autoFriends ~= "0" -- Steam friends join without approval (session.lua needsApproval)
 	s.lives = menu.livesOption(tonumber(s.lives))
 	COOP.settings = s
 end
 
 function menu.saveSettings()
 	local s = COOP.settings
-	local text = string.format("name=%s\ncolor=%s\nmaxPlayers=%d\nff=%d\noutlines=%d\nlives=%d\n", (s.name or ""):gsub("[\r\n=]", ""),
-		s.color or "", s.maxPlayers, s.ff and 1 or 0, s.outlines and 1 or 0, s.lives)
+	local text = string.format("name=%s\ncolor=%s\nmaxPlayers=%d\nff=%d\noutlines=%d\npointers=%d\nlives=%d\nautoFriends=%d\n", (s.name or ""):gsub("[\r\n=]", ""),
+		s.color or "", s.maxPlayers, s.ff and 1 or 0, s.outlines and 1 or 0, s.pointers ~= false and 1 or 0, s.lives,
+		s.autoFriends ~= false and 1 or 0)
 
 	COOP.log.guard("save settings", G.love.filesystem.write, menu.SETTINGS_FILE, text)
 end
 
-COOP.settings = { name = "", maxPlayers = COOP.net.session.clampMax(nil), ff = true, outlines = true, lives = -1 }
+COOP.settings = { name = "", maxPlayers = COOP.net.session.clampMax(nil), ff = true, outlines = true, pointers = true, lives = -1, autoFriends = true }
+
+-- The host's lobby choices (mode, map, and whatever the PVP mod adds: health, wins, modifiers) next to the settings
+-- above, so Play works right after a restart: coop_lobby.txt, one key=<type><value> per line (s text, n number,
+-- b 1/0). Saved on change while hosting or offline; volatile keys (session.volatileKey) never. The PVP mod keeps its
+-- own copy (pvp_options.txt) and publishes it when hosting: both are written from the same changes.
+menu.LOBBY_FILE = "coop_lobby.txt"
+menu.LOBBY_SAVE_EVERY = 1 -- s at least between writes (a dragged slider changes the lobby every frame)
+
+local function loadLobby()
+	local ok, text = pcall(G.love.filesystem.read, menu.LOBBY_FILE)
+	local t = {}
+
+	for k, ty, v in tostring(ok and text or ""):gmatch("([%w_]+)=([snb])([^\r\n]*)") do
+		if ty == "s" then
+			t[k] = v
+		elseif ty == "n" then
+			t[k] = tonumber(v)
+		else
+			t[k] = v == "1"
+		end
+	end
+
+	-- Also as the PVP mod's options: its own pvp_options.txt is read while mods load, when the save folder isn't
+	-- readable yet, so after a restart it started from its defaults.
+	if next(t) ~= nil and not session.role then
+		session.applyLobby(t, true)
+	end
+end
+
+function menu.saveLobby()
+	local lines = {}
+
+	for k, v in pairs(session.lobby) do
+		if not session.volatileKey(k) then
+			if type(v) == "string" then
+				lines[#lines + 1] = k .. "=s" .. (v:gsub("[\r\n]", " "))
+			elseif type(v) == "number" then
+				lines[#lines + 1] = k .. "=n" .. string.format("%.14g", v)
+			elseif type(v) == "boolean" then
+				lines[#lines + 1] = k .. "=b" .. (v and "1" or "0")
+			end
+		end
+	end
+
+	table.sort(lines)
+	COOP.log.guard("save lobby", G.love.filesystem.write, menu.LOBBY_FILE, table.concat(lines, "\n") .. "\n")
+end
+
+-- A joiner's lobby is the host's (never saved); an empty one is a joiner's that was just cleared.
+session.onLobby(function(lobby)
+	if session.role ~= "client" and not session.retry and next(session.lobby) ~= nil then
+		menu.lobbyDirty = true
+	end
+end)
+
+table.insert(COOP.frameFns, function()
+	local now = love.timer.getTime()
+
+	if menu.lobbyDirty and now - (menu.lobbySavedAt or -10) >= menu.LOBBY_SAVE_EVERY then
+		menu.lobbyDirty, menu.lobbySavedAt = false, now
+		menu.saveLobby()
+	end
+end)
 
 -- Host rules: friendly fire, player outlines, lives per player (coop/revive.lua). Hosting or offline, they are this
 -- player's settings; a joiner plays by the host's and can't change them.
---   rules (reliable, host -> joiners): { ff, ol, lives (-1 = infinite), max (player slots) }
+--   rules (reliable, host -> joiners): { ff, ol, ptr, lives (-1 = infinite), max (player slots) }
 menu.LIVES = { { "Infinite", -1 }, { "5", 5 }, { "3", 3 }, { "1", 1 }, { "Dead = dead", 0 } }
 
 function menu.livesOption(n)
@@ -98,19 +328,20 @@ function menu.livesOption(n)
 	return -1
 end
 
-COOP.rules = { ff = true, outlines = true, lives = nil } -- lives: nil = infinite
+COOP.rules = { ff = true, outlines = true, pointers = true, lives = nil } -- lives: nil = infinite
 
-local function setRules(ff, ol, lives)
+local function setRules(ff, ol, lives, ptr)
 	local r = COOP.rules
 
 	r.ff, r.outlines, r.lives = ff and true or false, ol and true or false, lives and lives >= 0 and lives or nil
+	r.pointers = ptr ~= false
 end
 
 local function sendRules()
 	local s = COOP.settings
 
 	if session.role == "host" then
-		session.send({ t = "rules", ff = s.ff, ol = s.outlines, lives = s.lives, max = session.maxPlayers }, true)
+		session.send({ t = "rules", ff = s.ff, ol = s.outlines, ptr = s.pointers, lives = s.lives, max = session.maxPlayers }, true)
 	end
 end
 
@@ -127,10 +358,10 @@ end
 
 session.on("rules", function(msg)
 	if session.role == "client" then
-		setRules(msg.ff, msg.ol, tonumber(msg.lives))
+		setRules(msg.ff, msg.ol, tonumber(msg.lives), msg.ptr)
 		session.maxPlayers = msg.max and session.clampMax(msg.max) or session.maxPlayers
-		COOP.log.info(string.format("host rules: friendly fire %s, outlines %s, lives %s", msg.ff and "on" or "off",
-			msg.ol and "on" or "off", tonumber(msg.lives) == -1 and "infinite" or tostring(msg.lives)))
+		COOP.log.info(string.format("host rules: friendly fire %s, outlines %s, indicator %s, lives %s", msg.ff and "on" or "off",
+			msg.ol and "on" or "off", msg.ptr ~= false and "on" or "off", tonumber(msg.lives) == -1 and "infinite" or tostring(msg.lives)))
 	end
 end)
 
@@ -145,7 +376,7 @@ table.insert(COOP.frameFns, function()
 	if session.role ~= "client" then
 		local s = COOP.settings
 
-		setRules(s.ff, s.outlines, s.lives)
+		setRules(s.ff, s.outlines, s.lives, s.pointers)
 
 		if menu.resendBleed then
 			menu.resendBleed = false
@@ -164,6 +395,7 @@ local function loadOnce()
 	end
 
 	COOP.log.guard("load settings", loadSettings)
+	COOP.log.guard("load lobby", loadLobby)
 end
 
 table.insert(COOP.frameFns, loadOnce)
@@ -346,17 +578,91 @@ menuUI.W = 480 -- panel width (unscaled)
 menuUI.COLORS = { GOLD = "#ffd34d", GREEN = "#7dff8a", RED = "#ff6b6b", GREY = "#9aa3a8", LINE = "#3a4448" }
 menuUI.rgb = rgb
 menuUI.scrollAt = {} -- ui.scroll key -> last scroll position
+
+-- A Steam profile picture (steam.avatar, looked up per draw: it arrives or changes in place, no rebuild), inside a
+-- 2-unit border in coopBorder (a player's colour) when set. Until it has loaded (or without Steam, or with enet) it
+-- draws the old look: coopFallback as a plain swatch, inset by coopInset units (nil: nothing).
+gui.register("CoopAvatar", {
+	draw = function(self, w, h)
+		local st = COOP.net.steam
+		local img = self.coopKey and st and st.avatar and st.avatar(self.coopKey)
+		local g = love.graphics
+
+		if not img then
+			if self.coopFallback then
+				local i = math.floor(_S(self.coopInset or 0) + 0.5)
+				local c = self.coopFallback
+
+				g.setColor(c.r, c.g, c.b, self.alpha)
+				g.rectangle("fill", i, i, w - 2 * i, h - 2 * i)
+			end
+
+			return
+		end
+
+		local b = 0
+
+		if self.coopBorder then
+			local c = self.coopBorder
+
+			b = math.max(1, math.floor(_S(2) + 0.5))
+			g.setColor(c.r, c.g, c.b, 255)
+			g.rectangle("fill", 0, 0, w, h)
+		end
+
+		local iw, ih = img:getDimensions()
+
+		g.setColor(255, 255, 255, 255)
+		g.draw(img, b, b, 0, (w - 2 * b) / iw, (h - 2 * b) / ih)
+	end,
+}, "Panel")
+
+-- key: a SteamID (decimal string or uint64) or nil. border: a colour table (rgb) or nil. fallback: a colour table
+-- for the swatch shown without a picture, inset units in.
+function menuUI.avatar(parent, x, y, size, key, border, fallback, inset)
+	local p = gui.create("CoopAvatar", parent)
+
+	p:setPos(_S(x), _S(y))
+	p:setSize(size, size)
+	p:setCanClick(false)
+	p:setCanHover(false)
+	p.coopKey, p.coopBorder, p.coopFallback, p.coopInset = key, border, fallback, inset
+
+	return p
+end
 menuUI.SCREEN_MARGIN = 20 -- units kept free above and below a window that would be taller than the screen
 menuUI.MIN_LIST = 70 -- a list shortened to fit the screen keeps at least two rows
 
 -- opts: { width, class (a Frame subclass) }.
+-- A small window over the Multiplayer window when that's open (drawn inside it, so the lobby stays behind; fill
+-- runs again on every lobby rebuild), else on its own. fill(ui) adds rows with the panel calls below; buttons that
+-- go back call menu.open(), which closes the pop-up too.
+function menuUI.overlay(title, width, fill, extra)
+	local lobbyUI = COOP.lobbyUI
+
+	if lobbyUI and lobbyUI.isOpen() and lobbyUI.showOverlay then
+		lobbyUI.showOverlay({ title = title, w = width or menuUI.W, fill = fill, extra = extra })
+
+		return
+	end
+
+	local ui = menuUI.panel(title, { width = width, class = "CoopMenuFrame" })
+
+	ui.frame.coopBack = true
+	fill(ui)
+	ui.finish()
+end
+
 function menuUI.panel(title, opts)
 	opts = opts or {}
-	menu.close()
+
+	-- opts.into: fill that element instead (a pop-up inside the lobby window, coop/menu_lobby.lua), no window.
+	local into = opts.into
+	local old = not into and menu.detach()
 
 	local W = opts.width or menuUI.W
-	local frame = gui.create(opts.class or "Frame")
-	local ui = { frame = frame, y = 35, W = W }
+	local frame = into or gui.create(opts.class or "Frame")
+	local ui = { frame = frame, y = into and 40 or 35, W = W, into = into ~= nil }
 	local lists = {} -- ui.scroll lists: { sp, top, h, key }
 
 	-- The d-pad scrolls the list under the mouse, else the first one with something to scroll (with two lists, the
@@ -386,11 +692,13 @@ function menuUI.panel(title, opts)
 		return target ~= nil
 	end
 
-	frame:setAnimated(false)
-	frame:setAlphaTarget(1)
-	frame:setFont("pixellari24")
-	frame:setTitle(T(title))
-	frame:addDepth(1000)
+	if not into then
+		frame:setAnimated(false)
+		frame:setAlphaTarget(1)
+		frame:setFont("pixellari24")
+		frame:setTitle(T(title))
+		frame:addDepth(1000)
+	end
 
 	function ui.label(text, x, hex, font)
 		local l = gui.create("Label", ui.parent or frame)
@@ -534,7 +842,7 @@ function menuUI.panel(title, opts)
 		frame.coopScroll[key] = sp
 		lists[#lists + 1] = { sp = sp, top = top, h = h, key = key }
 
-		if #lists == 1 then
+		if #lists == 1 and not into then
 			frame:wrapKeyPressMethod({
 				dpup = function()
 					return dpad(-1)
@@ -549,6 +857,10 @@ function menuUI.panel(title, opts)
 	end
 
 	function ui.finish()
+		if into then
+			return
+		end
+
 		-- Taller than the screen (720 units high at 16:9, whatever the resolution; a host lobby full of join
 		-- requests): the lists give up rows, tallest first, down to MIN_LIST, and what's under a list moves up.
 		local over = ui.y + 5 + menuUI.SCREEN_MARGIN * 2 - _US(love.graphics.getHeight())
@@ -584,21 +896,60 @@ function menuUI.panel(title, opts)
 
 		frame:setSize(W, ui.y + 5)
 		frame:center()
-		frameController:push(frame)
-		menu.frame = frame
+		menu.show(frame, old)
 	end
 
 	return ui
 end
 
+-- Outside a session: Host game + Join game; in one: the Multiplayer button (coop/menu_mp.lua keeps it current).
+function menu.setSplit(slot, split)
+	slot.coopSplit = split
+
+	for e, on in pairs({ [slot.coopHost] = split, [slot.coopJoin] = split, [slot.coopMP] = not split }) do
+		if not slot.isVisible then
+			e.wasVisible = on -- the menu is hidden behind a dialog: what its show() brings back (gui.show)
+		elseif on then
+			e:show()
+		else
+			e:hide()
+		end
+	end
+end
+
+menu.SPLIT_GAP = 8 -- units between Host game and Join game: room for the right one's red pip (MainMenuButton)
+
 local function createButton(self, cfg, parent)
-	local b = gui.create("CoopMultiplayerButton", parent)
+	local slot = gui.create("CoopMultiplayerSlot", parent)
+
+	slot.shouldDraw = false
+	slot:setSize(self.buttonWidth, self.buttonHeight)
+
+	local b = gui.create("CoopMultiplayerButton", slot)
 
 	b:setSize(self.buttonWidth, self.buttonHeight)
 	b:setFont("pixellari22")
 	b:setText(T("Multiplayer"))
-	b:addDepth(50)
-	table.insert(self.menuElements, { b, cfg[2] })
+
+	local half = math.floor((self.buttonWidth - menu.SPLIT_GAP) / 2)
+	local halves = {}
+
+	for i, h in ipairs({ { "Host game", function() COOP.lobbyUI.open() end }, { "Join game", function() COOP.findUI.open(function() end) end } }) do
+		local hb = gui.create("CoopMainMenuHalfButton", slot)
+
+		hb:setSize(half, self.buttonHeight)
+		hb:setPos(i == 1 and 0 or _S(self.buttonWidth - half), 0)
+		hb:setFont("pixellari22")
+		hb:setText(T(h[1]))
+		hb.coopAction = h[2] -- Join game's Back just closes (with no back function it would open the lobby: hosting)
+		halves[i] = hb
+	end
+
+	slot.coopMP, slot.coopHost, slot.coopJoin = b, halves[1], halves[2]
+	slot:addDepth(50)
+	menu.setSplit(slot, session.role == nil)
+
+	table.insert(self.menuElements, { slot, cfg[2] })
 end
 
 if mainMenu and mainMenu.menuCreators then

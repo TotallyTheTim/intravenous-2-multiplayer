@@ -1,5 +1,5 @@
 -- Public games over Steam lobbies (ISteamMatchmaking009). A public host keeps a public lobby tagged mod/ver as its
--- listing; the server browser (coop/menu_browser.lua) searches them worldwide. The lobby is only for finding each
+-- listing; Find game (coop/menu_find.lua) searches them worldwide. The lobby is only for finding each
 -- other: play still runs over our own P2P to the host (transport.lua), which takes lobby members in alongside friends.
 -- Lua gets no Steam callbacks, so the async calls (create, search, join) are polled every frame through
 -- ISteamUtils009 IsAPICallCompleted/GetAPICallResult; the game's own pump (steam.RunCallbacks) keeps them moving.
@@ -119,6 +119,54 @@ local function poll()
 	end
 end
 
+-- Workshop votes (ISteamUGC, STEAMUGC_INTERFACE_VERSION010: the version the game exe asks for, so it matches this
+-- old steam_api64's flat vtable). The rating prompt (coop/menu_lobby.lua) asks for the user's own vote on our items.
+local CB_SET_VOTE, CB_GET_VOTE = 3408, 3409 -- SetUserItemVoteResult_t, GetUserItemVoteResult_t
+local ugc
+
+if lobby.available then
+	pcall(ffi.cdef, [[
+		typedef struct { uint64_t id; int32_t result; bool up; bool down; bool skipped; } coop_ItemVote;
+		typedef struct { uint64_t id; int32_t result; bool up; } coop_ItemVoteSet;
+		void* SteamAPI_ISteamClient_GetISteamUGC(void*, int32_t, int32_t, const char*);
+		uint64_t SteamAPI_ISteamUGC_GetUserItemVote(void*, uint64_t);
+		uint64_t SteamAPI_ISteamUGC_SetUserItemVote(void*, uint64_t, bool);
+	]])
+	pcall(function()
+		local u = S.SteamAPI_ISteamClient_GetISteamUGC(S.SteamClient(), S.SteamAPI_GetHSteamUser(), S.SteamAPI_GetHSteamPipe(),
+			"STEAMUGC_INTERFACE_VERSION010")
+
+		assert(u ~= nil and S.SteamAPI_ISteamUGC_SetUserItemVote)
+		ugc = u
+	end)
+end
+
+-- fn("up" | "down" | "none") with the user's vote on Workshop item id (a string), or fn(nil) when Steam can't say.
+function lobby.myVote(id, fn)
+	if not ugc then
+		fn(nil)
+
+		return
+	end
+
+	await(S.SteamAPI_ISteamUGC_GetUserItemVote(ugc, ffi.new("uint64_t", tonumber(id))), "coop_ItemVote", CB_GET_VOTE, function(r)
+		fn(r and r.result == RESULT_OK and (r.up and "up" or r.down and "down" or "none") or nil)
+	end)
+end
+
+-- Thumbs up from inside the game. fn(true) when Steam took it.
+function lobby.voteUp(id, fn)
+	if not ugc then
+		fn(false)
+
+		return
+	end
+
+	await(S.SteamAPI_ISteamUGC_SetUserItemVote(ugc, ffi.new("uint64_t", tonumber(id)), true), "coop_ItemVoteSet", CB_SET_VOTE, function(r)
+		fn(r ~= nil and r.result == RESULT_OK)
+	end)
+end
+
 local function setData(k, v)
 	v = tostring(v)
 
@@ -146,6 +194,14 @@ function lobby.levelName()
 	local ok, name = pcall(w.getMapName, w)
 
 	return ok and type(name) == "string" and name or "?"
+end
+
+-- What the listing says about the session's lobby (session.lobbySummary): mode and map labels (English, the
+-- browser translates them), open, and ap = "0" when strangers from the list get in without approval.
+function lobby.advert()
+	local s = COOP.net.session.lobbySummary()
+
+	return { mode = s.modeLabel or "", map = s.mapLabel or "", open = s.open and "1" or "0", ap = s.open and "0" or "1" }
 end
 
 -- Host: open (or keep) the public listing. data: extra lobby data (name, ap = "1"/"0" approval, ...).
@@ -197,7 +253,9 @@ function lobby.host(maxPlayers, data)
 		setData("name", steam.myName())
 		setData("cc", str(S.SteamAPI_ISteamUtils_GetIPCountry(utils)))
 		setData("max", max)
-		setData("ap", "1") -- approval on unless the host's data says otherwise
+		for k, v in pairs(lobby.advert()) do
+			setData(k, v)
+		end
 
 		for k, v in pairs(lobby.want) do
 			setData(k, v)
@@ -257,11 +315,15 @@ local function readGame(id)
 		cc = get("cc", 2):upper(),
 		approval = get("ap") ~= "0",
 		ver = get("ver"),
+		mode = get("mode", 40),
+		map = get("map", 40),
+		open = get("open") == "1",
 	}
 end
 
--- Search: cb(list) with games of this mod version, own lobby left out; cb(nil, reason) on failure. A newer search
--- replaces an older one's callback.
+-- Search: cb(list) with every co-op game, own lobby left out; cb(nil, reason) on failure. Games of another mod
+-- version are in it with otherVersion = true (the browser shows them greyed, without Join), this version's first.
+-- A newer search replaces an older one's callback.
 function lobby.list(cb)
 	if not lobby.available then
 		cb(nil, "Steam unavailable")
@@ -273,7 +335,6 @@ function lobby.list(cb)
 
 	lobby.listToken = token
 	S.SteamAPI_ISteamMatchmaking_AddRequestLobbyListStringFilter(mm, "mod", lobby.TAG, COMPARE_EQUAL)
-	S.SteamAPI_ISteamMatchmaking_AddRequestLobbyListStringFilter(mm, "ver", COOP.VERSION, COMPARE_EQUAL)
 	S.SteamAPI_ISteamMatchmaking_AddRequestLobbyListDistanceFilter(mm, DISTANCE_WORLDWIDE)
 	S.SteamAPI_ISteamMatchmaking_AddRequestLobbyListResultCountFilter(mm, lobby.MAX_RESULTS)
 	await(S.SteamAPI_ISteamMatchmaking_RequestLobbyList(mm), "coop_LobbyMatchList", CB_LOBBY_MATCH_LIST, function(r)
@@ -292,13 +353,18 @@ function lobby.list(cb)
 		for i = 0, math.min(r.count, lobby.MAX_RESULTS) - 1 do
 			local g = readGame(S.SteamAPI_ISteamMatchmaking_GetLobbyByIndex(mm, i))
 
-			-- Re-checked here too: the version gate must hold even if Steam's filter didn't.
-			if g.hostKey and g.hostKey ~= myKey and g.ver == COOP.VERSION then
+			-- The handshake refuses another version: listed so players see why they can't join, never joinable.
+			if g.hostKey and g.hostKey ~= myKey then
+				g.otherVersion = g.ver ~= COOP.VERSION
 				list[#list + 1] = g
 			end
 		end
 
 		table.sort(list, function(a, b)
+			if a.otherVersion ~= b.otherVersion then
+				return b.otherVersion
+			end
+
 			if (a.n < a.max) ~= (b.n < b.max) then
 				return a.n < a.max
 			end
@@ -401,6 +467,7 @@ local function sync()
 		end
 
 		lobby.update({ n = n, max = session.maxPlayers, level = lobby.levelName() })
+		lobby.update(lobby.advert())
 	elseif lobby.id then
 		local owner = S.SteamAPI_ISteamMatchmaking_GetLobbyOwner(mm, lobby.id)
 

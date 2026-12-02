@@ -9,9 +9,7 @@ local CHIP = 0.15 -- fraction kept when the victim's recent position says the sh
 local BODY = 22 -- half a player's width (a player is 38 wide); the rewind check uses this radius
 local LEAD_MAX = 0.6 -- seconds of position history the hit check may look back over
 local HIT_SLACK = 48 -- how far the victim may have been from where the shooter saw them (puppet smoothing)
-local MAP_ROWS = 10 -- map list rows shown at once; more scroll
-local MAPS_MAX_W = 900 -- the map list window's widest (unscaled; a 16:9 screen is 1280)
-local SPAWNS = 8 -- editor objects player_spawn_1 .. player_spawn_8 (more players than spots share them, pvp.assign)
+local SPAWNS = 32 -- editor objects player_spawn_1 .. player_spawn_32 (PVP_TILES makes 4 per player, cap 8) (more players than spots share them, pvp.assign)
 local SHARE_OFFSET = 64 -- a second player on a spot stands this far off it
 local BOARD_ROWS = 8 -- round board rows; more players fold into "+N more"
 local STRIP_FOR = 12 -- seconds after a (re)load in which loose items are removed (later drops stay)
@@ -43,7 +41,7 @@ do
 	g = g and g.G
 
 	for id in pairs(g and g.weapons and g.weapons.registeredByID or {}) do
-		BASE_GUN[id] = true
+		BASE_GUN[id] = id ~= "rogue" or nil -- Roguelike's own gun: a hot reload finds it registered
 	end
 
 	for id in pairs(g and g.weapons and g.weapons.registeredModsByID or {}) do
@@ -51,9 +49,10 @@ do
 	end
 end
 local NEXT_ROUND = 10 -- seconds from a round's end to the next round
+local CONTINUE_WINS, CHOICE_NEXT = 3, 3 -- Continue: wins added; seconds from the host's choice to the next round
 -- Seconds the host waits after a round is decided before scoring it. A joiner's own death reaches the host a round
 -- trip after the shot, so a trade looked like a win for whoever's death arrived second. Another death inside it: draw.
-local DRAW_WINDOW = 0.3
+local DRAW_WINDOW = 0.5 -- a trade inside this long is a draw (0.3 -> 0.5, Tim 2026-11-21: draws a bit more often)
 -- Removed when a round starts: anything to pick up (money, guns, mags, ammo, armor, healing, keys, intel).
 -- Throwables (bottles, bricks) stay.
 local ITEMS = {
@@ -95,6 +94,17 @@ local RU = {
 	["Round over"] = "Раунд окончен",
 	["%s    dealt %d    taken %d    wins %d    $%d"] = "%s    нанесено %d    получено %d    побед %d    $%d",
 	["%s WINS THE MATCH!"] = "%s ПОБЕЖДАЕТ В МАТЧЕ!",
+	["Continue: first to %d"] = "Продолжить: до %d побед",
+	["Restart"] = "Заново",
+	["Rematch"] = "Реванш",
+	["Next map"] = "Другая карта",
+	["Waiting for the host's choice"] = "Ждём выбора хоста",
+	["Player"] = "Игрок",
+	["Rounds"] = "Раунды",
+	["Kills"] = "Убийства",
+	["Deaths"] = "Смерти",
+	["Accuracy"] = "Точность",
+	["Waiting for the host: continue or restart"] = "Ждём хоста: продолжить или заново",
 	["%s wins the round"] = "%s побеждает в раунде",
 	["Draw"] = "Ничья",
 	["Next round in %d"] = "Следующий раунд через %d",
@@ -128,18 +138,40 @@ local RU = {
 	["Flag in %d"] = "Флаг через %d",
 	["%s is taking the flag"] = "%s захватывает флаг",
 	["Earn cash, buy better gear each round."] = "Зарабатывай и покупай снаряжение каждый раунд.",
-	["Stay inside the zone. First to 5 wins."] = "Оставайся в зоне. Нужно 5 побед.",
+	["Stay inside the zone. First to %d wins."] = "Оставайся в зоне. Нужно побед: %d.",
 	["Same random kit for everyone, new every 2 rounds."] = "Один случайный набор у всех, новый каждые 2 раунда.",
-	["Last one standing or hold the flag. First to 5 wins."] = "Выживи последним или удержи флаг. Нужно 5 побед.",
+	["Last one standing or hold the flag. First to %d wins."] = "Выживи последним или удержи флаг. Нужно побед: %d.",
 	["Gunfight"] = "Перестрелка",
 	["GUNFIGHT"] = "ПЕРЕСТРЕЛКА",
 	["Gun Game"] = "Гонка вооружений",
 	["GUN GAME"] = "ГОНКА ВООРУЖЕНИЙ",
-	["Every kill gives you the next gun. 19 guns, then the knife."] = "Каждое убийство даёт следующее оружие. 19 стволов, потом нож.",
+	["Every kill gives you the next gun. 19 guns, the knife, then the VP9."] = "Каждое убийство даёт следующее оружие. 19 стволов, нож, потом VP9.",
 	["Respawns on. A knife or melee death sets you back one gun."] = "Возрождение включено. Смерть от ножа или в ближнем бою — на оружие назад.",
 	["Respawning in %d"] = "Возрождение через %d",
 	["SHOWDOWN"] = "СХВАТКА",
 	["SELECTED"] = "ВЫБРАНО",
+	["Player outlines: on"] = "Контуры игроков: вкл",
+	["Player outlines: off"] = "Контуры игроков: выкл",
+	["%d teams"] = "команд: %d",
+	["no team damage"] = "без урона по своим",
+	["Blue team"] = "Синие",
+	["Orange team"] = "Оранжевые",
+	["Green team"] = "Зелёные",
+	["Purple team"] = "Фиолетовые",
+	["Map: %s"] = "Карта: %s",
+	["Random"] = "Случайная",
+	["Random map"] = "Случайная карта",
+	["No map everyone has"] = "Нет карты, которая есть у всех",
+	["Normal health"] = "Обычное здоровье",
+	["Double health"] = "Двойное здоровье",
+	["Triple health"] = "Тройное здоровье",
+	["1.5x health"] = "Здоровье x1,5",
+	["2.5x health"] = "Здоровье x2,5",
+	["first to %d"] = "побед для матча: %d",
+	["Back to lobby"] = "В лобби",
+	["fog of war"] = "туман войны",
+	["ricochet party"] = "рикошеты",
+	["player outlines"] = "контуры игроков",
 	["%s    dealt %d    taken %d    wins %d"] = "%s    нанесено %d    получено %d    побед %d",
 	["Wins %d/%d"] = "Победы %d/%d",
 	["NEW LOADOUT"] = "НОВОЕ СНАРЯЖЕНИЕ",
@@ -156,6 +188,165 @@ local RU = {
 	["Melee"] = "Ближний бой",
 	["Fire"] = "Огонь",
 	["Zone"] = "Зона",
+	["Knockback"] = "Отбрасывание",
+	["Kickback"] = "Отдача",
+	["Your bullets knock players back twice as far."] = "Твои пули отбрасывают игроков вдвое дальше.",
+	["Roguelike"] = "Рогалик",
+	["ROGUELIKE"] = "РОГАЛИК",
+	["Everyone has the Rogue. Pick a card each game,"] = "У всех «Роуг». Выбирай карту в начале игры",
+	["and after every round you don't win. First to %d wins."] = "и после каждого раунда без победы. Нужно побед: %d.",
+	["PICK A CARD"] = "ВЫБЕРИ КАРТУ",
+	["New game: everyone starts with one card"] = "Новая игра: каждый берёт по карте",
+	["You lost the round: take one card"] = "Раунд проигран: возьми карту",
+	["Your cards: %s"] = "Твои карты: %s",
+	["No cards yet"] = "Карт пока нет",
+	["Click a card (or press 1, 2, 3, 4)"] = "Нажми на карту (или 1, 2, 3, 4)",
+	["Click a card (or press 1, 2, 3, 4, 5)"] = "Нажми на карту (или 1, 2, 3, 4, 5)",
+	["OWNED x%d"] = "ЕСТЬ x%d",
+	["PICKED"] = "ВЫБРАНО",
+	["Hover a card to see what it does"] = "Наведи на карту, чтобы узнать эффект",
+	["Stacked x%d"] = "Сложено x%d",
+	["BODY"] = "ТЕЛО",
+	["Full Auto"] = "Автоогонь",
+	["The Rogue gets a full-auto mode (fire mode key). +65% fire rate, +5 in the mag, 62% damage, 50% less accurate."] = "У «Роуга» появляется автоматический режим (клавиша режима огня). +65% скорострельности, +5 в магазине, 62% урона, точность на 50% ниже.",
+	["Heavy Rounds"] = "Тяжёлые патроны",
+	["+40% damage, -30% fire rate, -20% bullet speed."] = "+40% урона, -30% скорострельности, -20% скорости пули.",
+	["Light Rounds"] = "Лёгкие патроны",
+	["-25% damage, +40% bullet speed, +25% fire rate."] = "-25% урона, +40% скорости пули, +25% скорострельности.",
+	["Last Stand"] = "Последний рубеж",
+	["Below 30% health you take 50% less damage."] = "Ниже 30% здоровья получаешь на 50% меньше урона.",
+	["NO SCOPE"] = "БЕЗ ПРИЦЕЛА",
+	["Regeneration"] = "Регенерация",
+	["Regen 1% of your max health a second (at most 3 health) when standing still and not taking damage for 1 second."] = "Восстанавливает 1% макс. здоровья в секунду (не больше 3), если стоишь на месте и 1 секунду не получал урона.",
+	["Last Breath"] = "Последний вздох",
+	["Thief Hands"] = "Ловкие руки",
+	["Right click blocks."] = "Правая кнопка мыши: блок.",
+	["Bullets you block go into your mag, and can overfill it. +0.25 s block cooldown."] = "Отбитые пули идут в магазин и могут его переполнить. +0,25 с к перезарядке блока.",
+	["Blocking launches you forward. Ramming someone hits them for up to 30 by your speed. Ends in a second block. +0.25 s block cooldown."] = "Блок бросает тебя вперёд. Таран наносит до 30 урона в зависимости от скорости. В конце рывка второй блок. +0,25 с к перезарядке блока.",
+	["Blocking teleports you 3 m forward, through walls. -30% block cooldown, +25% health."] = "Блок телепортирует тебя на 3 м вперёд, сквозь стены. -30% к перезарядке блока, +25% здоровья.",
+	["Blocking pulls everyone near you in and slows them, then your other block cards play. +50% health, +0.25 s block cooldown."] = "Блок притягивает всех рядом и замедляет их, затем срабатывают остальные карты блока. +50% здоровья, +0,25 с к перезарядке блока.",
+	["Blocking blasts everyone near you away and slows them. Slamming into a wall hurts. +50% health, +0.25 s block cooldown."] = "Блок отбрасывает всех рядом и замедляет их. Удар о стену ранит. +50% здоровья, +0,25 с к перезарядке блока.",
+	["Frost Slam"] = "Ледяной удар",
+	["Blocking slows everyone near you 50%, fading over 4 s. +30% health, +0.25 s block cooldown."] = "Блок замедляет всех рядом на 50%, спадает за 4 с. +30% здоровья, +0,25 с к перезарядке блока.",
+	["Every block triggers another block 0.2 s later. +30% health, +0.25 s block cooldown."] = "Каждый блок вызывает ещё один через 0,2 с. +30% здоровья, +0,25 с к перезарядке блока.",
+	["Leech"] = "Пиявка",
+	["Blocking a bullet heals you 30% of its damage. +30% health, +0.25 s block cooldown."] = "Отбитая пуля лечит 30% её урона. +30% здоровья, +0,25 с к перезарядке блока.",
+	["Empower"] = "Усиление",
+	["Blocking makes the fastest bullet of your next shot do +50% damage and fly 50% faster. Where it first hits, your block cards go off. +0.25 s block cooldown."] = "Блок усиливает самую быструю пулю следующего выстрела: +50% урона и на 50% быстрее. Там, где она впервые попадёт, срабатывают карты блока. +0,25 с к перезарядке блока.",
+	["Cold Bullets"] = "Ледяные пули",
+	["Hits slow the target 0.5% per point of the bullet's damage (25% a plain bullet), adding up to 90% at most. Fades over 4 s. Reloading takes 0.25 s longer."] = "Попадания замедляют цель на 0,5% за единицу урона пули (25% у обычной), в сумме максимум до 90%. Спадает за 4 с. Перезарядка дольше на 0,25 с.",
+	["Lunge"] = "Выпад",
+	["Blink Strike"] = "Рывок-телепорт",
+	["Implode"] = "Имплозия",
+	["Explode"] = "Взрыв",
+	["Echo"] = "Эхо",
+	["Photosynthesis"] = "Фотосинтез",
+	["In the light, heal up to 4% of your max health a second (at most 12 health) after 2 s without damage. Nothing in the dark."] = "На свету лечит до 4% макс. здоровья в секунду (не больше 12) после 2 с без урона. В темноте ничего.",
+	["DRILL"] = "БУР",
+	["Bullets slowly drill through walls. No ricochets."] = "Пули медленно пробивают стены. Без рикошетов.",
+	["Bullets slowly drill through walls about 1.5 walls thick (each card adds as much). They know before going in: the sparks die down just before one breaks out, too thick and it stops inside. No ricochets. Quickshot drills faster and deeper."] = "Пули медленно пробивают стены толщиной около 1,5 стены (каждая карта добавляет столько же). Ещё до входа ясно: искры стихают прямо перед тем, как пуля выйдет; слишком толстая стена — пуля застрянет внутри. Без рикошетов. Быстрый выстрел сверлит быстрее и глубже.",
+	["When you die, stay alive for 2 more seconds."] = "После смертельного удара живёшь ещё 2 секунды.",
+	["Glitched Body"] = "Глючное тело",
+	["Glitched Gun"] = "Глючный ствол",
+	["Glitched Block"] = "Глючный блок",
+	["Every round: 3 random rolls of health, speed and size (size no longer follows health), mostly good. Glitchy: your controls misbehave now and then."] = "Каждый раунд: 3 случайных броска здоровья, скорости и размера (размер больше не зависит от здоровья), в основном удачных. Глючит: управление иногда сбоит.",
+	["Every round: 3 random rolls of mag size, fire rate, bullet speed, damage and reload time, mostly good. Glitchy: your controls misbehave now and then."] = "Каждый раунд: 3 случайных броска магазина, скорострельности, скорости пули, урона и времени перезарядки, в основном удачных. Глючит: управление иногда сбоит.",
+	["Every round: random rolls of block window, block cooldown and a chance to block twice, mostly good. Glitchy: your controls misbehave now and then."] = "Каждый раунд: случайные броски окна блока, перезарядки блока и шанса на двойной блок, в основном удачных. Глючит: управление иногда сбоит.",
+	["Like: %s"] = "Например: %s",
+	["This round: %s"] = "В этом раунде: %s",
+	["%d%% glitchy."] = "Глючность %d%%.",
+	["health"] = "здоровья",
+	["speed"] = "скорости",
+	["size"] = "размера",
+	["in the mag"] = "в магазине",
+	["fire rate"] = "скорострельности",
+	["bullet speed"] = "скорости пули",
+	["damage"] = "урона",
+	["reload time"] = "времени перезарядки",
+	["block window"] = "окна блока",
+	["block cooldown"] = "перезарядки блока",
+	["chance to block twice"] = "шанс двойного блока",
+	["RARE"] = "РЕДКАЯ",
+	["LEGENDARY"] = "ЛЕГЕНДАРНАЯ",
+	["%d-round burst"] = "Очередь по %d",
+	["Swift"] = "Шустрый",
+	["Move 20% faster."] = "Двигаешься на 20% быстрее.",
+	["Homing"] = "Самонаведение",
+	["Bullets curve toward anyone in a 30 degree cone ahead of them, you too. Bullets 50% slower."] = "Пули доворачивают к любому в конусе 30 градусов перед ними, и к тебе тоже. Пули на 50% медленнее.",
+	["Smart Bounce"] = "Умный рикошет",
+	["+1 ricochet. A bounce waits 0.4 s, then flies at the visible enemy nearest its path."] = "+1 рикошет. Отскок ждёт 0,4 с и летит в видимого врага ближе всего к пути.",
+	["Shotgun"] = "Дробовик",
+	["75% more bullets per shot (rounded up), 40% less damage each. Much less accurate."] = "На 75% больше пуль за выстрел (с округлением вверх), у каждой на 40% меньше урона. Гораздо менее точно.",
+	["Barrage"] = "Шквал",
+	["4x the bullets per shot, 72% less damage each. Less accurate."] = "В 4 раза больше пуль за выстрел, у каждой на 72% меньше урона. Менее точно.",
+	["Burst"] = "Очередь",
+	["Adds a burst mode: +2 rounds per burst, +1 in the mag. Bursts fire twice as fast."] = "Добавляет режим очереди: +2 патрона в очереди, +1 в магазине. Очередь стреляет вдвое быстрее.",
+	["Marksman"] = "Стрелок",
+	["Half the fire rate. Three times as accurate."] = "Вдвое ниже скорострельность. Втрое выше точность.",
+	["Precision"] = "Точность",
+	["50% more accurate. +15% bullet speed."] = "Точность +50%. +15% скорости пули.",
+	["Three times less accurate. Twice the damage."] = "Втрое меньше точность. Вдвое больше урона.",
+	["+35% health. Reloading takes 25% longer."] = "+35% здоровья. Перезарядка на 25% дольше.",
+	["GUN"] = "ОРУЖИЕ",
+	["FIGHT"] = "БОЙ",
+	["CARDS"] = "КАРТЫ",
+	["Huge"] = "Громила",
+	["+120% health, reloading takes 25% longer. You grow with it, and 10% more on top. Too big for a doorway: you squeeze through, slower the tighter it is (10-70% speed)."] = "+120% здоровья, перезарядка на 25% дольше. Ты растёшь вместе с ним, и ещё на 10% сверху. Если не влезаешь в проём, протискиваешься: чем теснее, тем медленнее (10-70% скорости).",
+	["Tactical Reload"] = "Тактическая перезарядка",
+	["Take 60% less damage while reloading."] = "На 60% меньше урона во время перезарядки.",
+	["Press R?"] = "Жми R?",
+	["+5 bullets per magazine."] = "+5 патронов в магазине.",
+	["Phoenix"] = "Феникс",
+	["-50% health. Once per round you revive where you died, with a free block that also resets its cooldown."] = "-50% здоровья. Раз за раунд возрождаешься там, где умер, с бесплатным блоком, который также сбрасывает его перезарядку.",
+	["Quickshot"] = "Быстрый выстрел",
+	["+80% bullet speed."] = "+80% скорости пули.",
+	["Ricochet"] = "Рикошет",
+	["+3 ricochets. Bullets always bounce off walls, 30% slower and 25% less damage per bounce."] = "+3 рикошета. Пули всегда отскакивают от стен, каждый отскок на 30% медленнее и на 25% слабее.",
+	["Sneaky"] = "Скрытный",
+	["While prone you are see-through."] = "Лёжа ты полупрозрачен.",
+	["Glass Cannon"] = "Стеклянная пушка",
+	["+60% damage, -40% health."] = "+60% урона, -40% здоровья.",
+	["Fast Hands"] = "Быстрые руки",
+	["Reload 50% faster."] = "Перезарядка на 50% быстрее.",
+	["Lifesteal"] = "Вампиризм",
+	["Heal 30% of the damage you deal."] = "Лечит 30% нанесённого урона.",
+	["Defender"] = "Защитник",
+	["Get Over Here"] = "Иди сюда",
+	["Your bullets pull players toward you instead of pushing them, +50% knockback. A second card flips it back to a push, +50% again."] = "Твои пули притягивают игроков к тебе, а не отталкивают, +50% к отбрасыванию. Вторая карта снова делает толчок, ещё +50%.",
+	["Lights Out"] = "Отключка",
+	["Going prone turns off 80% of the lights one by one, spreading out from you, until you stand up or die. Dying or Fake Corpse turns off 5 nearby lights for good."] = "Когда ложишься, 80% ламп гаснут одна за другой, начиная рядом с тобой, пока не встанешь или не умрёшь. Смерть или ложный труп гасят 5 ближайших ламп до конца раунда.",
+	["Body Swap"] = "Обмен телами",
+	["The first shot of every mag swaps you with whoever it hits, and still does its damage. Every bullet of that shot swaps. Miss and that's your swap gone."] = "Первый выстрел каждого магазина меняет тебя местами с тем, в кого попал, и всё равно наносит урон. Меняет каждая пуля этого выстрела. Промах: обмен потерян.",
+	["Top Loader"] = "Поштучная зарядка",
+	["Reload one bullet at a time, each one (mag size / 2) times faster than a full reload. Shooting stops it."] = "Заряжаешь по одной пуле, каждую в (размер магазина / 2) раз быстрее полной перезарядки. Выстрел прерывает.",
+	["Zone Magnet"] = "Магнит зоны",
+	["While the zone closes it drifts slowly toward you. Everyone with this card pulls on it."] = "Пока зона сжимается, она медленно смещается к тебе. Тянет каждый, у кого есть эта карта.",
+	["Fake Corpse"] = "Ложный труп",
+	["Dropping below 50% health leaves a corpse of you, jumps you away from it and drops you prone, nearly invisible and immune for 0.5 s. You fade back in over 5 s, or at once by standing up. Your health bar reads empty to others for 2 s. Once a round per card. Extra cards: +0.25 s immune, 30 units farther."] = "При падении ниже 50% здоровья оставляет твой труп, отбрасывает тебя от него и кладёт на землю: почти невидим и неуязвим 0,5 с. Проявляешься за 5 с или сразу, если встанешь. Для других твоя полоска здоровья пуста 2 с. Раз за раунд на карту. Доп. карты: +0,25 с неуязвимости, на 30 единиц дальше.",
+	["Dolphin Dive"] = "Рыбка",
+	["IV 3 Prone"] = "IV 3: лёжа",
+	["Shoot while lying prone, once you're fully down (not while getting down or up). While prone: half the accuracy, half the fire rate, reloads take twice as long."] = "Стреляй лёжа, когда уже полностью лёг (не пока ложишься или встаёшь). Лёжа: вдвое ниже точность, вдвое ниже скорострельность, перезарядка вдвое дольше.",
+	["Going prone while sprinting dives you forward as far as a Lunge, without hitting anyone."] = "Если лечь на бегу, нырнёшь вперёд на расстояние выпада, никого не задевая.",
+	["Spray and Pray"] = "Пали и молись",
+	["Adds a full-auto mode. Twice the bullets, half the damage each, 50% more fire rate, 30% less accurate, 30% slower bullets."] = "Добавляет автоматический режим. Вдвое больше пуль, вдвое меньше урона каждой, +50% скорострельности, точность на 30% ниже, пули на 30% медленнее.",
+	["Mole"] = "Крот",
+	["While prone, push into a wall to crawl into it. Go anywhere up to 4 walls from open floor, out into whatever is on the other side (outlined while prone). A bit faster than crawling, you can't stand up inside. Each extra card doubles the speed."] = "Лёжа упрись в стену, чтобы заползти в неё. Ползи куда угодно не дальше 4 стен от открытого пола и выходи с другой стороны (контур виден лёжа). Чуть быстрее обычного ползания, встать внутри нельзя. Каждая новая карта удваивает скорость.",
+	["Titan"] = "Титан",
+	["+300% health. You lose 1% of your max health a second (at most 3 health)."] = "+300% здоровья. Теряешь 1% макс. здоровья в секунду (не больше 3).",
+	["Bomb"] = "Бомба",
+	["Block Reload"] = "Блок-перезарядка",
+	["Blocking reloads your gun at once. +0.25 s block cooldown."] = "Блок мгновенно перезаряжает оружие. +0,25 с к перезарядке блока.",
+	["Healing Field"] = "Лечебное поле",
+	["Blocking leaves a field that heals anyone in it 50% of their max health (at most 150) after 10 s, enemies too. +30% health, +0.25 s block cooldown."] = "Блок оставляет поле, которое через 10 с лечит всех внутри на 50% макс. здоровья (не больше 150), включая врагов. +30% здоровья, +0,25 с к перезарядке блока.",
+	["Radar Shot"] = "Радарный выстрел",
+	["0.2 s after a block, a free shot at the closest enemy you can see within 6 m. With Burst cards a whole free burst at 70% damage, in any mode. +30% health, +0.25 s block cooldown."] = "Через 0,2 с после блока бесплатный выстрел по ближайшему видимому врагу в пределах 6 м. С картами очереди целая бесплатная очередь с 70% урона в любом режиме. +30% здоровья, +0,25 с к перезарядке блока.",
+	["Timed Detonation"] = "Детонация",
+	["Bullets leave a bomb on every wall they hit (a drill: going in) and where they end. Its damage and range follow the bullet's damage, you get hurt too. -40% damage, reloading takes 0.25 s longer."] = "Пули оставляют бомбу на каждой задетой стене (бур: при входе) и там, где падают. Её урон и радиус зависят от урона пули, задевает и тебя. -40% урона, перезарядка дольше на 0,25 с.",
+	["Grow"] = "Рост",
+	["Bullets deal more damage and get bigger the farther they fly (x1.25 at 5 m, x1.55 at 10 m, x2.4 at 20 m). Reloading takes 0.25 s longer."] = "Чем дальше летит пуля, тем больше она и её урон (x1,25 на 5 м, x1,55 на 10 м, x2,4 на 20 м). Перезарядка дольше на 0,25 с.",
+	["Brawler"] = "Драчун",
+	["3x health for 3 s after taking damage. Extra cards: +1.5x and +1.5 s."] = "x3 здоровья на 3 с после получения урона. Доп. карты: +1,5x и +1,5 с.",
+	["-30% block cooldown. +30% health."] = "-30% к перезарядке блока. +30% здоровья.",
 }
 
 local function isRussian()
@@ -488,11 +679,17 @@ end
 -- Every hit this round that cost health, as the victim's screen applied it (pdmg): the damage report.
 pvp.hits = {}
 
-function pvp.addHit(by, vic, amt, w)
+-- full: the hit's whole damage, past what the bar had left (overkill), for the damage number.
+function pvp.addHit(by, vic, amt, w, full)
 	amt = tonumber(amt)
 
 	if vic and amt and amt > 0 and #pvp.hits < 2000 then
 		pvp.hits[#pvp.hits + 1] = { by = by, vic = vic, amt = amt, w = w }
+	end
+
+	-- Once per hit on every screen (the victim's own, the rest through pdmg): the mode's hook (Roguelike's Lifesteal).
+	if vic and amt and amt > 0 and pvp.modeDef().onHit then
+		pvp.modeDef().onHit(by, vic, amt, w, tonumber(full))
 	end
 end
 
@@ -559,7 +756,7 @@ function pvp.weaponOf(attacker, src, kind)
 	return weaponId(type(attacker) == "table" and attacker.weapon) or (type(b) == "table" and weaponId(b.weapon)) or nil
 end
 
-local PSEUDO_WEAPON = { melee = "Melee", fire = "Fire", zone = "Zone" }
+local PSEUDO_WEAPON = { melee = "Melee", fire = "Fire", zone = "Zone", knockback = "Knockback", bomb = "Bomb" }
 
 function pvp.weaponName(w)
 	if PSEUDO_WEAPON[w] then
@@ -870,8 +1067,9 @@ function pvp.captureSpots()
 	return spots
 end
 
--- Standing room at (x, y) with a clear line from `base` (the spot a second player shares): true/false, nil without a
--- physics world (menu, self-test).
+-- Standing room at (x, y) with a clear line from `base` (the spot a second player shares) and a way out:
+-- true/false, nil without a physics world (menu, self-test). A failed check counts as not free: an unchecked point
+-- put teammates outside the map.
 function pvp.spotFree(x, y, base)
 	local c = coop()
 	local ph = c and c.players[1] and c.players[1].physics
@@ -881,15 +1079,16 @@ function pvp.spotFree(x, y, base)
 	end
 
 	local ok, r = pcall(function()
-		return roomAt(ph, x, y) and not rayBlocked(ph, base.x, base.y, x, y)
+		return roomAt(ph, x, y) and not rayBlocked(ph, base.x, base.y, x, y) and pvp.canLeave(ph, x, y)
 	end)
 
-	return ok and r or nil
+	return ok and r and true or false
 end
 
 -- A second player's point at `base`: SHARE_OFFSET off it (then 2x, 3x) round 8 angles seeded by `round`, the first
 -- with room to stand and a line from the spot (free), out of sight of the points other spots' players got (sees);
--- else the first free one; else the plain offset (the old behaviour: a wall or an enemy in view).
+-- else the first free one; else the nearest free spot of the round's pool; else the spot itself. Never an unchecked
+-- offset: that put teammates outside some maps.
 local function shareSpot(base, round, others, free, sees)
 	local best
 
@@ -918,12 +1117,30 @@ local function shareSpot(base, round, others, free, sees)
 		end
 	end
 
-	return best or { x = base.x + math.cos(round * 2.4) * SHARE_OFFSET, y = base.y + math.sin(round * 2.4) * SHARE_OFFSET }
+	if best then
+		return best
+	end
+
+	local near, nearD
+
+	for _, q in ipairs(pvp.pool or {}) do
+		local d = (q.x - base.x) ^ 2 + (q.y - base.y) ^ 2
+
+		if d > 1 and d < 600 ^ 2 and (not nearD or d < nearD) and free(q.x, q.y, base) ~= false then
+			near, nearD = q, d
+		end
+	end
+
+	return near and { x = near.x, y = near.y } or { x = base.x, y = base.y }
 end
 
 -- Host only. One list sent to everyone, so each machine puts the same player on the same spot.
 -- free / sees: pvp.spotFree and "no wall between" unless given (the self-test below).
 function pvp.assign(spots, ids, free, sees)
+	if not free and pvp.match and (pvp.tn or 0) >= 2 then
+		return pvp.assignTeams(spots, ids)
+	end
+
 	local ordered = spots.ordered and #spots <= 4
 
 	free = free or pvp.spotFree
@@ -1041,6 +1258,67 @@ function pvp.assign(spots, ids, free, sees)
 	return asg
 end
 
+-- Teams: one spot per team, drawn like a player's (team t plays "player" -t), and teammates round it the way players
+-- sharing a spot stand, out of the other teams' sight where the map allows. free / sees: as pvp.assign (self-test).
+function pvp.assignTeams(spots, ids, teamOf, free, sees)
+	teamOf = teamOf or pvp.teamOf
+	free = free or pvp.spotFree
+	sees = sees or function(a, b)
+		local ok, blocked = pcall(pvp.wallBetween, a.x, a.y, b.x, b.y)
+
+		return not ok or not blocked
+	end
+
+	local byTeam, keys = {}, {}
+
+	for _, n in ipairs(ids) do
+		local t = teamOf(n) or 1
+
+		if not byTeam[t] then
+			byTeam[t] = {}
+			keys[#keys + 1] = -t
+		end
+
+		table.insert(byTeam[t], n)
+	end
+
+	table.sort(keys)
+
+	local bases = pvp.assign(spots, keys, free, sees)
+	local asg = {}
+
+	for _, b in ipairs(bases) do
+		local enemies, mine = {}, {}
+
+		for _, o in ipairs(bases) do
+			if o ~= b then
+				enemies[#enemies + 1] = o
+			end
+		end
+
+		for i, n in ipairs(byTeam[-b.n] or {}) do
+			local s = b
+
+			if i > 1 then
+				s = shareSpot(b, i - 2, enemies, function(x, y, base)
+					for _, m in ipairs(mine) do
+						if (m.x - x) ^ 2 + (m.y - y) ^ 2 < (SHARE_OFFSET * 0.75) ^ 2 then
+							return false
+						end
+					end
+
+					return free(x, y, base)
+				end, sees)
+			end
+
+			mine[#mine + 1] = s
+			asg[#asg + 1] = { n = n, x = s.x, y = s.y }
+		end
+	end
+
+	return asg
+end
+
 -- Two editor spots, two players: the second round swaps them.
 do
 	local spots = { { x = 100, y = 100 }, { x = 1000, y = 100 }, ordered = true }
@@ -1095,6 +1373,36 @@ do
 	end
 
 	assert(#row == 3 and off == 1)
+
+	-- Teams: 6 players on 2 teams, 4 spots. Each team on its own spot, teammates near it and apart from each other.
+	local tspots = { { x = 100, y = 100 }, { x = 3000, y = 100 }, { x = 100, y = 3000 }, { x = 3000, y = 3000 }, ordered = true }
+	local teamOf = function(n)
+		return (n - 1) % 2 + 1
+	end
+	local tasg = pvp.assignTeams(tspots, { 1, 2, 3, 4, 5, 6 }, teamOf, function()
+		return true
+	end, function()
+		return false
+	end)
+	local at = {}
+
+	assert(#tasg == 6)
+
+	for _, s in ipairs(tasg) do
+		at[s.n] = s
+	end
+
+	for a = 1, 6 do
+		for b = a + 1, 6 do
+			local d = math.sqrt((at[a].x - at[b].x) ^ 2 + (at[a].y - at[b].y) ^ 2)
+
+			if teamOf(a) == teamOf(b) then
+				assert(d > 1 and d <= 3 * SHARE_OFFSET * 2 + 1, d)
+			else
+				assert(d > 1000, d)
+			end
+		end
+	end
 
 	pvp.lastSpawn = nil
 end
@@ -1204,10 +1512,14 @@ function pvp.pushRules()
 		pvp.saved = { outlines = s.outlines, lives = s.lives, ff = s.ff }
 	end
 
-	s.outlines, s.lives, s.ff = false, 0, true
+	-- Outlines show players through walls, so a match has them off unless the host turned them on (pvp.pol, the
+	-- host's "Player outlines" option when the match started; joiners get it with prst/pspawn).
+	local ol = pvp.pol and true or false
+
+	s.outlines, s.lives, s.ff = ol, 0, true
 
 	if c.net.session.isHost() then
-		c.net.session.send({ t = "rules", ff = true, ol = false, lives = 0, max = c.net.session.maxPlayers }, true)
+		c.net.session.send({ t = "rules", ff = true, ol = ol, ptr = s.pointers, lives = 0, max = c.net.session.maxPlayers }, true)
 	end
 end
 
@@ -1229,23 +1541,29 @@ function pvp.restoreRules()
 			t = "rules",
 			ff = s.ff,
 			ol = s.outlines,
+			ptr = c.settings.pointers,
 			lives = s.lives,
 			max = c.net.session.maxPlayers,
 		}, true)
 	end
 end
 
--- Maps made for PVP (ID or menu name starts with PVP_, any case) go first; the rest keep their order.
+-- A map made for PVP: ID or menu name starts with PVP_, any case.
+function pvp.isPvpMap(id)
+	local d = G.maps and G.maps:getData(id)
+	local ok, name = pcall(function()
+		return d and d:getMenuName()
+	end)
+
+	return id:lower():find("^pvp_") ~= nil or (ok and type(name) == "string" and name:lower():find("^pvp_") ~= nil)
+end
+
+-- PVP maps go first; the rest keep their order.
 local function pvpFirst(list)
 	local first, rest = {}, {}
 
 	for _, id in ipairs(list) do
-		local d = G.maps and G.maps:getData(id)
-		local ok, name = pcall(function()
-			return d and d:getMenuName()
-		end)
-		local tagged = id:lower():find("^pvp_") or (ok and type(name) == "string" and name:lower():find("^pvp_"))
-		local t = tagged and first or rest
+		local t = pvp.isPvpMap(id) and first or rest
 
 		t[#t + 1] = id
 	end
@@ -1375,7 +1693,8 @@ function pvp.customMaps()
 		local id = name:match("^(.+)%.gdsmap$")
 		local d = id and M and M:getData(id)
 
-		if id and not (d and not d.modLevel) then
+		-- *_SHEET: a tile sheet for a map that builds itself (PVP Tiles 2), edited in the map editor, not a map to play.
+		if id and not id:find("_SHEET$") and not (d and not d.modLevel) then
 			add(id, "maps/" .. name)
 		end
 	end
@@ -1416,7 +1735,37 @@ end
 function pvp.dialog(title, actions)
 	local c = coop()
 
-	c.menu.close()
+	-- Over the Multiplayer window when it's open (co-op 0.5.73+): the lobby stays behind the message.
+	if c.menuUI and c.menuUI.overlay and c.lobbyUI and c.lobbyUI.isOpen() then
+		c.menuUI.overlay(title, 340, function(ui)
+			for _, a in ipairs(actions) do
+				if not a[1] then
+					ui.row(12)
+				elseif type(a[1]) == "table" then
+					local list = {}
+
+					for _, r in ipairs(a[1]) do
+						list[#list + 1] = { T(r[1]), r[2] }
+					end
+
+					ui.buttonRow(list)
+				elseif a[2] then
+					ui.button(T(a[1]), 10, ui.W - 20, a[2])
+					ui.row()
+				else
+					ui.paragraph(T(a[1]))
+				end
+			end
+		end)
+
+		return
+	end
+
+	local old = c.menu.detach and c.menu.detach()
+
+	if not c.menu.detach then
+		c.menu.close()
+	end
 
 	local width = 320
 	local okF, font = pcall(fonts.get, "pixellari22")
@@ -1481,12 +1830,17 @@ function pvp.dialog(title, actions)
 
 	frame:setSize(width, h)
 	frame:center()
-	frameController:push(frame)
-	c.menu.frame = frame
+
+	if c.menu.show then
+		c.menu.show(frame, old) -- in the old window's place: no fade-in, no flicker (coop/menu.lua)
+	else
+		frameController:push(frame)
+		c.menu.frame = frame
+	end
 end
 
 -- Joiners without PVP (or another version) used to play plain co-op on the same map while the host played PVP.
--- Joiners answer "pask" with their version; the map list asks when it opens.
+-- Joiners answer "pask" with their version; the lobby asks when it opens.
 function pvp.missing()
 	local c = coop()
 	local session = c.net.session
@@ -1530,6 +1884,10 @@ function pvp.start(id)
 		if custom and not shared then
 			missing = { "Not everyone has this map" }
 		end
+
+		if pvp.isDlcMap(id) and not pvp.dlcShared() then
+			missing = { "Not everyone has the Intravenous DLC" }
+		end
 	end
 
 	if #missing > 0 then
@@ -1568,10 +1926,23 @@ function pvp.start(id)
 	pvp.fog = pvp.opts.fog
 	pvp.ric = pvp.opts.ric
 	pvp.hp = pvp.opts.hp
+	pvp.pol = pvp.opts.pol
 	pvp.mode = pvp.opts.mode
+	pvp.wins = pvp.opts.wins
+	pvp.tn, pvp.td = pvp.snapTeams(pvp.opts.teams), pvp.opts.tdmg ~= false
+	-- What this match was started with: the lobby's "next match" note (pvp.nextDiffers) and pvp.rematch.
+	pvp.startOpts = {}
+
+	for k, v in pairs(pvp.opts) do
+		pvp.startOpts[k] = v
+	end
+
+	pvp.lastPlayed = { map = id, opts = pvp.startOpts }
+	pvp.statReset()
 	pvp.gfRound = 1
 	pvp.kit = pvp.modes[pvp.mode].rollKit and pvp.modes[pvp.mode].rollKit() or nil
-	c.net.session.send({ t = "prst", fog = pvp.fog, ric = pvp.ric, hp = pvp.hp, mode = pvp.mode, kit = pvp.kit }, true)
+	c.net.session.send({ t = "prst", fog = pvp.fog, ric = pvp.ric, hp = pvp.hp, pol = pvp.pol, mode = pvp.mode, kit = pvp.kit, wins = pvp.wins,
+		tn = pvp.tn, td = pvp.td }, true)
 	pvp.pushRules()
 
 	local ls = G.loadingScreen
@@ -1649,10 +2020,63 @@ function pvp.onMap()
 	pvp.released = nil
 end
 
+-- Host, a match ending: what it was and how it went, into the lobby as plain English fields (each screen formats
+-- "Last: Gunfight on PVP Tiles - Mara won 5-3" in its own language, coop/menu_lobby.lua). Wins are this match's:
+-- pvp.start wipes the purse. lastWin "" = nobody ahead (a tie, or no round won).
+function pvp.publishLast()
+	local c = coop()
+	local session = c and c.net.session
+
+	if not (pvp.match and session and session.setLobby and session.isHost()) then
+		return
+	end
+
+	-- Nothing played (a load that failed, a match left before its first round or kill): the older result stays.
+	if #(pvp.statRounds or {}) == 0 and not pvp.statAny then
+		return
+	end
+
+	local md = pvp.modes[pvp.mode or ""]
+	local map = pvp.asgMap or mapId()
+	local best, a, b = nil, 0, 0
+
+	pcall(pvp.sendResult, md, map)
+
+	for _, n in ipairs(rosterIds()) do
+		local w = tonumber(pvp.entry(n).wins) or 0
+
+		if w > a then
+			best, a, b = n, w, a
+		elseif w > b then
+			b = w
+		end
+	end
+
+	session.setLobby({
+		lastMode = md and md.label or tostring(pvp.mode),
+		lastMap = map and pvp.mapName(map) or "",
+		lastWin = best and a > b and (pvp.teamOf(best) and pvp.TEAMS[pvp.teamOf(best)].name or session.playerName(best)) or "",
+		lastA = a,
+		lastB = b,
+		lastDone = pvp.champion ~= nil,
+		lastScore = not (md and md.respawns), -- Gun Game is one kill, not rounds: no score
+		resultId = (tonumber(session.lobby and session.lobby.resultId) or 0) + 1, -- pvp.lastResult changed: UIs refresh
+	})
+end
+
 function pvp.endMatch()
+	local md = pvp.modes[pvp.mode or ""]
+
+	pcall(pvp.publishLast)
+
+	if md and md.endMatch then
+		md.endMatch()
+	end
+
 	-- The next load (campaign) drops the fog again; see initBaseSystems in install().
-	pvp.fog, pvp.ric, pvp.hp = nil, nil, nil
+	pvp.fog, pvp.ric, pvp.hp, pvp.pol, pvp.wins, pvp.tn, pvp.td = nil, nil, nil, nil, nil, nil, nil
 	pvp.mode, pvp.kit, pvp.kitSig, pvp.kitShown = nil, nil, nil, nil
+	pvp.backToLobbyAfterRound, pvp.lobbyAt, pvp.startOpts, pvp.resultAt, pvp.boardResult = false, nil, nil, nil, nil
 
 	if not (pvp.match or pvp.asg or pvp.arm) then
 		pvp.unguardLoadDraw()
@@ -1664,15 +2088,473 @@ function pvp.endMatch()
 	pvp.clearBlockers()
 	pvp.feed = {}
 	pvp.phase, pvp.zone, pvp.countUntil, pvp.nextAt, pvp.waiting, pvp.roundWin = nil, nil, nil, nil, nil, nil
+	pvp.winsBonus, pvp.matchChoice, pvp.matchRects = nil, nil, nil
 	pvp.flag, pvp.flagHold, pvp.flagPool = nil, nil, nil
 	pvp.stripUntil, pvp.placeUntil, pvp.loadoutOpened = nil, nil, nil
 	pvp.unguardLoadDraw()
 	pvp.restoreRules()
+
+	for _, p in ipairs(coop() and coop().players.api.all() or {}) do
+		if p.pvpNoCone then
+			p.pvpNoCone = nil
+			coop().log.guard("pvp cone on", p.handleViewConeState, p)
+		end
+	end
 	local c = coop()
 
 	if c then
 		c.log.info("pvp: match over")
 	end
+end
+
+-- Match stats for the match-over scoreboard (pvp.lastResult). Who counts what:
+--   rounds: the host, as it scores them (pvp.endRound). Kills and deaths: the victim's screen decides a kill (pdmg),
+--   so the host counts it where every screen hears it (pvp.addKill); no killer (zone, own grenade) = a death only.
+--   Shots and hits: the shooter's own screen (a hit = a shot of this player's that hurt another player, once per shot
+--   however many pellets land), joiners send theirs to the host as deltas ("pstat", at most once a second and at
+--   every round end). Accuracy = hits / shots. Only the host's table is complete.
+function pvp.statReset()
+	pvp.stats, pvp.statRounds, pvp.statAny = {}, {}, nil
+	pvp.statPend, pvp.statHitKeys, pvp.statSentAt, pvp.statCount = { s = 0, h = 0 }, {}, 0, 0
+end
+
+pvp.statReset()
+
+function pvp.statOf(n)
+	n = tonumber(n)
+
+	if not n or n <= 0 then
+		return nil
+	end
+
+	local e = pvp.stats[n]
+
+	if not e then
+		local c = coop()
+		local s = c and c.net.session
+
+		e = { rounds = 0, kills = 0, deaths = 0, shots = 0, hits = 0, name = s and s.playerName and s.playerName(n) or ("P" .. n) }
+		pvp.stats[n] = e
+	end
+
+	return e
+end
+
+-- This screen's own shot (s) or hit (h): straight into the table on the host, queued for "pstat" on a joiner.
+function pvp.statOwn(field)
+	local c = coop()
+
+	if not (c and pvp.match) then
+		return
+	end
+
+	if c.net.session.isHost() then
+		local e = pvp.statOf(c.net.session.myId())
+
+		if e then
+			e[field == "s" and "shots" or "hits"] = e[field == "s" and "shots" or "hits"] + 1
+		end
+	else
+		pvp.statPend[field] = pvp.statPend[field] + 1
+	end
+end
+
+-- A bullet of this player's hurt another player (co-op's "hit" going out): one hit per shot. Pellets of one shot
+-- share the weapon's shot number (Rogue bullets: their shot seed).
+function pvp.statOwnHit(b)
+	local key = b.rlSeed or (b.shotNumber and tostring(b.weapon) .. ":" .. tostring(b.shotNumber)) or b
+
+	if pvp.statHitKeys[key] then
+		return
+	end
+
+	-- ponytail: cleared wholesale; a shot whose pellets straddle the clear can count twice (one in 500 shots).
+	if pvp.statCount and pvp.statCount > 500 then
+		pvp.statHitKeys, pvp.statCount = {}, 0
+	end
+
+	pvp.statHitKeys[key], pvp.statCount = true, (pvp.statCount or 0) + 1
+	pvp.statOwn("h")
+end
+
+-- Joiner: queued shots and hits to the host. force: a round just ended (the match may end with it).
+function pvp.statFlush(force)
+	local c = coop()
+	local p = pvp.statPend
+
+	if not (c and pvp.match and not c.net.session.isHost()) or (p.s == 0 and p.h == 0) then
+		return
+	end
+
+	if not force and now() - pvp.statSentAt < 1 then
+		return
+	end
+
+	c.net.session.send({ t = "pstat", s = p.s, h = p.h }, true)
+	pvp.statPend, pvp.statSentAt = { s = 0, h = 0 }, now()
+end
+
+function pvp.statKill(by, vic)
+	local c = coop()
+
+	if not (c and pvp.match and c.net.session.isHost()) then
+		return
+	end
+
+	by, vic = tonumber(by), tonumber(vic)
+	pvp.statAny = true
+
+	local v = pvp.statOf(vic)
+
+	if v then
+		v.deaths = v.deaths + 1
+	end
+
+	local k = by ~= vic and pvp.statOf(by)
+
+	if k then
+		k.kills = k.kills + 1
+	end
+end
+
+-- Host, a round scored (0 = draw).
+function pvp.statRound(win)
+	win = tonumber(win) or 0
+
+	if #pvp.statRounds < 64 then
+		pvp.statRounds[#pvp.statRounds + 1] = win
+	end
+
+	local e = pvp.statOf(win)
+
+	if e then
+		e.rounds = e.rounds + 1
+	end
+end
+
+-- The result as this machine shows it: labels in its own language, the map's own name where it has the map.
+function pvp.localResult(r)
+	local out = {}
+
+	for k, v in pairs(r) do
+		out[k] = v
+	end
+
+	out.modeLabel = T(tostring(r.modeLabel or ""))
+	out.mapLabel = type(r.map) == "string" and pvp.hasMap(r.map) and pvp.mapLabel(r.map, {}, true) or T(tostring(r.mapLabel or ""))
+
+	return out
+end
+
+-- Host, the match is over (pvp.publishLast): pvp.lastResult on every machine ("pres"). English labels on the wire.
+function pvp.sendResult(md, map)
+	local c = coop()
+	local session = c.net.session
+	local seen, players = {}, {}
+
+	for _, n in ipairs(rosterIds()) do
+		pvp.statOf(n)
+	end
+
+	for n, e in pairs(pvp.stats) do
+		if not seen[n] then
+			seen[n] = true
+
+			local name = session.roster and session.roster[n] and session.playerName(n) or e.name
+
+			players[#players + 1] = { n = n, name = name, rounds = e.rounds, kills = e.kills, deaths = e.deaths,
+				acc = e.shots > 0 and math.min(100, math.floor(e.hits / e.shots * 100 + 0.5)) or 0 }
+		end
+	end
+
+	table.sort(players, function(a, b)
+		if a.rounds ~= b.rounds then
+			return a.rounds > b.rounds
+		elseif a.kills ~= b.kills then
+			return a.kills > b.kills
+		elseif a.deaths ~= b.deaths then
+			return a.deaths < b.deaths
+		end
+
+		return a.n < b.n
+	end)
+
+	local top, second = players[1], players[2]
+	local a, b = top and top.rounds or 0, second and second.rounds or 0
+	-- The champion when someone took the match; else whoever is ahead on rounds (none on a tie).
+	local winner = tonumber(pvp.champion) or (top and a > b and top.n) or 0
+	local wname = ""
+
+	for _, p in ipairs(players) do
+		if p.n == winner then
+			wname = p.name
+		end
+	end
+
+	local r = {
+		mode = pvp.mode,
+		modeLabel = md and md.label or tostring(pvp.mode),
+		map = map,
+		mapLabel = map and pvp.mapLabel(map, {}, true) or "",
+		winner = winner,
+		winnerName = wname,
+		score = string.format("%d-%d", a, b),
+		done = pvp.champion ~= nil,
+		players = players,
+		rounds = pvp.statRounds,
+	}
+
+	session.send({ t = "pres", r = r }, true)
+	pvp.lastResult = pvp.localResult(r)
+	pvp.boardResult = pvp.matchChoice and pvp.lastResult or nil -- the match-end scoreboard (pvp.drawResult)
+end
+
+-- In-level pause lobby: the running match, or nil.
+function pvp.liveInfo()
+	local c = coop()
+
+	if not (c and pvp.match and pvp.mode) then
+		return nil
+	end
+
+	local session = c.net.session
+	local md = pvp.modes[pvp.mode]
+	local map = pvp.asgMap or mapId()
+	local ids = rosterIds()
+	local scores = {}
+
+	for _, n in ipairs(ids) do
+		scores[#scores + 1] = { n = n, name = session.playerName(n), wins = tonumber(pvp.entry(n).wins) or 0 }
+	end
+
+	table.sort(scores, function(a, b)
+		if a.wins ~= b.wins then
+			return a.wins > b.wins
+		end
+
+		return a.n < b.n
+	end)
+
+	return {
+		mode = pvp.mode,
+		modeLabel = T(md and md.label or pvp.mode),
+		map = map,
+		mapLabel = map and pvp.mapLabel(map, {}, true) or "",
+		round = ids[1] and tonumber(pvp.entry(ids[1]).round) or 1,
+		winsNeeded = pvp.winsNeeded(),
+		scores = scores,
+	}
+end
+
+-- In a match: would the next one differ from it ("Changes queue up..." note)? The host compares its options with what
+-- the match started with; a joiner compares the host's lobby with the match it is playing (a lobby map of "random"
+-- doesn't count: the joiner can't tell whether this map was a random pick). Options never touch the running match:
+-- pvp.start copies them into pvp.mode/fog/ric/hp/pol/wins, which the match reads (and prst/pspawn on joiners).
+function pvp.nextDiffers()
+	local c = coop()
+
+	if not (c and pvp.match) then
+		return false
+	end
+
+	if c.net.session.isHost() then
+		for k, v in pairs(pvp.opts) do
+			if pvp.startOpts and pvp.startOpts[k] ~= v then
+				return true
+			end
+		end
+
+		local lb = c.net.session.lobby or {}
+
+		return lb.mode ~= nil and lb.mode ~= pvp.mode -- the campaign picked in the lobby
+	end
+
+	local lb = c.net.session.lobby or {}
+
+	return (lb.mode ~= nil and lb.mode ~= pvp.mode)
+		or (lb.hp ~= nil and pvp.snapHp(lb.hp) ~= (pvp.hp or 1))
+		or (lb.wins ~= nil and pvp.snapWins(lb.wins) ~= (pvp.wins or WINS))
+		or (lb.fog ~= nil and (lb.fog == true) ~= (pvp.fog == true))
+		or (lb.ric ~= nil and (lb.ric == true) ~= (pvp.ric == true))
+		or (lb.pol ~= nil and (lb.pol == true) ~= (pvp.pol == true))
+		or (type(lb.map) == "string" and lb.map ~= "random" and lb.map ~= pvp.asgMap)
+end
+
+-- Host: end the match now. Co-op's quitToMainMenu takes everyone back to the main menu (lobby open); on the way
+-- RETURNING_TO_MAIN_MENU runs pvp.endMatch, which publishes the result so far.
+function pvp.endMatchNow()
+	local c = coop()
+
+	if not (c and c.net.session.isHost() and (pvp.match or pvp.arm)) then
+		return false
+	end
+
+	c.log.info("pvp: host ended the match")
+	pvp.lobbyAt = nil
+
+	local ok, err = pcall(G.game.quitToMainMenu)
+
+	if not ok then
+		c.log.info("pvp: end match failed: " .. tostring(err))
+	end
+
+	return ok
+end
+
+-- Host: when the current round ends, show its winner for a moment, then end the match (pvp.endRound, pvp.tick).
+pvp.backToLobbyAfterRound = false
+pvp.LOBBY_AFTER = 4 -- seconds the round winner shows before everyone goes to the lobby
+
+function pvp.setBackToLobbyAfterRound(on)
+	local c = coop()
+
+	if not (c and c.net.session.isHost() and pvp.match) then
+		return false
+	end
+
+	pvp.backToLobbyAfterRound = on and true or false
+
+	return true
+end
+
+-- Host, in the lobby: the last match's options again (saved and published, as if picked), then keep (map) or a new
+-- random map different from the last when there is another.
+function pvp.restoreLast()
+	local last = pvp.lastPlayed
+
+	if last and last.opts then
+		for k, v in pairs(last.opts) do
+			pvp.opts[k] = v
+		end
+	elseif pvp.lastResult and pvp.modes[pvp.lastResult.mode or ""] then
+		-- Made host after that match: only the result came here.
+		pvp.opts.mode = pvp.lastResult.mode
+	else
+		return nil
+	end
+
+	pvp.saveOptions()
+	pvp.publishLobby(true)
+
+	return last and last.map or pvp.lastResult and pvp.lastResult.map
+end
+
+-- Host. Rematch: the same map and rules again. In a match (its match-end choice): the Restart there, a new game on this
+-- map without a load. In the lobby: the last match's options back (saved, published) and its map, the one it really
+-- was also when it was "random".
+function pvp.rematch()
+	local c = coop()
+
+	if not (c and c.net.session.isHost()) then
+		return false
+	end
+
+	if pvp.match then
+		if not pvp.matchChoice then
+			return false
+		end
+
+		pvp.matchChoose("restart")
+
+		return true
+	end
+
+	local map = pvp.restoreLast()
+
+	if type(map) == "string" and pvp.hasMap(map) then
+		pvp.start(map)
+	else
+		pvp.play()
+	end
+
+	return true
+end
+
+-- Host: a random map (another than the last when there is one), the same rules. In a match: this match's rules for
+-- that one start (the host's queued lobby changes stay queued), this match ends first ("pend": the joiners too).
+-- In the lobby: the last match's rules back, the lobby's map choice left as it was.
+function pvp.rematchRandomMap()
+	local c = coop()
+
+	if not (c and c.net.session.isHost()) or (pvp.match and not pvp.matchChoice) then
+		return false
+	end
+
+	local inMatch = pvp.match
+	local last = inMatch and (pvp.asgMap or mapId()) or nil
+	local keep
+
+	if inMatch then
+		keep = {}
+
+		for k, v in pairs(pvp.opts) do
+			keep[k] = v
+		end
+
+		for k, v in pairs(pvp.startOpts or {}) do
+			pvp.opts[k] = v
+		end
+	else
+		local was = pvp.opts.map
+
+		last = pvp.restoreLast()
+		pvp.opts.map = was
+		pvp.saveOptions()
+		pvp.publishLobby(true)
+	end
+
+	local id = pvp.pickRandomMap()
+
+	for _ = 1, 6 do
+		if id ~= last then
+			break
+		end
+
+		id = pvp.pickRandomMap()
+	end
+
+	-- A version mismatch would stop pvp.start after this match had ended: check before.
+	local missing = id and pvp.missing() or { "No map everyone has" }
+
+	if #missing > 0 then
+		local rows = { { "Can't start:" } }
+
+		for _, line in ipairs(missing) do
+			rows[#rows + 1] = { line }
+		end
+
+		for k, v in pairs(keep or {}) do
+			pvp.opts[k] = v
+		end
+
+		pvp.dialog("PVP", rows)
+
+		return false
+	end
+
+	if inMatch then
+		pvp.endMatch() -- publishes this match's result
+		pvp.statReset()
+		c.net.session.send({ t = "pend" }, true)
+	end
+
+	local ok, err = pcall(pvp.start, id)
+
+	-- pvp.start copied this match's rules; the lobby's own choices come back.
+	for k, v in pairs(keep or {}) do
+		pvp.opts[k] = v
+	end
+
+	if not ok then
+		error(err, 0)
+	end
+
+	return true
+end
+
+-- Host: the match-end choice's Back to lobby (also any time in a match): everyone to the main menu, lobby open.
+function pvp.backToLobby()
+	return pvp.endMatchNow()
 end
 
 -- Co-op's alive() is "not dead". A player can sit at 0 health in the walking state when the
@@ -1719,12 +2601,20 @@ local function nameOf(n)
 	return row and row.name or ("P" .. tostring(n))
 end
 
+-- Who won: player n's team with teams on, else the player.
+function pvp.sideName(n)
+	local t = pvp.teamOf(n)
+
+	return t and pvp.teamName(t) or nameOf(n)
+end
+
 -- Kill feed, top right: "Killer  WEAPON  Victim" in roster colours, newest at the bottom, FEED_FOR seconds each.
 pvp.feed, pvp.FEED_FOR, pvp.FEED_MAX = {}, 6, 5
 
 -- w: weapon id (pvp.weaponOf), named on this screen in its own language; wn: a name an older PVP sent instead.
 function pvp.addKill(by, vic, w, wn)
 	table.insert(pvp.feed, { by = by, vic = vic, w = w, wn = wn, t = now() })
+	pvp.statKill(by, vic)
 
 	if pvp.modeDef().onKill then
 		pvp.modeDef().onKill(by, vic, w)
@@ -1805,10 +2695,123 @@ function pvp.drawFeed()
 	end
 end
 
+-- The match-end scoreboard (pvp.lastResult as it came in): rank, player in their colour, rounds, kills, deaths,
+-- accuracy, then the rounds strip (one square per round in its winner's colour, grey for a draw). Centre stack,
+-- under the "WINS THE MATCH" line; the host's buttons go under it (pvp.boardBottom).
+function pvp.drawResult(r)
+	local L = layoutOf()
+
+	if not (L and type(r.players) == "table") then
+		return
+	end
+
+	local k = L.small()
+	local _, _, zoneW = L.rect("centre")
+	local head = { "#", T("Player"), T("Rounds"), T("Kills"), T("Deaths"), T("Accuracy") }
+	local rows = { head }
+
+	for i, p in ipairs(r.players) do
+		if i > BOARD_ROWS then
+			break
+		end
+
+		rows[#rows + 1] = { tostring(i), tostring(p.name), tostring(p.rounds), tostring(p.kills), tostring(p.deaths), p.acc .. "%", n = p.n }
+	end
+
+	-- Column widths in text units; the name column is left-aligned, the numbers right-aligned.
+	local colW, lh, sp = {}, 0, 18
+
+	for _, row in ipairs(rows) do
+		for c, cell in ipairs(row) do
+			local t = L.textOf(cell)
+
+			colW[c], lh = math.max(colW[c] or 0, t:getWidth()), math.max(lh, t:getHeight())
+		end
+	end
+
+	local w = sp * (#head - 1)
+
+	for _, cw in ipairs(colW) do
+		w = w + cw
+	end
+
+	local pad, gap = 8 * k, 3 * k
+
+	k = math.min(k, (zoneW - pad * 2) / math.max(1, w))
+
+	local sq = math.max(4, math.floor(lh * k * 0.6))
+	local strip = #(r.rounds or {}) > 0
+	local stripW = strip and (L.textOf(T("Rounds")):getWidth() + sp) * k + #r.rounds * (sq + 2 * k) or 0
+	local pw = math.min(zoneW, math.max(w * k, stripW) + pad * 2)
+	local ph = #rows * lh * k + (#rows - 1) * gap + pad * 2 + (strip and (lh * k + gap * 2) or 0)
+
+	L.add("centre", ph, 50, function(x, y, zw)
+		local bx = x + (zw - pw) / 2
+		local ty = y + pad
+
+		L.panel(bx, y, pw, ph, 1, "ticks")
+
+		for i, row in ipairs(rows) do
+			local cx = bx + pad
+			local color = i == 1 and "accent" or row.n == r.winner and "gold" or "white"
+
+			for c, cell in ipairs(row) do
+				local tw = L.textOf(cell):getWidth() * k
+				local cw = colW[c] * k
+
+				L.text(cell, c == 2 and cx or cx + cw - tw, ty, k, (c == 2 and i > 1) and { rgbOf(row.n) } or color)
+				cx = cx + cw + sp * k
+			end
+
+			ty = ty + lh * k + gap
+		end
+
+		if strip then
+			local g = G.love.graphics
+
+			ty = ty + gap
+
+			local tw = L.text(T("Rounds"), bx + pad, ty, k, "accent")
+			local sx = bx + pad + tw + sp * k
+			local sy = ty + (lh * k - sq) / 2
+
+			for _, win in ipairs(r.rounds) do
+				if sx + sq > bx + pw - pad then
+					break
+				end
+
+				if (tonumber(win) or 0) > 0 then
+					local cr, cg, cb = rgbOf(win)
+
+					g.setColorRaw(cr, cg, cb, 1)
+				else
+					g.setColorRaw(0.5, 0.5, 0.5, 1)
+				end
+
+				g.rectangle("fill", sx, sy, sq, sq)
+				sx = sx + sq + 2 * k
+			end
+
+			g.setColorRaw(1, 1, 1, 1)
+		end
+
+		pvp.boardBottom = y + ph
+	end)
+end
+
 function pvp.drawBoard()
 	pvp.showing = false
+	pvp.boardMerged = false -- set below when this board carries the winner and "Next round in" lines itself
 
 	if not pvp.match or not game.worldObject then
+		return
+	end
+
+	-- The match is won: the match scoreboard instead of this round's.
+	if pvp.matchChoice and pvp.boardResult then
+		pvp.showing = pvp.roundWin ~= nil
+		pvp.drawResult(pvp.boardResult)
+
 		return
 	end
 
@@ -1819,18 +2822,12 @@ function pvp.drawBoard()
 		return
 	end
 
-	local living = 0
-
-	for _, p in ipairs(all) do
-		if up(p) then
-			living = living + 1
-		end
-	end
+	local living = pvp.livingCount()
 
 	-- Last player standing ends it. Waiting for that player to die too left a 3-player
 	-- round open after the other two were already out. A taken flag ends it with players still up.
 	-- With respawns only a win shows it.
-	if (living >= 2 or pvp.modeDef().respawns) and not pvp.scored then
+	if (living >= 2 or pvp.modeDef().respawns or pvp.oneTeam()) and not pvp.scored then
 		return
 	end
 
@@ -1866,7 +2863,14 @@ function pvp.drawBoard()
 
 	local lines, more = {}, #rows - BOARD_ROWS
 
-	lines[#lines + 1] = T("Round over")
+	-- One panel for the round's end (Tim 2026-12-01: three boxes stacked with clashing corner ticks): the result as
+	-- its title, "Next round in N" under it, then the table. drawWinner / drawCount skip what this one shows.
+	local title, titleColor, sub = pvp.winnerText and pvp.winnerText()
+	local left = pvp.nextAt and math.ceil(pvp.nextAt - now())
+
+	sub = left and left >= 1 and T("Next round in %d", left) or nil
+	pvp.boardMerged = title ~= nil
+	lines[#lines + 1] = title or T("Round over")
 
 	-- Too many to list: the best BOARD_ROWS (wins, then damage dealt), the rest as "+N more".
 	if more > 0 then
@@ -1884,20 +2888,19 @@ function pvp.drawBoard()
 		end
 	end
 
+	-- One cell per column (Tim 2026-11-23: one text line per player didn't line up): names left, numbers right.
+	local shop = pvp.shop()
+	local cells = { { T("Player"), T("Dealt"), T("Taken"), T("Wins"), shop and "$" or nil } }
+
 	for _, row in ipairs(rows) do
 		local e = pvp.entry(row.n)
 
-		if not pvp.shop() then
-			lines[#lines + 1] = T("%s    dealt %d    taken %d    wins %d", row.name, math.floor(row.dealt + 0.5),
-				math.floor(row.taken + 0.5), e.wins)
-		else
-			lines[#lines + 1] = T("%s    dealt %d    taken %d    wins %d    $%d", row.name, math.floor(row.dealt + 0.5),
-				math.floor(row.taken + 0.5), e.wins, e.money)
-		end
+		cells[#cells + 1] = { row.name, tostring(math.floor(row.dealt + 0.5)), tostring(math.floor(row.taken + 0.5)),
+			tostring(e.wins), shop and ("$" .. e.money) or nil, n = row.n }
 	end
 
 	if more > 0 then
-		lines[#lines + 1] = T("+%d more", more)
+		cells[#cells + 1] = { T("+%d more", more) }
 	end
 
 	-- Last row of the centre stack, under the winner line.
@@ -1909,28 +2912,70 @@ function pvp.drawBoard()
 
 	local k = L.small()
 	local _, _, zoneW = L.rect("centre")
-	local pad, gap = 8 * k, 3 * k
-	local w, lh = 0, 0
+	local pad, gap, sp = 8 * k, 3 * k, 18
+	local colW, lh = {}, 0
 
-	for _, line in ipairs(lines) do
-		local t = L.textOf(line)
+	for i, row in ipairs(cells) do
+		for c, cell in ipairs(row) do
+			local t = L.textOf(cell)
 
-		w, lh = math.max(w, t:getWidth()), math.max(lh, t:getHeight())
+			if i == #cells and more > 0 then
+				lh = math.max(lh, t:getHeight())
+			else
+				colW[c], lh = math.max(colW[c] or 0, t:getWidth()), math.max(lh, t:getHeight())
+			end
+		end
 	end
 
+	local w = math.max(L.textOf(lines[1]):getWidth(), 0)
+	local tw = sp * (#colW - 1)
+
+	for _, cw in ipairs(colW) do
+		tw = tw + cw
+	end
+
+	w = math.max(w, tw)
 	-- Wide rows (four names with money) shrink to the zone.
 	k = math.min(k, (zoneW - pad * 2) / math.max(1, w))
 
-	local pw, ph = w * k + pad * 2, #lines * lh * k + (#lines - 1) * gap + pad * 2
+	-- the title centred over the table, in the result's colour (one step bigger was twice the size at 1-2x scale)
+	local tk = k
+	local titleW = L.textOf(lines[1]):getWidth() * tk
+	local subW = sub and L.textOf(sub):getWidth() * k or 0
+
+	w = math.max(w, titleW / k, subW / k)
+	k = math.min(k, (zoneW - pad * 2) / math.max(1, w))
+
+	local nl = 1 + #cells
+	local th = L.textOf(lines[1]):getHeight() * tk
+	local pw = w * k + pad * 2
+	local ph = th + gap + (sub and lh * k + gap * 2 or gap) + #cells * lh * k + (#cells - 1) * gap + pad * 2
 
 	L.add("centre", ph, 50, function(x, y, zw)
 		local bx = x + (zw - pw) / 2
 		local ty = y + pad
 
 		L.panel(bx, y, pw, ph, 1, "ticks")
+		L.text(lines[1], bx + (pw - titleW) / 2, ty, tk, titleColor or "accent")
+		ty = ty + th + gap
 
-		for i, line in ipairs(lines) do
-			L.text(line, bx + pad, ty, k, i == 1 and "accent" or "white")
+		if sub then
+			L.text(sub, bx + (pw - subW) / 2, ty, k, "accent")
+			ty = ty + lh * k + gap
+		end
+
+		ty = ty + gap
+
+		for i, row in ipairs(cells) do
+			local cx = bx + pad
+
+			for c, cell in ipairs(row) do
+				local cw, cwid = (colW[c] or 0) * k, L.textOf(cell):getWidth() * k
+
+				L.text(cell, c == 1 and cx or cx + cw - cwid, ty, k, i == 1 and "dim" or "white")
+				cx = cx + cw + sp * k
+			end
+
 			ty = ty + lh * k + gap
 		end
 	end)
@@ -1938,20 +2983,39 @@ end
 
 local CARD_W = 420 -- the right-edge cards (kit, damage report), before scaling
 
+-- The round's result line and its colour, or nil while there's none.
+function pvp.winnerText()
+	if not pvp.roundWin then
+		return nil
+	end
+
+	local big = pvp.champion ~= nil and (pvp.entry(pvp.champion).wins or 0) >= pvp.winsNeeded()
+
+	if big then
+		return T("%s WINS THE MATCH!", pvp.sideName(pvp.champion)), "gold"
+	elseif pvp.roundWin > 0 then
+		return T("%s wins the round", pvp.sideName(pvp.roundWin)), "white"
+	end
+
+	return T("Draw"), "white"
+end
+
 -- Round result in the middle of the screen (the board's one line was easy to miss).
 function pvp.drawWinner()
-	if not (pvp.showing and pvp.roundWin) then
+	if not (pvp.showing and pvp.roundWin) or pvp.boardMerged then
 		return
 	end
 
 	-- The match win is the big moment (large, gold); a round win happens every round (smaller, white).
+	-- Only while the champion really has the wins: Rematch starts everyone at 0 again but left pvp.champion set, so
+	-- round 1 of the next match said "WINS THE MATCH" (Tim 2026-11-22).
 	local text
-	local big = pvp.champion ~= nil
+	local big = pvp.champion ~= nil and (pvp.entry(pvp.champion).wins or 0) >= pvp.winsNeeded()
 
 	if big then
-		text = T("%s WINS THE MATCH!", nameOf(pvp.champion))
+		text = T("%s WINS THE MATCH!", pvp.sideName(pvp.champion))
 	elseif pvp.roundWin > 0 then
-		text = T("%s wins the round", nameOf(pvp.roundWin))
+		text = T("%s wins the round", pvp.sideName(pvp.roundWin))
 	else
 		text = T("Draw")
 	end
@@ -1981,7 +3045,9 @@ function pvp.drawCount()
 	elseif pvp.nextAt then
 		local left = math.ceil(pvp.nextAt - now())
 
-		text = left >= 1 and T("Next round in %d", left)
+		text = not pvp.boardMerged and left >= 1 and T("Next round in %d", left)
+	elseif pvp.matchChoice and not coop().net.session.isHost() then
+		text = T("Waiting for the host's choice")
 	elseif pvp.phase == "kits" and pvp.waiting and #pvp.waiting > 0 and (pvp.ready or {})[coop().net.session.myId()] then
 		local names = {}
 
@@ -2197,7 +3263,8 @@ function pvp.drawCard(title, rows, titleIcon)
 					ty = ty + fitText(g, r.label, pad, ty, room, 0.6, 0.6, 0.6, 1)
 				end
 
-				if r.art then
+				-- IV3: the gun's icon buffer can be released while the card still holds it (gunfight joiner, round change).
+				if r.art and pcall(r.art.img.getWidth, r.art.img) then
 					local a = r.art
 					-- Whole-number scale keeps the pixel art sharp; a gun too wide for the card shrinks to fit.
 					local s = math.min((w - pad * 2) / a.w, ART_H / a.h)
@@ -2486,19 +3553,21 @@ function pvp.syncBlockers()
 
 			local b = pvp.blockers[p]
 
-			if b and (b.ph ~= ph or b.body:isDestroyed()) then
+			local shape = p.fixture and p.fixture:getShape()
+			local r = shape and shape.getRadius and shape:getRadius() or BODY - 3
+
+			-- A new one when the player's size changed (Roguelike's Huge).
+			if b and (b.ph ~= ph or b.body:isDestroyed() or b.r ~= r) then
 				pcall(b.body.destroy, b.body)
 				b = nil
 			end
 
 			if not b then
-				local shape = p.fixture and p.fixture:getShape()
-				local r = shape and shape.getRadius and shape:getRadius() or BODY - 3
 				local lp = G.love.physics
 				local nb = lp.newBody(ph, body:getX(), body:getY(), "kinematic")
 
 				lp.newFixture(nb, lp.newCircleShape(r), 1):setFilterData(world.PHYS_CATEGORIES.INVISIBLEWALL, world.PHYS_CATEGORIES.PLAYER, BLOCK_GROUP)
-				b = { body = nb, ph = ph }
+				b = { body = nb, ph = ph, r = r }
 				pvp.blockers[p] = b
 			end
 
@@ -2565,6 +3634,13 @@ function pvp.tick()
 	local t = now()
 
 	pvp.knifeContacts(c)
+
+	for _, p in ipairs(c.players.api.all()) do
+		if p ~= me and not p.pvpNoCone then
+			p.pvpNoCone = true
+			c.log.guard("pvp cone off", p.disableViewCone, p)
+		end
+	end
 
 	-- Ghost-kill trace: a player seen dead on this screen and alive again in the same round (a kill the victim's own
 	-- machine didn't agree with). Round resets bring everyone back with full health, so only a live round counts.
@@ -2668,10 +3744,59 @@ function pvp.tick()
 		pvp.place()
 	end
 
+	if pvp.matchChoice and c.net.session.isHost() then
+		pvp.matchChoiceTick()
+	end
+
+	pvp.statFlush()
+
+	if pvp.resultAt and t >= pvp.resultAt and c.net.session.isHost() then
+		pvp.resultAt = nil
+		pcall(pvp.publishLast)
+	end
+
+	if pvp.lobbyAt and t >= pvp.lobbyAt and c.net.session.isHost() then
+		pvp.endMatchNow()
+
+		return
+	end
+
 	if pvp.resetAt and t >= pvp.resetAt and c.net.session.isHost() and game.worldObject and game.worldObject.beginReset then
 		pvp.resetAt = nil
 		pvp.reroll = true
-		pcall(game.worldObject.beginReset, game.worldObject)
+
+		local id = mapId()
+		local data = id and G.maps and G.maps.getData and G.maps:getData(id)
+		local gameWon = false
+
+		for _, n in ipairs(rosterIds()) do
+			gameWon = gameWon or (pvp.entry(n).wins or 0) >= pvp.winsNeeded()
+		end
+
+		if data and data.regenerate == true and gameWon then
+			-- A map that builds itself (PVP Tiles: regenerate = true in its map config) gets a new layout once someone
+			-- has won the whole game (the round wipeIfWon resets money and wins): loaded again instead of reset.
+			-- The joiners hear first, so their load starts a round too ("prld"). pvp.starting keeps the loadMap hook
+			-- from ending the match. The spot caches belong to the old layout: players were put on the first
+			-- layout's spawn spots, which on a new layout can be outside the map.
+			pvp.pool, pvp.flagPool = nil, nil
+			pvp.roundReload = true
+			c.net.session.send({ t = "prld", map = id }, true)
+			c.log.info("pvp: new round, reloading " .. tostring(id) .. " for a new layout")
+			pvp.starting = true
+
+			local ok, err = pcall(G.game.loadMap, id)
+
+			pvp.starting = false
+
+			if not ok then
+				pvp.roundReload = nil
+				c.log.info("pvp: round reload failed, resetting instead: " .. tostring(err))
+				pcall(game.worldObject.beginReset, game.worldObject)
+			end
+		else
+			pcall(game.worldObject.beginReset, game.worldObject)
+		end
 	end
 end
 
@@ -2869,13 +3994,13 @@ function pvp.scoreRound(winN)
 		e.money = (e.money or 0) + pay
 		e.round = round + 1
 
-		if n == winN then
+		if n == winN or (winN and winN > 0 and pvp.sameTeam(n, winN)) then
 			e.wins = (e.wins or 0) + 1
 		end
 	end
 
 	for _, n in ipairs(ids) do
-		if (pvp.entry(n).wins or 0) >= WINS then
+		if (pvp.entry(n).wins or 0) >= pvp.winsNeeded() then
 			pvp.champion = n
 		end
 	end
@@ -2888,13 +4013,52 @@ function pvp.scoreRound(winN)
 	pvp.savePurse()
 end
 
+-- Teams with everyone on one team: nobody to beat, so no round end and no round board (it would end the moment it
+-- went live).
+function pvp.oneTeam()
+	local c = coop()
+
+	if pvp.teamCount() < 2 or not c then
+		return false
+	end
+
+	local first
+
+	for _, p in ipairs(c.players.api.all()) do
+		local t = pvp.teamOf(c.players.api.netId(p))
+
+		first = first or t
+
+		if t ~= first then
+			return false
+		end
+	end
+
+	return true
+end
+
 function pvp.livingCount()
 	local c = coop()
 	local n, who = 0, nil
 
+	local pending = pvp.modeDef().pending
+
+	-- pending(p): a dead player the mode brings back this round (Roguelike's Phoenix) still counts.
+	-- Teams: n counts teams with someone standing, so the round ends when one team is left.
+	local sides = {}
+
 	for _, p in ipairs(c and c.players.api.all() or {}) do
-		if up(p) then
-			n = n + 1
+		if up(p) or (pending and pending(p)) then
+			local t = pvp.teamOf(c.players.api.netId(p))
+
+			if not (t and sides[t]) then
+				n = n + 1
+			end
+
+			if t then
+				sides[t] = true
+			end
+
 			who = p
 		end
 	end
@@ -2914,6 +4078,10 @@ function pvp.checkRound()
 	end
 
 	if #c.players.api.all() < 2 or pvp.modeDef().respawns then
+		return
+	end
+
+	if pvp.oneTeam() then
 		return
 	end
 
@@ -2944,6 +4112,7 @@ function pvp.endRound(win)
 	pvp.roundWin = win
 	pvp.scoredAt = now()
 	pvp.scoreRound(win)
+	pvp.statRound(win)
 
 	local rows = {}
 
@@ -2959,14 +4128,168 @@ function pvp.endRound(win)
 		rows[#rows + 1] = { n = n, money = e.money, wins = e.wins, round = e.round, guns = table.concat(guns, ",") }
 	end
 
-	if pvp.modeDef().nextKit then
+	-- The match is won: nothing moves on until the host picks Continue or Restart (the next kit depends on it).
+	local hold = pvp.champion ~= nil
+	-- The host asked for the lobby after this round: no next round, no Continue/Restart; tick ends the match.
+	local toLobby = pvp.backToLobbyAfterRound == true
+
+	if pvp.modeDef().nextKit and not hold and not toLobby then
 		pvp.modeDef().nextKit()
 	end
 
 	c.net.session.send({ t = "prnd", win = win, reset = pvp.didReset and true or nil, rows = rows, next = NEXT_ROUND,
-		kit = pvp.kit }, true)
-	pvp.resetAt = now() + NEXT_ROUND
+		kit = pvp.kit, hold = hold and 1 or nil, bonus = pvp.winsBonus, lobby = toLobby and 1 or nil }, true)
+
+	if toLobby then
+		pvp.matchChoice, pvp.resetAt, pvp.nextAt = nil, nil, nil
+		pvp.lobbyAt = now() + pvp.LOBBY_AFTER
+	elseif hold then
+		pvp.matchChoice, pvp.resetAt, pvp.nextAt = true, nil, nil
+		-- The match-end scoreboard and pvp.lastResult: a second from now, when the joiners' shots of this round
+		-- ("pstat", sent as they hear prnd) are in.
+		pvp.resultAt = now() + 1
+	else
+		pvp.resetAt = now() + NEXT_ROUND
+		pvp.nextAt = pvp.resetAt
+	end
+end
+
+-- Host, the match is won. "continue": CONTINUE_WINS more wins to the same game, cards and wins kept. "restart": a new
+-- game, as a match win always was (pvp.wipeIfWon when the next round starts, the mode's nextKit for the rest).
+function pvp.matchChoose(kind)
+	local c = coop()
+
+	if not (c and pvp.matchChoice and c.net.session.isHost()) then
+		return
+	end
+
+	-- The result not sent yet (picked within a second of the win): now, before the stats go.
+	if pvp.resultAt then
+		pvp.resultAt = nil
+		pcall(pvp.publishLast)
+	end
+
+	-- "lobby": everyone back to the main menu, lobby open (it shows the result). "next": a new match on a random map,
+	-- this match's rules. Both end this match; the choice stays up if they can't.
+	if kind == "lobby" then
+		pvp.backToLobby()
+
+		return
+	elseif kind == "next" then
+		if pvp.rematchRandomMap() then
+			pvp.matchChoice, pvp.boardResult = nil, nil
+		end
+
+		return
+	end
+
+	pvp.matchChoice, pvp.boardResult = nil, nil
+
+	if kind == "continue" then
+		pvp.winsBonus = (pvp.winsBonus or 0) + CONTINUE_WINS
+		pvp.champion = nil
+	else
+		-- Restart (the Rematch button) is a new game on this map: the result went out above, the stats start over
+		-- (joiners: pchs).
+		pvp.statReset()
+	end
+
+	-- A Rematch keeps pvp.champion through nextKit (Roguelike wipes the cards on it), then drops it so round 1 doesn't
+	-- say "WINS THE MATCH".
+	if pvp.modeDef().nextKit then
+		pvp.modeDef().nextKit()
+	end
+
+	pvp.champion = nil
+
+	c.net.session.send({ t = "pchs", cont = kind == "continue" and 1 or nil, bonus = pvp.winsBonus, kit = pvp.kit, next = CHOICE_NEXT }, true)
+	pvp.resetAt = now() + CHOICE_NEXT
 	pvp.nextAt = pvp.resetAt
+	c.log.info("pvp: match " .. tostring(kind) .. ", first to " .. pvp.winsNeeded())
+end
+
+-- Host: the two buttons' clicks. Over the HUD's draw they share the screen's coordinates (drawMatchChoice).
+function pvp.matchChoiceTick()
+	local down = G.love.mouse.isDown(1)
+	local hit = down and not pvp.matchChoiceDown
+
+	pvp.matchChoiceDown = down
+
+	-- Hidden under a co-op window (render.onFrameFinished): its clicks belong to that window.
+	local c = coop()
+
+	if c and c.menu and c.menu.isOpen and c.menu.isOpen() then
+		return
+	end
+
+	if not (hit and pvp.matchRects) then
+		return
+	end
+
+	local mx, my = G.love.mouse.getPosition()
+
+	for _, r in ipairs(pvp.matchRects) do
+		if mx >= r.x and mx <= r.x + r.w and my >= r.y and my <= r.y + r.h then
+			pvp.matchChoose(r.kind)
+
+			return
+		end
+	end
+end
+
+function pvp.drawMatchChoice()
+	local c = coop()
+	local L = layoutOf()
+
+	pvp.matchRects = nil
+
+	if not (pvp.matchChoice and c and L and c.net.session.isHost()) then
+		return
+	end
+
+	local g = G.love.graphics
+	local depth = g.getStackDepth()
+	local rects = {}
+
+	pcall(function()
+		g.push("all")
+		g.origin()
+		g.setCanvas()
+		g.setShader()
+		g.setScissor()
+		g.setStencilTest()
+		g.setBlendMode("alpha")
+
+		local sw, sh = g.getDimensions()
+		local k = L.k()
+		-- Continue keeps this game going; Rematch (Restart) is a new game here; Next map a new match elsewhere.
+		local buttons = { { kind = "continue", text = T("Continue: first to %d", pvp.winsNeeded() + CONTINUE_WINS) },
+			{ kind = "restart", text = T("Rematch") }, { kind = "next", text = T("Next map") }, { kind = "lobby", text = T("Back to lobby") } }
+		local bw, bh, gap = 220 * k, 44 * k, 16 * k
+
+		bw = math.min(bw, (sw - gap * 5) / #buttons)
+
+		-- Under the scoreboard (pvp.drawResult) when it is up.
+		local x0, y = (sw - bw * #buttons - gap * (#buttons - 1)) / 2, math.min(sh - bh - gap, math.max(sh * 0.62, (pvp.boardResult and pvp.boardBottom or 0) + gap))
+		local mx, my = G.love.mouse.getPosition()
+
+		for i, b in ipairs(buttons) do
+			local x = x0 + (i - 1) * (bw + gap)
+			local over = mx >= x and mx <= x + bw and my >= y and my <= y + bh
+
+			rects[#rects + 1] = { x = x, y = y, w = bw, h = bh, kind = b.kind }
+			L.panel(x, y, bw, bh, over and 1 or 0.8)
+			L.label(b.text, x, y + (bh - L.labelHeight(b.text, k, bw)) / 2, bw, k, over and "gold" or "white", "centre", 1)
+		end
+
+		g.pop()
+	end)
+
+	while g.getStackDepth() > depth do
+		g.pop()
+	end
+
+	pvp.matchRects = rects
 end
 
 -- The "press any key" screen is still a drawn layer after isActive() goes false. Opening the
@@ -3113,11 +4436,25 @@ function pvp.syncMoney()
 end
 
 -- Five wins is announced on the board. The purse, the locks and the count clear when the next round starts.
+-- Round wins that take the match: WINS, plus CONTINUE_WINS each time the host chose to continue (Tim 2026-11-08).
+-- pvp.wins: the match's, from pvp.opts.wins at its start (host) or prst/pspawn (joiners); WINS from an older host.
+function pvp.winsNeeded()
+	return (pvp.wins or WINS) + (pvp.winsBonus or 0)
+end
+
+-- Every mode counts round wins to the match: Gun Game's round is one finished ladder (the knife kill), so it is
+-- first to N ladders too. A mode with noWins = true would hide the lobby's wins slider.
+function pvp.modeUsesWins(id)
+	local md = pvp.modes[id or ""]
+
+	return md ~= nil and not md.noWins
+end
+
 function pvp.wipeIfWon()
 	local hit = false
 
 	for _, n in ipairs(rosterIds()) do
-		if (pvp.entry(n).wins or 0) >= WINS then
+		if (pvp.entry(n).wins or 0) >= pvp.winsNeeded() then
 			hit = true
 		end
 	end
@@ -3134,7 +4471,7 @@ function pvp.wipeIfWon()
 		e.guns["ammo:" .. STARTER_AMMO] = true
 	end
 
-	pvp.champion = nil
+	pvp.champion, pvp.winsBonus = nil, nil
 	pvp.savePurse()
 end
 
@@ -3192,7 +4529,7 @@ function pvp.tryCount()
 	pvp.waiting = nil
 	pvp.phase = "count"
 	pvp.countUntil = now() + 3
-	pvp.zone = pvp.shop() and pvp.pickZone() or nil
+	pvp.zone = (pvp.shop() or pvp.modeDef().zone) and pvp.pickZone() or nil
 
 	if pvp.zone then
 		pvp.zone.start = pvp.countUntil
@@ -3307,7 +4644,7 @@ function pvp.extraGear()
 	local g, m = {}, {}
 
 	for id in pairs(weapons.registeredByID or {}) do
-		if not BASE_GUN[id] then
+		if not BASE_GUN[id] and id ~= "rogue" then
 			g[#g + 1] = id
 		end
 	end
@@ -3500,149 +4837,27 @@ function pvp.sendLoadout(p)
 end
 
 -- The mission's name as the campaign menu shows it; parts of one mission share a name, so those keep their ID.
-function pvp.mapLabel(id, seen)
+-- noSub: without the " - Made by X" (the lobby shows the maker as the map's source, pvp.mapSource).
+function pvp.mapLabel(id, seen, noSub)
 	local data = G.maps and G.maps:getData(id)
 	local ok, name = pcall(function()
 		return data and data:getMenuName()
 	end)
 
+	-- A map's config can credit its maker: subtitle = 'Made by ...'.
+	local sub = not noSub and data and type(data.subtitle) == "string" and data.subtitle ~= "" and " - " .. data.subtitle or ""
+
 	if not ok or type(name) ~= "string" or name == "" or name == id then
-		return id
+		return id .. sub
 	end
 
 	if seen[name] then
-		return name .. " (" .. id .. ")"
+		return name .. " (" .. id .. ")" .. sub
 	end
 
 	seen[name] = true
 
-	return name
-end
-
--- pvp.custom: the custom-maps view. pvp.mapsAuto: the screen just opened, so the view follows whether everyone
--- shares a custom map (the answers to "pask" can arrive after it is drawn: see the "pver" handler).
-function pvp.openMaps()
-	local c = coop()
-
-	c.net.session.send({ t = "pask" }, true)
-	local shared = pvp.sharedCustom()
-
-	if pvp.mapsAuto then
-		pvp.custom = #shared > 0
-	end
-
-	local maps = pvp.custom and shared or pvp.maps()
-
-	pvp.listed, pvp.mapsShown = maps, table.concat(shared, ",")
-
-	-- As wide as the longest name (up to MAPS_MAX_W), like pvp.dialog was.
-	local labels, seen, width = {}, {}, 400
-	local okF, font = pcall(fonts.get, "pixellari22")
-
-	for i, id in ipairs(maps) do
-		labels[i] = pvp.mapLabel(id, seen)
-
-		if okF and font then
-			width = math.max(width, math.ceil(_US(font:getWidth(labels[i]))) + 40)
-		end
-	end
-
-	width = math.min(width, MAPS_MAX_W)
-
-	local ui = c.menuUI.panel("PVP", { width = width })
-	local C = c.menuUI.COLORS
-
-	-- Pre-translated: co-op's T doesn't know PVP's strings (and leaves these alone).
-	ui.heading(T(pvp.custom and "Custom maps" or "Campaign maps"))
-
-	if #maps == 0 then
-		ui.paragraph(T(pvp.custom and "No shared custom maps" or "No campaign maps found"), C.GREY)
-	else
-		-- Every map in one list (it was 7 a page): custom maps grow with the Workshop.
-		ui.scroll(MAP_ROWS * 35, function()
-			for i, id in ipairs(maps) do
-				ui.button(labels[i], 10, width - 20, function()
-					pvp.start(id)
-				end)
-				ui.row()
-			end
-		end, pvp.custom and "pvpCustomMaps" or "pvpMaps")
-	end
-
-	ui.divider()
-	ui.button(T(pvp.custom and "View campaign maps" or "See custom maps"), 10, width - 20, pvp.toggleMaps)
-	ui.row()
-	ui.button(T("PVP options"), 10, width - 20, pvp.openOptions)
-	ui.row()
-	ui.finish()
-	pvp.mapsFrame = c.menu.frame
-end
-
-function pvp.toggleMaps()
-	pvp.custom, pvp.mapsAuto = not pvp.custom, false
-	pvp.openMaps()
-end
-
--- The map screen as it opens: custom maps when every player shares one, else the campaign; both lists at the top.
-function pvp.mapsScreen()
-	local c = coop()
-	local at = c.menuUI.scrollAt
-	-- A map screen still open would save its scroll back into scrollAt when openMaps replaces it.
-	local open = c.menu.frame and c.menu.frame.coopScroll
-
-	if open then
-		open.pvpMaps, open.pvpCustomMaps = nil, nil
-	end
-
-	at.pvpMaps, at.pvpCustomMaps, pvp.mapsAuto = nil, nil, true
-	pvp.openMaps()
-end
-
-function pvp.open()
-	local c = coop()
-
-	if not c then
-		local frame = gui.create("Frame")
-
-		frame:setAnimated(false)
-		frame:setSize(360, 90)
-		frame:setFont("pixellari22")
-		frame:setTitle(T("PVP"))
-		frame:addDepth(1000)
-
-		local l = gui.create("Label", frame)
-
-		l:setPos(_S(10), _S(36))
-		l:setText(T("PVP needs the multiplayer mod."))
-		frame:center()
-		frameController:push(frame)
-
-		return
-	end
-
-	local session = c.net.session
-
-	if pvp.match and session.role then
-		local e = pvp.entry(session.myId())
-		-- Already formatted; dialog's T() leaves it alone (no exact RU key).
-		local actions = {
-			{ not pvp.shop() and T("Wins %d/%d", e.wins, WINS) or T("$%d    wins %d/%d", e.money, e.wins, WINS) },
-		}
-
-		if session.role == "host" then
-			actions[#actions + 1] = { "Maps", pvp.mapsScreen }
-		end
-
-		pvp.dialog("PVP", actions)
-
-		return
-	end
-
-	if session.role ~= "host" then
-		return
-	end
-
-	pvp.mapsScreen()
+	return name .. sub
 end
 
 -- Game modes live in gamemodes/<name>.lua. They share main.lua's locals through pvp.S (the mod's files share one
@@ -3655,26 +4870,61 @@ function pvp.modeOf(id)
 	return pvp.modes[id] and id or "classic"
 end
 
-pvp.S = { CELL = CELL, DRAW_WINDOW = DRAW_WINDOW, rayBlocked = rayBlocked, rgbOf = rgbOf, ARMOR_PRICE = ARMOR_PRICE, BASE_GUN = BASE_GUN, FALLBACK_PRICE = FALLBACK_PRICE, G = G, NO_BUY = NO_BUY, PRICE = PRICE, STARTER = STARTER, T = T, coop = coop, gunArt = gunArt, layoutOf = layoutOf, nameOf = nameOf, now = now, quadArt = quadArt, roomAt = roomAt, up = up }
+pvp.S = { CELL = CELL, DRAW_WINDOW = DRAW_WINDOW, rayBlocked = rayBlocked, rgbOf = rgbOf, ARMOR_PRICE = ARMOR_PRICE, BASE_GUN = BASE_GUN, FALLBACK_PRICE = FALLBACK_PRICE, G = G, NO_BUY = NO_BUY, PRICE = PRICE, STARTER = STARTER, T = T, coop = coop, gunArt = gunArt, layoutOf = layoutOf, nameOf = nameOf, now = now, quadArt = quadArt, roomAt = roomAt, rosterIds = rosterIds, up = up }
 
 require("gamemodes/showdown")
 require("gamemodes/gunfight")
 require("gamemodes/gungame")
+require("gamemodes/roguelike")
+require("commands") -- chat commands for testing (/give, /restart, ...)
 
 -- Host options for the next match, sent with "prst". Saved in pvp_options.txt (one "key value" per line).
--- hp: health multiplier (1-3).
-pvp.opts = { fog = false, mode = "classic", ric = false, hp = 1 }
+-- hp: health multiplier (1-3 in 0.5 steps). wins: round wins that take the match (1-10). pol: player outlines in
+-- matches. map: "random" or a map ID (pvp.play).
+-- mode is always a PVP mode: a lobby set to the campaign (co-op's session.lobby) never writes it here.
+-- rlg: Roguelike's allowed starting weapons, weapon ids joined by "," (gamemodes/roguelike.lua pvp.RL_GUNS).
+-- teams: 0 = free for all, 2-4 teams. tdmg: teammates can hurt each other (only shown and used with teams on).
+pvp.opts = { fog = false, mode = "classic", ric = false, hp = 1, pol = false, map = "random", wins = WINS, rlg = "rogue", teams = 0, tdmg = true }
+
+-- A health multiplier from anywhere (option file, lobby, a peer's message): 1-3, snapped to 0.5.
+function pvp.snapHp(v)
+	v = tonumber(v) or 1
+
+	return math.max(1, math.min(3, math.floor(v * 2 + 0.5) / 2))
+end
+
+-- 0 (free for all) or 2-4 teams.
+function pvp.snapTeams(v)
+	v = math.floor(tonumber(v) or 0)
+
+	return v >= 2 and math.min(4, v) or 0
+end
+
+function pvp.snapWins(v)
+	return math.max(1, math.min(10, math.floor((tonumber(v) or WINS) + 0.5)))
+end
 
 function pvp.loadOptions()
 	local ok, data = pcall(G.love.filesystem.read, "pvp_options.txt")
 
-	for k, v in tostring(ok and data or ""):gmatch("(%a+) (%S+)") do
-		if k == "fog" or k == "ric" then
+	-- One line each: a custom map's ID is its file name and may hold spaces.
+	for line in tostring(ok and data or ""):gmatch("[^\r\n]+") do
+		local k, v = line:match("^(%a+) (.-)%s*$")
+
+		if k == "fog" or k == "ric" or k == "pol" or k == "tdmg" then
 			pvp.opts[k] = v == "1"
+		elseif k == "teams" and tonumber(v) then
+			pvp.opts.teams = pvp.snapTeams(v)
 		elseif k == "mode" and pvp.modes[v] then
 			pvp.opts.mode = v
 		elseif k == "hp" and tonumber(v) then
-			pvp.opts.hp = math.max(1, math.min(3, math.floor(tonumber(v))))
+			pvp.opts.hp = pvp.snapHp(v)
+		elseif k == "wins" and tonumber(v) then
+			pvp.opts.wins = pvp.snapWins(v)
+		elseif k == "map" and v ~= "" then
+			pvp.opts.map = v
+		elseif k == "rlg" and v:match("^[%w_,]+$") then
+			pvp.opts.rlg = v
 		end
 	end
 end
@@ -3682,61 +4932,621 @@ end
 function pvp.saveOptions()
 	local o = pvp.opts
 
-	pcall(G.love.filesystem.write, "pvp_options.txt", string.format("fog %d\nric %d\nmode %s\nhp %d\n",
-		o.fog and 1 or 0, o.ric and 1 or 0, o.mode, o.hp))
+	pcall(G.love.filesystem.write, "pvp_options.txt", string.format("fog %d\nric %d\nmode %s\nhp %g\nwins %d\npol %d\nrlg %s\nteams %d\ntdmg %d\nmap %s\n",
+		o.fog and 1 or 0, o.ric and 1 or 0, o.mode, o.hp, o.wins, o.pol and 1 or 0, o.rlg or "rogue", o.teams or 0,
+		o.tdmg == false and 0 or 1, o.map))
 end
 
-pvp.loadOptions()
-
-function pvp.openOptions()
-	-- Exactly one mode is selected: "> SHOWDOWN SELECTED <"; the other is its plain name.
-	local function mode(id, label)
-		local on = pvp.opts.mode == id
-
-		return { on and ("> " .. T(label:upper()) .. " " .. T("SELECTED") .. " <") or T(label), function()
-			pvp.opts.mode = id
-			pvp.saveOptions()
-			pvp.openOptions()
-		end }
+-- The save folder isn't readable while mods load (read returns nothing), so the file is read on first use instead:
+-- every option user (setOption, publishLobby, play) and a frame function call this. Done once a read returns the
+-- file; while it doesn't (not readable yet, or no file), it tries again next time. Values set meanwhile were saved
+-- (saveOptions), so the file read later holds them too: co-op's first-frame lobby (applyLobby -> setOption) lands on
+-- top of the file's options either way.
+function pvp.ensureOptions()
+	if pvp.optsLoaded then
+		return
 	end
 
-	local function hp(n, label)
-		return { pvp.opts.hp == n and ("> " .. T(label) .. " <") or label, function()
-			pvp.opts.hp = n
-			pvp.saveOptions()
-			pvp.openOptions()
-		end }
+	local ok, data = pcall(G.love.filesystem.read, "pvp_options.txt")
+
+	if ok and type(data) == "string" then
+		pvp.optsLoaded = true
+		pvp.loadOptions()
+	end
+end
+
+pvp.ensureOptions()
+
+do
+	local c = coop()
+
+	if c and c.frameFns then
+		table.insert(c.frameFns, function()
+			-- A few seconds of frames: with no file at all there is nothing to wait for (setOption still tries).
+			if not pvp.optsLoaded and (pvp.optsTries or 0) < 300 then
+				pvp.optsTries = (pvp.optsTries or 0) + 1
+				pvp.ensureOptions()
+
+				if pvp.optsLoaded then
+					pvp.publishLobby()
+				end
+			end
+		end)
+	end
+end
+
+-- A map ID this machine can load. Map-editor saves (maps/*.gdsmap) can have no map data until loaded.
+function pvp.hasMap(id)
+	if type(id) ~= "string" then
+		return false
 	end
 
-	local rows = {
-		{ pvp.opts.fog and "Fog of War: on" or "Fog of War: off", function()
-			pvp.opts.fog = not pvp.opts.fog
-			pvp.saveOptions()
-			pvp.openOptions()
-		end },
-		{ pvp.opts.ric and "Ricochet party: on" or "Ricochet party: off", function()
-			pvp.opts.ric = not pvp.opts.ric
-			pvp.saveOptions()
-			pvp.openOptions()
-		end },
-		{ "Health:" },
-		{ { hp(1, "Normal"), hp(2, "Double"), hp(3, "Triple") } },
-		{ "Mode:" },
-	}
+	local ok, d = pcall(function()
+		return G.maps:getData(id)
+	end)
 
-	-- Only the selected mode's description: all of them made the menu too long.
+	if ok and d ~= nil then
+		return true
+	end
+
+	for _, m in ipairs(pvp.customMaps()) do
+		if m.id == id then
+			return true
+		end
+	end
+
+	return false
+end
+
+-- Tim's PVP Tiles 2 isn't finished: it only plays when picked by name, never as the random map.
+function pvp.notReady(id)
+	return id:upper():find("TILES_?2") ~= nil
+end
+
+-- "Random" or the map's menu name, in English: the lobby sends it to everyone, each machine translates.
+function pvp.mapName(id)
+	return id == "random" and "Random" or pvp.mapLabel(id, {})
+end
+
+-- Host. The random map: a PVP map everyone has (PVP Tiles first of all) 3 times in 4, else any campaign map.
+-- Campaign maps alone when nobody shares a PVP map. Other custom maps are left out: nobody built them for PVP.
+-- ponytail: flat 75/25 split; give each map a weight in its config if more PVP maps arrive.
+function pvp.pickRandomMap()
+	local rnd = G.love.math.random
+	local made, campaign = {}, pvp.maps()
+
+	for _, id in ipairs(pvp.sharedCustom()) do
+		if pvp.isPvpMap(id) and not pvp.notReady(id) then
+			made[#made + 1] = id
+		end
+	end
+
+	if #made > 0 and (#campaign == 0 or rnd() < 0.75) then
+		return made[rnd(#made)]
+	end
+
+	return campaign[1] and campaign[rnd(#campaign)]
+end
+
+-- Host: start a match on the chosen map (pvp.opts.map). No UI of its own beyond pvp.start's "Can't start" dialog.
+function pvp.play()
+	local c = coop()
+
+	if not (c and c.net.session.isHost()) then
+		return
+	end
+
+	pvp.ensureOptions()
+
+	local id = pvp.opts.map
+
+	-- A map picked earlier can be gone (mod or Workshop item removed): random then.
+	if id ~= "random" and not pvp.hasMap(id) then
+		c.log.info("pvp: map " .. tostring(id) .. " missing, picking a random one")
+		id = "random"
+	end
+
+	if id == "random" then
+		id = pvp.pickRandomMap()
+	end
+
+	if not id then
+		pvp.dialog("PVP", { { "Can't start:" }, { "No map everyone has" } })
+
+		return
+	end
+
+	pvp.start(id)
+end
+
+-- For the lobby screens: modes in menu order, translated, lines also joined into one description.
+function pvp.modeList()
+	local out = {}
+	local c = coop()
+	-- "First to %d wins." lines: the host's own option, a joiner the host's lobby.
+	local wins = pvp.snapWins((c and c.net.session.isClient and c.net.session.isClient()) and pvp.lobbyView and pvp.lobbyView.wins or pvp.opts.wins)
+
 	for _, md in ipairs(pvp.modes) do
-		rows[#rows + 1] = mode(md.id, md.label)
+		local lines = {}
 
-		if pvp.opts.mode == md.id then
-			for _, line in ipairs(md.lines) do
-				rows[#rows + 1] = { line }
+		for i, line in ipairs(md.lines or {}) do
+			lines[i] = line:find("%d", 1, true) and T(line, wins) or T(line)
+		end
+
+		out[#out + 1] = { id = md.id, label = T(md.label), lines = lines, description = table.concat(lines, " ") }
+	end
+
+	return out
+end
+
+-- For the lobby screens (host): "random", PVP maps, custom maps everyone has, other custom maps, campaign maps.
+-- shared = every connected player has it. A player whose "pver" hasn't come yet counts as not having a custom
+-- map (pvp.sharedCustom); asking again is left to the lobby opening and player joins, so this can run every frame.
+-- The IV1 Remaster DLC's maps (campaign "intravenous1_port", registered outside maps/ so pvp.maps() can't see them),
+-- in the campaign's own order. Empty without the DLC.
+local DLC_CP = "intravenous1_port"
+
+function pvp.dlcMaps()
+	local cp = G.game.campaignsByID and G.game.campaignsByID[DLC_CP]
+	local reg = G.maps and G.maps.registeredByID or {}
+	local list, seen = {}, {}
+
+	for _, id in ipairs(cp and type(cp.levelList) == "table" and cp.levelList or {}) do
+		if type(id) == "string" and reg[id] and not seen[id] then
+			seen[id], list[#list + 1] = true, id
+		end
+	end
+
+	for id, d in pairs(cp and reg or {}) do
+		if not seen[id] and type(id) == "string" and id:match("^iv1_") and type(d) == "table" and d.campaign == DLC_CP then
+			seen[id], list[#list + 1] = true, id
+		end
+	end
+
+	return list
+end
+
+function pvp.isDlcMap(id)
+	for _, d in ipairs(pvp.dlcMaps()) do
+		if d == id then
+			return true
+		end
+	end
+
+	return false
+end
+
+-- Host: every joiner said it has the DLC ("pver" dlc; an older PVP says nothing: no).
+function pvp.dlcShared()
+	local me = coop().net.session.myId()
+
+	for _, n in ipairs(rosterIds()) do
+		if n ~= me and not (pvp.peerDlc or {})[n] then
+			return false
+		end
+	end
+
+	return true
+end
+
+function pvp.mapChoices()
+	local out = { { id = "random", label = T("Random"), shared = true, custom = false } }
+	local shared, ids = {}, {}
+	local seen = {}
+
+	for _, id in ipairs(pvp.sharedCustom()) do
+		shared[id] = true
+	end
+
+	for _, m in ipairs(pvp.customMaps()) do
+		ids[#ids + 1] = m.id
+	end
+
+	table.sort(ids, function(a, b)
+		return a:lower() < b:lower()
+	end)
+
+	local made, own, rest = {}, {}, {}
+
+	for _, id in ipairs(ids) do
+		local t = pvp.isPvpMap(id) and made or (shared[id] and own or rest)
+
+		t[#t + 1] = id
+	end
+
+	for _, list in ipairs({ made, own, rest }) do
+		for _, id in ipairs(list) do
+			local src = pvp.mapSource(id, true)
+
+			out[#out + 1] = { id = id, label = pvp.mapLabel(id, seen, src:sub(1, 3) == "by "), shared = shared[id] == true, custom = true, source = src }
+		end
+	end
+
+	for _, id in ipairs(pvp.maps()) do
+		out[#out + 1] = { id = id, label = pvp.mapLabel(id, seen), shared = true, custom = false, source = "built-in" }
+	end
+
+	local dlc = pvp.dlcShared()
+
+	for _, id in ipairs(pvp.dlcMaps()) do
+		out[#out + 1] = { id = id, label = pvp.mapLabel(id, seen), shared = dlc, custom = false, source = "DLC" }
+	end
+
+	return out
+end
+
+-- Where a map comes from, for the lobby's map rows (English; the lobby translates "built-in", "workshop", "local"):
+-- "built-in" (campaign maps, PVP Tiles), "by <author>" (map config author, or subtitle "Made by X"), "workshop" (a
+-- mod map inside a Workshop folder), "local" (a local mod or a map-editor save).
+function pvp.mapSource(id, custom)
+	if not custom or tostring(id):upper() == "PVP_TILES" then
+		return "built-in"
+	end
+
+	local data = G.maps and G.maps:getData(id)
+	local author = data and (type(data.author) == "string" and data.author ~= "" and data.author
+		or type(data.subtitle) == "string" and data.subtitle:match("^[Mm]ade by%s+(.-)%s*$"))
+
+	if author and author ~= "" then
+		return "by " .. author
+	end
+
+	local dir = data and type(data.modDirectory) == "string" and data.modDirectory:lower()
+
+	return dir and dir:find("workshop", 1, true) and "workshop" or "local"
+end
+
+-- Host: labels of the custom maps this machine has that player n lacks (or has a different file of), from their
+-- "pver". Empty when unknown (no "pver" from n yet, n is this machine, or this is a joiner).
+function pvp.missingMapsFor(n)
+	local c = coop()
+	local set = c and n ~= c.net.session.myId() and (pvp.peerMaps or {})[n]
+	local out = {}
+
+	if not set then
+		return out
+	end
+
+	local seen = {}
+
+	for _, m in ipairs(pvp.customMaps()) do
+		if not set[m.key] then
+			out[#out + 1] = pvp.mapLabel(m.id, seen, true)
+		end
+	end
+
+	return out
+end
+
+-- "Normal health, fog of war, ricochet party" for a set of options (pvp.opts or a lobby). english: the host's
+-- copy for the lobby (everyone sees it, whatever their language); otherwise in this machine's language.
+function pvp.rulesText(o, english)
+	local tr = english and tostring or T
+	local hp = { [1] = "Normal health", [1.5] = "1.5x health", [2] = "Double health", [2.5] = "2.5x health", [3] = "Triple health" }
+	local wins = pvp.snapWins(o.wins)
+	local parts = { tr(hp[pvp.snapHp(o.hp)]), english and string.format("first to %d", wins) or T("first to %d", wins) }
+
+	if o.fog then
+		parts[#parts + 1] = tr("fog of war")
+	end
+
+	if o.ric then
+		parts[#parts + 1] = tr("ricochet party")
+	end
+
+	if o.pol then
+		parts[#parts + 1] = tr("player outlines")
+	end
+
+	local tn = pvp.snapTeams(o.teams)
+
+	if tn > 0 then
+		parts[#parts + 1] = english and string.format("%d teams", tn) or T("%d teams", tn)
+
+		if o.tdmg == false then
+			parts[#parts + 1] = tr("no team damage")
+		end
+	end
+
+	return table.concat(parts, ", ")
+end
+
+-- Host: the PVP choices into co-op's lobby state, so joiners (and the session listing) see them. Only what changed
+-- is sent. The lobby's mode is the co-op lobby's (the host picks it there): PVP sets it only when the host picks a
+-- PVP mode (forceMode, from pvp.setOption) or when the lobby has none yet.
+function pvp.publishLobby(forceMode)
+	pvp.ensureOptions()
+
+	local c = coop()
+	local session = c and c.net.session
+
+	if not (session and session.setLobby and session.isHost()) then
+		return
+	end
+
+	local o = pvp.opts
+	local md = pvp.modes[o.mode]
+	local patch = {
+		map = o.map,
+		mapLabel = pvp.mapName(o.map),
+		hp = o.hp,
+		wins = o.wins,
+		fog = o.fog,
+		ric = o.ric,
+		pol = o.pol,
+		teams = o.teams or 0,
+		tdmg = o.tdmg ~= false,
+		rulesText = pvp.rulesText(o, true),
+	}
+	local lobby = session.lobby or {}
+
+	if forceMode or lobby.mode == nil then
+		patch.mode, patch.modeLabel = o.mode, md and md.label or o.mode
+	end
+
+	for k, v in pairs(patch) do
+		if lobby[k] ~= v then
+			session.setLobby(patch)
+
+			return
+		end
+	end
+end
+
+-- Change one PVP option: checked, saved, and sent to the lobby. Returns false for a bad key or value.
+-- "campaign" isn't a PVP mode: the lobby's campaign choice belongs to co-op, so it's refused here.
+function pvp.setOption(key, value)
+	pvp.ensureOptions()
+
+	local o = pvp.opts
+
+	if key == "fog" or key == "ric" or key == "pol" or key == "tdmg" then
+		if type(value) ~= "boolean" then
+			return false
+		end
+	elseif key == "teams" then
+		if type(value) ~= "number" or pvp.snapTeams(value) ~= value then
+			return false
+		end
+	elseif key == "hp" or key == "wins" then
+		-- hp: 1-3, snapped to 0.5 (1.2 -> 1); wins: 1-10, whole. Out of range is refused, not clamped.
+		if type(value) ~= "number" or value ~= value or value < 1 or value > (key == "hp" and 3 or 10) then
+			return false
+		end
+
+		value = key == "hp" and pvp.snapHp(value) or pvp.snapWins(value)
+	elseif key == "mode" then
+		if not pvp.modes[value] then
+			return false
+		end
+	elseif key == "map" then
+		if value ~= "random" and not (pvp.hasMap(value) and not value:find("[\r\n]")) then
+			return false
+		end
+	elseif key == "rlg" then
+		-- At least one starting weapon, each a known one.
+		if type(value) ~= "string" or value == "" then
+			return false
+		end
+
+		for id in value:gmatch("[^,]+") do
+			if not (pvp.RL_WEAPON and pvp.RL_WEAPON[id]) then
+				return false
+			end
+		end
+	else
+		return false
+	end
+
+	o[key] = value
+	pvp.saveOptions()
+	pvp.publishLobby(key == "mode")
+
+	return true
+end
+
+-- buf: this screen's fog buffer, its map just drawn from its owner. orig: the game's draw, for each teammate.
+-- ponytail: a teammate off this buffer (off screen + pad) adds nothing; the obstacle map ends there, rays past its edge
+-- would see through walls. Upgrade path: a second, larger buffer per team if off-screen sight matters.
+function pvp.teamFog(buf, orig)
+	local c = coop()
+	local owner = buf.owner
+	local api = c and c.players.api
+
+	if not (api and owner and api.isCoopPlayer(owner) and owner.adjustFOWCasterCoords) then
+		return
+	end
+
+	local myN = api.netId(owner)
+	local g = G.love.graphics
+	local drew
+
+	for _, p in ipairs(api.all()) do
+		local st = p.state
+
+		if p ~= owner and up(p) and pvp.sameTeam(myN, api.netId(p)) and st and st.getExposurePosition
+			and not (st.getBlindFogOfWar and st:getBlindFogOfWar()) then
+			local _, _, sx, sy = p:getExposurePosition()
+			local ex, ey = owner:adjustFOWCasterCoords(sx, sy)
+
+			if ex >= 0 and ex <= 1 and ey >= 0 and ey <= 1 then
+				if not drew then
+					drew = true
+					g.setBlendMode("lighten", "premultiplied")
+				end
+
+				buf:setEmitterPosition(ex, ey)
+				orig(buf)
 			end
 		end
 	end
 
-	rows[#rows + 1] = { "Back", pvp.openMaps }
-	pvp.dialog("PVP options", rows)
+	-- The game draws with "replace" here and blurs next; its caster update puts the emitter back every frame.
+	if drew then
+		g.setBlendMode("replace", "premultiplied")
+	end
+end
+
+-- Teams ------------------------------------------------------------------------------------------------------------
+-- The host picks how many (opts.teams, 0 = free for all) and who plays where. Who: session.lobby.tmap, one digit per
+-- player slot (slot n = character n), 0 or missing = not placed yet (then slot order: 1,2,1,2...). The lobby carries
+-- it to everyone, live, also during a match (a late joiner gets placed); the lobby UI only edits it between matches.
+-- The team count and team damage of a running match come with prst/pspawn (pvp.tn, pvp.td): the host's options may
+-- already be set for the next match.
+pvp.TEAMS = {
+	{ name = "Blue team", rgb = { 0.3, 0.5, 0.95 }, hex = "#4d80f2" },
+	{ name = "Orange team", rgb = { 0.95, 0.55, 0.15 }, hex = "#f28c26" },
+	{ name = "Green team", rgb = { 0.3, 0.8, 0.38 }, hex = "#4dcc61" },
+	{ name = "Purple team", rgb = { 0.7, 0.4, 0.95 }, hex = "#b366f2" },
+}
+
+local function lobbyNow()
+	local c = coop()
+
+	return c and c.net.session.lobby or {}
+end
+
+-- Teams in play: the match's while one runs, else the lobby's (0 = free for all).
+function pvp.teamCount()
+	if pvp.match then
+		return pvp.tn or 0
+	end
+
+	return pvp.snapTeams(lobbyNow().teams)
+end
+
+local function digit(tm, n, tn)
+	local d = tonumber(tostring(tm or ""):sub(n, n)) or 0
+
+	return d >= 1 and d <= tn and d or (n - 1) % tn + 1
+end
+
+-- Team of player n (1..teamCount), nil with teams off.
+function pvp.teamOf(n)
+	local tn = pvp.teamCount()
+
+	n = tonumber(n)
+
+	if tn < 2 or not n then
+		return nil
+	end
+
+	return digit(lobbyNow().tmap, n, tn)
+end
+
+-- Same team (a player is on its own team). Never with teams off.
+function pvp.sameTeam(a, b)
+	local ta = pvp.teamOf(a)
+
+	return ta ~= nil and ta == pvp.teamOf(b)
+end
+
+function pvp.teamName(t)
+	local d = pvp.TEAMS[t or 0]
+
+	return d and T(d.name) or "?"
+end
+
+-- Teammates can't hurt each other in this match.
+function pvp.noTeamDamage()
+	return pvp.match and (pvp.tn or 0) >= 2 and pvp.td == false
+end
+
+-- Host: write the team map (digits for slots 1..MAX).
+local function setTmap(teams)
+	local c = coop()
+	local s = c and c.net.session
+
+	if not (s and s.isHost() and s.setLobby) then
+		return false
+	end
+
+	local out = {}
+
+	for n = 1, c.MAX_PLAYERS or 8 do
+		out[n] = tostring(teams[n] or 0)
+	end
+
+	s.setLobby({ tmap = table.concat(out) })
+
+	return true
+end
+
+local function currentTeams()
+	local c, tn, t = coop(), pvp.snapTeams(lobbyNow().teams), {}
+
+	for n in pairs(c and c.net.session.roster or {}) do
+		t[n] = tn >= 2 and digit(lobbyNow().tmap, n, tn) or 0
+	end
+
+	return t, tn
+end
+
+-- Host: player n to the next team (the lobby's team chip).
+function pvp.cycleTeam(n)
+	local t, tn = currentTeams()
+
+	if tn < 2 or not t[n] then
+		return false
+	end
+
+	t[n] = t[n] % tn + 1
+
+	return setTmap(t)
+end
+
+-- Host: everyone on a random team, sizes as even as they go.
+function pvp.shuffleTeams()
+	local t, tn = currentTeams()
+	local ids = {}
+
+	if tn < 2 then
+		return false
+	end
+
+	for n in pairs(t) do
+		ids[#ids + 1] = n
+	end
+
+	for i = #ids, 2, -1 do
+		local j = math.random(i)
+
+		ids[i], ids[j] = ids[j], ids[i]
+	end
+
+	for i, n in ipairs(ids) do
+		t[n] = (i - 1) % tn + 1
+	end
+
+	return setTmap(t)
+end
+
+-- Host: someone joined (slot n): onto the smallest team, so a slot's old digit doesn't decide.
+function pvp.placeJoiner(n)
+	local t, tn = currentTeams()
+
+	if tn < 2 then
+		return
+	end
+
+	local size = {}
+
+	for m, k in pairs(t) do
+		if m ~= n then
+			size[k] = (size[k] or 0) + 1
+		end
+	end
+
+	local best = 1
+
+	for k = 2, tn do
+		if (size[k] or 0) < (size[best] or 0) then
+			best = k
+		end
+	end
+
+	t[n] = best
+	setTmap(t)
 end
 
 -- A dropped gun can be left in the world with no weapon in it (picked up, or removed by a sync, on another screen)
@@ -3874,9 +5684,16 @@ local function install()
 
 	for i = 1, SPAWNS do
 		local n = i
+		local name = "player_spawn_" .. n
+
+		-- A hot reload undoes registeredByID[name] but leaves the game's classIDMap number, and registerNew then
+		-- errors "already registered": no spawn class, and the next PVP_TILES map crashed loading (objects.create).
+		if not objects.registeredByID[name] then
+			objects.classIDMap[name], objects.allCountedClasses[name] = nil, nil
+		end
 
 		pcall(objects.registerNew, {
-			class = "player_spawn_" .. n,
+			class = name,
 			name = "PVP spawn " .. n,
 			mapedDesc = "PVP spawn. Up to 4 are used in number order. More than 4 are a random draw, out of sight of each other. The map's own player_spawn is ignored.",
 			MAP_EDITOR = true,
@@ -3897,6 +5714,13 @@ local function install()
 			msg.hx, msg.hy = pvp.shot.hx, pvp.shot.hy
 			msg.kn, msg.kw = pvp.shot.kn, pvp.shot.kw
 			msg.w = pvp.shot.w
+			-- A blocked bullet still hits with the stats of whoever fired it (Roguelike's block): damage, knockback.
+			msg.sf = pvp.bullet and pvp.bullet.rlStatsFrom or nil
+
+			-- Match stats: a bullet of this player's that hurt someone (melee, knives, grenades aren't shots).
+			if pvp.bullet and pvp.bullet.firer == c.players[1] then
+				pvp.statOwnHit(pvp.bullet)
+			end
 			-- Shot log (shooter side): what this screen saw. The victim logs its side in onHit.
 			c.log.info(string.format("pvp: shot %s dmg=%.0f from %.0f,%.0f saw them at %.0f,%.0f", msg.id, tonumber(msg.dmg) or -1,
 				tonumber(msg.ox) or -1, tonumber(msg.oy) or -1, tonumber(msg.hx) or -1, tonumber(msg.hy) or -1))
@@ -3908,6 +5732,17 @@ local function install()
 		end
 
 		return origSend(msg, reliable, to)
+	end
+
+	-- PVP matches use the auto colours, whatever anyone picked: spread hues keep every player telling apart (Tim 2026-11-13).
+	local origColor = session.playerColor
+
+	function session.playerColor(n)
+		if pvp.match then
+			return session.autoColor(n)
+		end
+
+		return origColor(n)
 	end
 
 	session.on("fire", function(msg)
@@ -4064,6 +5899,16 @@ local function install()
 	local origDamage = playerActor.takeDamage
 
 	function playerActor.takeDamage(self, damage, damageType, attacker, ...)
+		-- Team damage off: a teammate's bullet, blast, knife or fire does nothing, on the shooter's screen (no hit is
+		-- sent) and on the victim's. Your own grenade still hurts you.
+		if pvp.noTeamDamage() and c.players.api.isCoopPlayer(self) then
+			local by, vic = attackerId(attacker), c.players.api.netId(self)
+
+			if by and vic and by ~= vic and pvp.sameTeam(by, vic) then
+				return
+			end
+		end
+
 		-- Motion mine: every screen places its own copy, and co-op dropped the blast on the victim's screen (the
 		-- placer is a copy there). Each screen hurts only its own player; copies take nothing (no "hit" sent).
 		local mineSrc = ...
@@ -4109,6 +5954,20 @@ local function install()
 				kn = type(src) == "table" and src.class == "throwing_knife" or nil }
 			pvp.shot.kw = pvp.shot.kn and (src.coopWid or tostring(src)) or nil
 			pvp.shot.w = pvp.weaponOf(attacker, src, damageType)
+
+			-- Real HP modes (Roguelike): the hit leaves this screen in real numbers. The game scaled it by this save's
+			-- difficulty (bullets realPlayerDamage, the rest damageMult), and the victim's save may have another one
+			-- (Tim 2026-11-23: a Sniper did 44 instead of 54). Not a knife (unscaled) or the tazer mine's 200.
+			local dif = G.game and G.game.difficulty
+
+			if pvp.modeDef().realHp and dif and type(damage) == "number" and not pvp.shot.kn
+				and not (damageType == actor.DAMAGE_TYPE.LETHAL and damage >= 200) then
+				local dm = damageType == actor.DAMAGE_TYPE.BULLET and (dif.realPlayerDamage or dif.damageMult) or dif.damageMult
+
+				if dm and dm > 0 then
+					damage = damage / dm
+				end
+			end
 		end
 
 		-- Health option: this player takes 1/hp of every hit (the bar keeps its normal max). Not a knife: its PVP
@@ -4118,11 +5977,20 @@ local function install()
 			or (type(mineSrc) == "table" and mineSrc.class == "throwing_knife")
 			or (damageType == actor.DAMAGE_TYPE.LETHAL and type(damage) == "number" and damage >= 200)
 
-		if pvp.match and self == c.players[1] and (pvp.hp or 1) > 1 and type(damage) == "number" and not knife then
+		if pvp.match and self == c.players[1] and (pvp.hp or 1) > 1 and type(damage) == "number" and not knife
+			and not pvp.modeDef().realHp then -- Roguelike: the Health option raises max HP instead
 			damage = damage / pvp.hp
 		end
 
+		-- The mode's own rule for this player's damage (Roguelike's cards). Not the tazer mine's instant kill.
+		local lethal = damageType == actor.DAMAGE_TYPE.LETHAL and type(damage) == "number" and damage >= 200
+
+		if pvp.match and self == c.players[1] and pvp.modeDef().hurt and type(damage) == "number" and not lethal then
+			damage = pvp.modeDef().hurt(self, damage, attackerId(attacker))
+		end
+
 		local before = self.health
+		local full = type(damage) == "number" and damage or nil
 		local ret = { pcall(origDamage, self, damage, damageType, attacker, ...) }
 
 		pvp.shot = nil
@@ -4150,9 +6018,9 @@ local function install()
 				end
 
 				pvp.note(by, session.myId(), lost)
-				pvp.addHit(by, session.myId(), lost, w)
+				pvp.addHit(by, session.myId(), lost, w, full)
 				-- wn: for an older PVP's kill feed.
-				session.send({ t = "pdmg", by = by, vic = session.myId(), amt = lost, kill = kill or nil, w = w,
+				session.send({ t = "pdmg", by = by, vic = session.myId(), amt = lost, full = full, kill = kill or nil, w = w,
 					wn = kill and pvp.weaponName(w) or nil }, true)
 
 				if kill then
@@ -4218,6 +6086,7 @@ local function install()
 		-- Read by the takeDamage wrapper above while co-op's handler applies this same hit (it runs right after).
 		pvp.knifeHit = pvp.match and msg.kn and true or nil
 		pvp.hitWid = pvp.match and type(msg.w) == "string" and msg.w or nil
+		pvp.hitStatsBy = pvp.match and tonumber(msg.sf) or nil
 
 		if not pvp.match or not msg.dmg or msg.door or msg.ko then
 			return
@@ -4295,9 +6164,13 @@ local function install()
 		pvp.wipePurse()
 		pvp.fog = msg.fog and true or false
 		pvp.ric = msg.ric and true or false
-		pvp.hp = math.max(1, math.min(3, tonumber(msg.hp) or 1))
+		pvp.hp = pvp.snapHp(msg.hp)
+		pvp.wins = tonumber(msg.wins) and pvp.snapWins(msg.wins) or nil -- an older host: WINS
+		pvp.statReset()
+		pvp.pol = msg.pol and true or false -- an older host sends none: outlines off, as before
 		pvp.mode = pvp.modeOf(msg.mode)
 		pvp.kit = type(msg.kit) == "table" and msg.kit or nil
+		pvp.tn, pvp.td = pvp.snapTeams(msg.tn), msg.td ~= false -- an older host sends none: free for all
 	end)
 
 	session.on("prnd", function(msg)
@@ -4307,6 +6180,7 @@ local function install()
 
 		pvp.scored = true
 		pvp.roundWin = tonumber(msg.win)
+		pvp.statFlush(true) -- this round's shots reach the host before the match can end with it
 
 		if type(msg.kit) == "table" then
 			pvp.kit = msg.kit
@@ -4314,6 +6188,14 @@ local function install()
 
 		pvp.scoredAt = now()
 		pvp.nextAt = now() + (tonumber(msg.next) or NEXT_ROUND)
+		pvp.winsBonus = tonumber(msg.bonus)
+
+		if msg.lobby then
+			pvp.nextAt = nil -- the host goes back to the lobby after this round
+		elseif msg.hold then
+			pvp.matchChoice, pvp.nextAt = true, nil
+		end
+
 		pvp.loadPurse()
 
 		for _, row in ipairs(msg.rows or {}) do
@@ -4326,10 +6208,32 @@ local function install()
 				e.guns[id] = true
 			end
 
-			if (e.wins or 0) >= WINS then
+			if (e.wins or 0) >= pvp.winsNeeded() then
 				pvp.champion = row.n
 			end
 		end
+	end)
+
+	-- The host's Continue / Restart at the end of a match.
+	session.on("pchs", function(msg)
+		if not pvp.match or session.isHost() then
+			return
+		end
+
+		pvp.matchChoice, pvp.winsBonus, pvp.boardResult = nil, tonumber(msg.bonus), nil
+
+		if msg.cont then
+			pvp.champion = nil
+		else
+			pvp.statReset() -- a new game: the host published the last one's result and started over too
+			pvp.champion = nil
+		end
+
+		if type(msg.kit) == "table" then
+			pvp.kit = msg.kit
+		end
+
+		pvp.nextAt = now() + (tonumber(msg.next) or NEXT_ROUND)
 	end)
 
 	session.on("pmoney", function(msg)
@@ -4357,24 +6261,56 @@ local function install()
 			cm[i] = m.key
 		end
 
-		c.net.session.send({ t = "pver", v = VERSION, cm = cm }, true)
+		c.net.session.send({ t = "pver", v = VERSION, cm = cm, dlc = #pvp.dlcMaps() > 0 or nil }, true)
 	end
 
 	session.onState(function(state)
 		if state == "ready" and not c.net.session.isHost() then
 			sendVer()
 		end
+
+		-- Hosting starts as "listening"; "ready" again after someone joins. publishLobby sends only what changed.
+		if state == "listening" or state == "ready" then
+			pvp.publishLobby()
+		elseif state == "offline" then
+			pvp.lobbyView = nil
+		end
 	end)
+
+	-- Everyone: the host's choices, read-only, for the lobby screens. Never written into this machine's pvp.opts.
+	-- Labels arrive in English (the host's names) and get translated here.
+	if session.onLobby then
+		session.onLobby(function(lobby)
+			lobby = type(lobby) == "table" and lobby or {}
+			pvp.lobbyView = {
+				mode = lobby.mode,
+				modeLabel = lobby.modeLabel and T(lobby.modeLabel),
+				map = lobby.map,
+				mapLabel = lobby.mapLabel and T(lobby.mapLabel),
+				hp = lobby.hp,
+				wins = lobby.wins,
+				fog = lobby.fog == true,
+				ric = lobby.ric == true,
+				pol = lobby.pol == true,
+				teams = pvp.snapTeams(lobby.teams),
+				tdmg = lobby.tdmg ~= false,
+				rulesText = pvp.rulesText(lobby),
+			}
+		end)
+	end
+
+	pvp.publishLobby()
 
 	session.onPlayer(function(event, n)
 		if event == "joined" and c.net.session.isHost() then
 			c.net.session.send({ t = "pask" }, true)
+			pvp.placeJoiner(n)
 
 			-- Someone (re)joining mid-match only got pspawn at match start, so it played plain co-op on the PVP
 			-- map: no PVP rules, no damage. Only to that player; the others' board stays.
 			if pvp.match and pvp.asg and n then
-				c.net.session.send({ t = "pspawn", map = pvp.asgMap, spots = pvp.asg, fog = pvp.fog, ric = pvp.ric, hp = pvp.hp, mode = pvp.mode, kit = pvp.kit,
-					flag = pvp.flag }, true, n)
+				c.net.session.send({ t = "pspawn", map = pvp.asgMap, spots = pvp.asg, fog = pvp.fog, ric = pvp.ric, hp = pvp.hp, pol = pvp.pol, mode = pvp.mode,
+					kit = pvp.kit, flag = pvp.flag, wins = pvp.wins, tn = pvp.tn, td = pvp.td }, true, n)
 				pvp.pushRules()
 			end
 		end
@@ -4409,18 +6345,8 @@ local function install()
 
 		pvp.peerMaps = pvp.peerMaps or {}
 		pvp.peerMaps[msg.n] = set
-
-		-- The map screen was drawn before this answer: redraw it when the shared custom maps changed (only then, as
-		-- the redraw asks again).
-		local f = pvp.mapsFrame
-
-		if f and c.menu.frame == f and f.isValid and f:isValid() then
-			local ok, shared = pcall(pvp.sharedCustom)
-
-			if ok and table.concat(shared, ",") ~= pvp.mapsShown then
-				pvp.openMaps()
-			end
-		end
+		pvp.peerDlc = pvp.peerDlc or {}
+		pvp.peerDlc[msg.n] = msg.dlc == true
 	end)
 
 	session.on("pready", function(msg)
@@ -4610,9 +6536,10 @@ local function install()
 
 	-- No tips or tutorial popups in a match (e.g. "You have not unlocked this weapon yet" on every pickup).
 	local tc = G.tipController
-	if tc and not tc.pvpWrapped then
-		tc.pvpWrapped = true
-		local addTip = tc.addTip
+	-- The function under it kept across hot reloads (a flag stayed set while the reload put the original back).
+	if tc then
+		local addTip = tc.pvpAddTip or tc.addTip
+		tc.pvpAddTip = addTip
 		tc.addTip = function(self, ...)
 			if pvp.match then
 				return
@@ -4629,12 +6556,58 @@ local function install()
 		local w = type(msg.w) == "string" and msg.w or nil
 
 		pvp.note(msg.by, msg.vic, msg.amt)
-		pvp.addHit(msg.by, msg.vic, msg.amt, w)
+		pvp.addHit(msg.by, msg.vic, msg.amt, w, msg.full)
 
 		if msg.kill then
 			pvp.addKill(msg.by, msg.vic, w, type(msg.wn) == "string" and msg.wn or nil)
 		end
 	end)
+
+	-- Match stats: a joiner's shots and hits since its last report (pvp.statFlush). Capped: a peer's numbers.
+	session.on("pstat", function(msg)
+		local e = pvp.match and session.isHost() and pvp.statOf(msg.n)
+
+		if e then
+			e.shots = e.shots + math.max(0, math.min(1000, math.floor(tonumber(msg.s) or 0)))
+			e.hits = e.hits + math.max(0, math.min(1000, math.floor(tonumber(msg.h) or 0)))
+		end
+	end)
+
+	-- The host's match result (pvp.sendResult). Comes with or after "tomenu", so not match-gated.
+	session.on("pres", function(msg)
+		if session.isHost() or type(msg.r) ~= "table" or type(msg.r.players) ~= "table" then
+			return
+		end
+
+		local r = msg.r
+
+		r.rounds = type(r.rounds) == "table" and r.rounds or {}
+
+		for _, p in ipairs(r.players) do
+			if type(p) == "table" then
+				p.name = tostring(p.name or "")
+
+				for _, k in ipairs({ "n", "rounds", "kills", "deaths", "acc" }) do
+					p[k] = tonumber(p[k]) or 0
+				end
+			end
+		end
+
+		pvp.lastResult = pvp.localResult(r)
+		pvp.boardResult = pvp.match and pvp.matchChoice and pvp.lastResult or nil
+	end)
+
+	-- Match stats: this player's own shots, whatever the gun (weapon:fire; copies fire on this screen too: not theirs).
+	-- A fixed receiver object, removed first: a hot reload runs install again and would count every shot twice.
+	if weapons and weapons.EVENTS and weapons.EVENTS.FIRED then
+		G.PVP_STAT_RECV = G.PVP_STAT_RECV or {}
+		pcall(events.removeFunctionReceiver, events, G.PVP_STAT_RECV, weapons.EVENTS.FIRED)
+		events:addFunctionReceiver(G.PVP_STAT_RECV, function(_, w)
+			if pvp.match and type(w) == "table" and w.owner == c.players[1] then
+				pvp.statOwn("s")
+			end
+		end, weapons.EVENTS.FIRED)
+	end
 
 	-- A map the PVP mod didn't load (the normal map loader, a save) is a normal campaign level. The match ended
 	-- only when the map id changed, so the same map came up as PVP again. The host ends it before loading and
@@ -4658,6 +6631,29 @@ local function install()
 		end
 	end)
 
+	-- No saves during PVP (Tim 2026-11-22): the level-start autosave ("<Map> - Start") made a PVP match the newest
+	-- save, so the campaign's Continue loaded it. Every save path goes through game.beginSaving; quicksave asks canSave.
+	G.game.pvpBeginSaving = G.game.pvpBeginSaving or G.game.beginSaving
+	G.game.pvpCanSave = G.game.pvpCanSave or G.game.canSave
+
+	G.game.beginSaving = function(...)
+		if pvp.match or pvp.starting then
+			return
+		end
+
+		return G.game.pvpBeginSaving(...)
+	end
+
+	if G.game.pvpCanSave then
+		G.game.canSave = function(...)
+			if pvp.match or pvp.starting then
+				return false
+			end
+
+			return G.game.pvpCanSave(...)
+		end
+	end
+
 	session.on("pspawn", function(msg)
 		pvp.asg = msg.spots
 		pvp.asgMap = msg.map
@@ -4672,7 +6668,19 @@ local function install()
 		end
 
 		if tonumber(msg.hp) then
-			pvp.hp = math.max(1, math.min(3, tonumber(msg.hp)))
+			pvp.hp = pvp.snapHp(msg.hp)
+		end
+
+		if tonumber(msg.wins) then
+			pvp.wins = pvp.snapWins(msg.wins)
+		end
+
+		if msg.tn ~= nil then
+			pvp.tn, pvp.td = pvp.snapTeams(msg.tn), msg.td ~= false
+		end
+
+		if msg.pol ~= nil then
+			pvp.pol = msg.pol and true or false
 		end
 
 		-- Only the host's pspawn to a (re)joiner carries these; round-start pspawns leave them alone.
@@ -4703,15 +6711,27 @@ local function install()
 	end)
 
 	events:addFunctionReceiver({}, function()
-		c.log.guard("pvp map", pvp.onMap)
+		if pvp.roundReload and pvp.match then
+			pvp.roundReload = nil
+			c.log.guard("pvp new round", pvp.newRound)
+		else
+			c.log.guard("pvp map", pvp.onMap)
+		end
 	end, game.EVENTS.MAP_LOADED)
+
+	session.on("prld", function()
+		if not c.net.session.isHost() and pvp.match then
+			pvp.roundReload = true
+		end
+	end)
 
 	-- The zone, board and match state outlived the level: the red circle stayed on the main menu.
 	events:addFunctionReceiver({}, function()
 		c.log.guard("pvp menu end", pvp.endMatch)
 	end, game.EVENTS.RETURNING_TO_MAIN_MENU)
 
-	events:addFunctionReceiver({}, function()
+	-- A new round on the same match: after a reset, or after a round reload of a map that builds itself.
+	function pvp.newRound()
 		if not pvp.match then
 			return
 		end
@@ -4753,6 +6773,10 @@ local function install()
 		pvp.place()
 		pvp.stripUntil = now() + STRIP_FOR
 		pvp.placeUntil = now() + PLACE_FOR
+	end
+
+	events:addFunctionReceiver({}, function()
+		c.log.guard("pvp new round", pvp.newRound)
 	end, game.EVENTS.RESET_FINISHED)
 
 	table.insert(c.frameFns, function()
@@ -4809,7 +6833,53 @@ local function install()
 		end
 	end
 
-	local origRegen = playerActor.addHealthRegen
+	-- Nobody else's view cone (the flashlight-like light) in a match: it gave away where they look, through walls too.
+	-- The game turns cones back on in several places (NVG off, vent exit, handleViewConeState): all go through here.
+	local origCone = playerActor.enableViewCone
+
+	function playerActor.enableViewCone(self, ...)
+		if pvp.match and self ~= c.players[1] and c.players.api.isCoopPlayer(self) then
+			return self:disableViewCone()
+		end
+
+		return origCone(self, ...)
+	end
+
+	-- Teams: your teammates (and you) always outlined, every line in its team's colour (co-op's pointer hooks).
+	if c.pointer then
+		function c.pointer.lineShow(p)
+			local me = c.players[1]
+
+			return pvp.match and me ~= nil and pvp.sameTeam(c.players.api.netId(me), c.players.api.netId(p))
+		end
+
+		function c.pointer.lineTint(p)
+			local t = pvp.match and pvp.teamOf(c.players.api.netId(p))
+
+			return t and pvp.TEAMS[t].rgb or nil
+		end
+	end
+
+	-- Teams + fog of war: your fog map also gets what your teammates see. The game builds it from one viewpoint (the
+	-- fog buffer's owner, this screen's player); each standing teammate on that buffer is drawn into the same map from
+	-- their spot, keeping the brighter pixel, before the game blurs it. Enemies' sight never goes in.
+	local fowData = G.shadowMapping and G.shadowMapping.playerFOWBufferData
+	local origFow = fowData and (fowData.pvpOrigUpdate or fowData.updateShadowMap)
+
+	if origFow then
+		fowData.pvpOrigUpdate = origFow
+
+		function fowData.updateShadowMap(self, ...)
+			local r = { origFow(self, ...) }
+
+			if pvp.match and pvp.fog and (pvp.tn or 0) >= 2 then
+				c.log.guard("pvp team fog", pvp.teamFog, self, origFow)
+			end
+
+			return unpack(r)
+		end
+	end
+
 	local origRegenTick = playerActor.regenerateHealth
 
 	if origRegen then
@@ -4843,7 +6913,11 @@ local function install()
 	-- The zone (world space) is drawn right away, under everything. The rest goes into the co-op layout's zones
 	-- (c.layout, coop/layout.lua) before the co-op wrap (origFrame) flushes them, so both mods' lines share one stack.
 	function render.onFrameFinished(self, ...)
-		if pvp.match then
+		-- A co-op window over the level (the lobby from the pause menu's Players button): none of the match's
+		-- overlays on top of it.
+		local covered = c.menu and c.menu.isOpen and c.menu.isOpen()
+
+		if pvp.match and not covered then
 			c.log.guard("pvp zone", pvp.drawZone)
 			c.log.guard("pvp flag", pvp.drawFlag)
 
@@ -4858,12 +6932,18 @@ local function install()
 			c.log.guard("pvp feed", pvp.drawFeed)
 		end
 
-		return origFrame(self, ...)
-	end
+		local r = { origFrame(self, ...) }
 
-	-- Host-only button in the co-op lobby (older co-op without the list: no button).
-	if c.menu and c.menu.hostButtons then
-		table.insert(c.menu.hostButtons, { "PVP", pvp.open })
+		-- drawTop: over co-op's HUD too (Roguelike's card picker covers the objective and "Syncing" lines).
+		if pvp.match and not covered and pvp.modeDef().drawTop then
+			c.log.guard("pvp mode top", pvp.modeDef().drawTop)
+		end
+
+		if pvp.match and not covered and pvp.matchChoice then
+			c.log.guard("pvp match choice", pvp.drawMatchChoice)
+		end
+
+		return unpack(r)
 	end
 
 	-- Fog of War option: set where the game applies its own mutators (initWorld, right after initBaseSystems,

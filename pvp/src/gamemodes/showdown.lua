@@ -612,7 +612,13 @@ end
 -- Armor is free in the campaign, so its loadout tiles have no price. In a match an unbought one shows the
 -- same price tag as a gun (red when the purse is short); clicking it buys it.
 function pvp.armorTag(el)
+	--@iv2 start
 	local id = el.armorData and el.armorData.id
+	--@iv2 end
+	--@iv3 start
+	local data = el.armorData or el.armor -- IV3 LoadoutArmorSelectionNew keeps it in .armor
+	local id = data and data.id
+	--@iv3 end
 	local c = coop()
 	local e = c and pvp.match and id and pvp.entry(c.net.session.myId())
 

@@ -5,6 +5,7 @@ set -euo pipefail
 GAME="/c/Program Files (x86)/Steam/steamapps/common/Intravenous 2"
 DEST="$GAME/mods/coop"
 cd "$(dirname "$0")"
+python ../strip.py >/dev/null  # files/ is generated from src/
 if [[ "${1:-}" == "--remove" ]]; then rm -rf -- "$DEST"; echo "removed $DEST"; exit 0; fi
 python check.py >/dev/null || { python check.py; exit 1; }
 mkdir -p "$DEST"

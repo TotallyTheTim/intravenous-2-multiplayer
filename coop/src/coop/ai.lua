@@ -12,8 +12,13 @@ local function addCoopEnemies(npc)
 			npc:addEnemy(p)
 		end
 	end
+	--@iv2 start
 
 	npc.singleEnemy = #npc.enemies == 1
+	--@iv2 end
+	--@iv3 start
+	-- IV3: no singleEnemy field; goon:getEnemies() derives it from the enemies set.
+	--@iv3 end
 end
 
 if goon and goon.filterEnemies then
@@ -45,7 +50,12 @@ local function eachNPC(fn)
 	end
 
 	for _, npc in ipairs(world:getNPCs()) do
+		--@iv2 start
 		if npc.enemiesMap then
+		--@iv2 end
+		--@iv3 start
+		if npc.enemies and npc.enemies.has then -- IV3: enemies is an indexedSet (IV2: enemiesMap)
+		--@iv3 end
 			COOP.log.guard("npc", fn, npc)
 		end
 	end
@@ -59,7 +69,9 @@ function ai.onPlayerAdded(p)
 	eachNPC(function(npc)
 		if npc:passesEnemyFilter(p) then
 			npc:addEnemy(p)
+			--@iv2 start
 			npc.singleEnemy = #npc.enemies == 1
+			--@iv2 end
 		end
 	end)
 end
@@ -67,7 +79,9 @@ end
 function ai.onPlayerRemoved(p)
 	eachNPC(function(npc)
 		npc:removeEvaluatedEnemy(p)
+		--@iv2 start
 		npc.singleEnemy = #npc.enemies == 1
+		--@iv2 end
 	end)
 end
 
@@ -76,7 +90,12 @@ function ai.countTargeting(p)
 	local n = 0
 
 	eachNPC(function(npc)
+		--@iv2 start
 		if npc.enemiesMap[p:getID()] then
+		--@iv2 end
+		--@iv3 start
+		if npc.enemies:has(p) then
+		--@iv3 end
 			n = n + 1
 		end
 	end)
@@ -349,7 +368,13 @@ local function hookVision(id)
 			return orig(self, ...)
 		end
 
+		--@iv2 start
 		if id == "goon_idle" and not npc:advanceSightCheckDelay() then
+		--@iv2 end
+		--@iv3 start
+		-- IV3: every state's vision check waits for the sight-check delay (IV2: only goon_idle).
+		if not npc:advanceSightCheckDelay() then
+		--@iv3 end
 			return false
 		end
 
@@ -401,14 +426,28 @@ local function hookVision(id)
 		if best then
 			npc:setVisionEnemy(best)
 			npc:onRaycastHitTarget(best)
+		--@iv2 start
 		end
 
 		return true
+		--@iv2 end
+		--@iv3 start
+
+			-- IV3 callers bail when the vision check changed the state (alert.lua, alert_following.lua,
+			-- alert_perimeter_defense.lua), so return what IV3's own check returns.
+			return self ~= npc:getState()
+		end
+		--@iv3 end
 	end
 end
 
 hookVision("base_state")
+--@iv2 start
 hookVision("goon_idle")
+--@iv2 end
+--@iv3 start
+-- IV3: goon_idle has no own checkVisionEnemies any more (one version in base_state, actors/states/state.lua).
+--@iv3 end
 
 events:addFunctionReceiver(ai, function()
 	ai.forgetAll("new map")

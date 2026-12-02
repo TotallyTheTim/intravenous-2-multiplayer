@@ -366,6 +366,51 @@ do
 	end
 end
 
+--@iv3 start
+-- IV3 engine race: the sound thread swaps a channel's source for a fresh clone (sound_worker_thread, a stream whose
+-- effect changed) and releases the old one at once, but the main thread hears of the swap only in its next
+-- processResults. A play in between set the volume on the released source: "Cannot use object after it has been
+-- released" (sound_container.resetVolume, iv2_map3 mk4 pump, 2026-12-01). Co-op plays every teammate's weapon
+-- sounds too, so it hit more often. Until the new source arrives, calls on a released one are skipped.
+do
+	local okSC, SC = pcall(COOP.native.G.require, "engine/sound_container")
+
+	if okSC and type(SC) == "table" then
+		local function released(self)
+			local o = self.soundObj
+
+			return o ~= nil and not pcall(o.getVolume, o)
+		end
+
+		for _, k in ipairs({ "setPitch", "onPlayed", "setVolume", "resetVolume", "_updateSound" }) do
+			local orig = SC[k]
+
+			if type(orig) == "function" then
+				SC[k] = function(self, ...)
+					if released(self) then
+						return
+					end
+
+					return orig(self, ...)
+				end
+			end
+		end
+
+		local origPlaying = SC.isPlaying
+
+		if type(origPlaying) == "function" then
+			SC.isPlaying = function(self, ...)
+				if released(self) then
+					return (self.pendingPlays or 0) > 0
+				end
+
+				return origPlaying(self, ...)
+			end
+		end
+	end
+end
+
+--@iv3 end
 -- Player-facing text: the pixel font at a whole-number scale, on the layout's panels (coop/layout.lua).
 function log.textScale()
 	return COOP.layout.k()
@@ -402,6 +447,12 @@ gui.register("CoopHudLayer", {
 		log.guard("pointer", function()
 			COOP.pointer.draw()
 			COOP.pointer.drawBar()
+			--@iv3 start
+
+			if COOP.debug and COOP.debug.drawTruth then
+				COOP.debug.drawTruth()
+			end
+			--@iv3 end
 		end)
 		g.pop()
 		log.guard("hud layout", COOP.layout.flush, { mates = true })

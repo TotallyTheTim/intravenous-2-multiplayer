@@ -3,6 +3,7 @@
 import pathlib, re, shutil, subprocess, sys
 
 root = pathlib.Path(__file__).parent
+sys.path.insert(0, str(root.parent)); import strip; strip.sync()  # files/ is generated from src/ (one source for IV2 + IV3)
 if subprocess.run([sys.executable, "check.py"], cwd=root, capture_output=True).returncode != 0:
     sys.exit("syntax check failed: run python check.py")
 

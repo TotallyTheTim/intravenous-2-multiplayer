@@ -217,7 +217,12 @@ end
 -- lasts one launch (coop/files/main.lua reads and deletes it), so the player's own mod settings never change. Steam
 -- starts the game again RELAUNCH_WAIT s after this one quits (a launch while the old process lives is ignored).
 mods.RELAUNCH_WAIT = 10
+--@iv2 start
 mods.APP_ID = 2608270
+--@iv2 end
+--@iv3 start
+mods.APP_ID = 4890770 -- IV3 Borderline (IV2: 2608270)
+--@iv3 end
 
 function mods.canRestart()
 	return session.isClient() and session.kind == "steam" and session.joinTarget ~= nil and mods.hostDiff ~= nil
@@ -230,7 +235,12 @@ function mods.restartMatching()
 	end
 
 	local dir = G.os.getenv("APPDATA")
+	--@iv2 start
 	local f = dir and G.io.open(dir .. "/intravenous2/coop_skip_once.txt", "wb")
+	--@iv2 end
+	--@iv3 start
+	local f = dir and G.io.open(dir .. "/intravenous3_borderline/coop_skip_once.txt", "wb")
+	--@iv3 end
 
 	if not f then
 		COOP.log.error("mods: can't write the skip list")

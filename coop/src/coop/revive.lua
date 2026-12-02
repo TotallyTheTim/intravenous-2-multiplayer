@@ -82,7 +82,15 @@ end
 
 local function showCircle(body, frac)
 	if not ui.circle then
+		--@iv2 start
 		ui.circle = COOP.native.G.outlinedCircleRender.new(72, 6, 3, circleColors()) -- not in the mod sandbox
+		--@iv2 end
+		--@iv3 start
+		-- IV3 order: radius, thickness, outline colour, fill colour(s), outline thickness (IV2: thickness 3 came third).
+		local out, fill, fill2 = circleColors()
+
+		ui.circle = COOP.native.G.outlinedCircleRender.new(72, 6, out, fill, fill2, 3) -- not in the mod sandbox
+		--@iv3 end
 	end
 
 	if not ui.shown then

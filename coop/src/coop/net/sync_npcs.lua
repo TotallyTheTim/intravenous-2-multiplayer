@@ -147,7 +147,12 @@ end
 own.register("npc", {
 	list = npcList,
 	match = function(e)
+		--@iv2 start
 		return (e.NPC or e.enemiesMap) and synced(e)
+		--@iv2 end
+		--@iv3 start
+		return (e.NPC or (e.enemies and e.enemies.has)) and synced(e) -- IV3: enemies set (IV2: enemiesMap)
+		--@iv3 end
 	end,
 	goon = true,
 	save = saveNPC,

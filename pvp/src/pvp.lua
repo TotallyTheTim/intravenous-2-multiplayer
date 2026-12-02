@@ -41,7 +41,14 @@ do
 	g = g and g.G
 
 	for id in pairs(g and g.weapons and g.weapons.registeredByID or {}) do
+		--@iv2 start
 		BASE_GUN[id] = id ~= "rogue" or nil -- Roguelike's own gun: a hot reload finds it registered
+		--@iv2 end
+		--@iv3 start
+		-- Roguelike's own guns ("rogue", "rogue_shotgun", ...): registered by now when this runs again (hot reload, a later
+		-- load), and they rolled into Gunfight kits and Gun Game ladders.
+		BASE_GUN[id] = not id:find("^rogue") or nil
+		--@iv3 end
 	end
 
 	for id in pairs(g and g.weapons and g.weapons.registeredModsByID or {}) do
@@ -324,8 +331,14 @@ local RU = {
 	["Fake Corpse"] = "Ложный труп",
 	["Dropping below 50% health leaves a corpse of you, jumps you away from it and drops you prone, nearly invisible and immune for 0.5 s. You fade back in over 5 s, or at once by standing up. Your health bar reads empty to others for 2 s. Once a round per card. Extra cards: +0.25 s immune, 30 units farther."] = "При падении ниже 50% здоровья оставляет твой труп, отбрасывает тебя от него и кладёт на землю: почти невидим и неуязвим 0,5 с. Проявляешься за 5 с или сразу, если встанешь. Для других твоя полоска здоровья пуста 2 с. Раз за раунд на карту. Доп. карты: +0,25 с неуязвимости, на 30 единиц дальше.",
 	["Dolphin Dive"] = "Рыбка",
+	--@iv2 start
 	["IV 3 Prone"] = "IV 3: лёжа",
 	["Shoot while lying prone, once you're fully down (not while getting down or up). While prone: half the accuracy, half the fire rate, reloads take twice as long."] = "Стреляй лёжа, когда уже полностью лёг (не пока ложишься или встаёшь). Лёжа: вдвое ниже точность, вдвое ниже скорострельность, перезарядка вдвое дольше.",
+	--@iv2 end
+	--@iv3 start
+	["Prone shooting"] = "Стрельба лёжа",
+	["Shoot while lying prone, once you're fully down (not while getting down or up)."] = "Стреляй лёжа, когда уже полностью лёг (не пока ложишься или встаёшь).",
+	--@iv3 end
 	["Going prone while sprinting dives you forward as far as a Lunge, without hitting anyone."] = "Если лечь на бегу, нырнёшь вперёд на расстояние выпада, никого не задевая.",
 	["Spray and Pray"] = "Пали и молись",
 	["Adds a full-auto mode. Twice the bullets, half the damage each, 50% more fire rate, 30% less accurate, 30% slower bullets."] = "Добавляет автоматический режим. Вдвое больше пуль, вдвое меньше урона каждой, +50% скорострельности, точность на 30% ниже, пули на 30% медленнее.",
@@ -1581,23 +1594,49 @@ function pvp.maps()
 	local list = {}
 
 	for _, name in ipairs(items) do
+		--@iv2 start
 		local id = name:match("^(iv2_map.*)%.gdsmap$")
+		--@iv2 end
+		--@iv3 start
+		-- IV2's campaign maps (the IV2 port's), and IV3's own (iv3_prologue_1 ...).
+		local id = name:match("^(iv2_map.*)%.gdsmap$") or name:match("^(iv3_.*)%.gdsmap$")
+		--@iv3 end
 
 		if id and not id:find("intro") then
 			list[#list + 1] = id
 		end
 	end
 
+	--@iv2 start
 	-- Mission order: by the number in the ID (iv2_map3 before iv2_map10), then the rest of the ID.
+	--@iv2 end
+	--@iv3 start
+	-- IV2's maps first, in mission order (by the number in the ID: iv2_map3 before iv2_map10), then IV3's by ID.
+	--@iv3 end
 	local function key(id)
 		local num, rest = id:match("^iv2_map(%d+)(.*)$")
 
+		--@iv2 start
 		return tonumber(num) or 999, rest or id
+		--@iv2 end
+		--@iv3 start
+		return id:find("^iv3_") and 1 or 0, tonumber(num) or 999, rest or id
+		--@iv3 end
 	end
 
 	table.sort(list, function(a, b)
+		--@iv2 start
 		local na, ra = key(a)
 		local nb, rb = key(b)
+		--@iv2 end
+		--@iv3 start
+		local ga, na, ra = key(a)
+		local gb, nb, rb = key(b)
+
+		if ga ~= gb then
+			return ga < gb
+		end
+		--@iv3 end
 
 		if na ~= nb then
 			return na < nb
@@ -2097,7 +2136,12 @@ function pvp.endMatch()
 	for _, p in ipairs(coop() and coop().players.api.all() or {}) do
 		if p.pvpNoCone then
 			p.pvpNoCone = nil
+			--@iv2 start
 			coop().log.guard("pvp cone on", p.handleViewConeState, p)
+			--@iv2 end
+			--@iv3 start
+			coop().log.guard("pvp cone on", p.handleViewConeState or p.enableViewCones, p)
+			--@iv3 end
 		end
 	end
 	local c = coop()
@@ -3623,8 +3667,75 @@ function pvp.knifeContacts(c)
 	end
 end
 
+--@iv2 start
 function pvp.tick()
 	local c = coop()
+--@iv2 end
+--@iv3 start
+-- IV3 aims a shot down only at an aim target (an AIMABLE object under the cursor while aiming: goons). Players aren't
+-- one, so every shot at a player flew flat at chest height and passed over a prone one: prone players couldn't be hit
+-- by anyone standing (Tim, 2026-12-02). In a live round every enemy (not your own team) is an aim target on this
+-- screen, like a goon: aim at them and the shot goes down to their height. Off again between rounds and after a match.
+local function setAimable(p, on)
+	local w = G.game.worldObject
+
+	if p.pvpAimWorld ~= w then
+		p.pvpAimable, p.pvpAimWorld = nil, w
+	end
+
+	if on == (p.pvpAimable == true) then
+		return
+	end
+
+	if on then
+		p.aimableQuadTree = w and w.getAimableObjectQuadTree and w:getAimableObjectQuadTree()
+
+		if p.aimableQuadTree and p.makeAimable then
+			p:makeAimable()
+			p.pvpAimable = true
+		end
+	else
+		if p.makeUnaimable then
+			p:makeUnaimable()
+		end
+
+		p.pvpAimable = nil
+	end
+end
+
+function pvp.updateAimTargets(c)
+	local me = c.players[1]
+	local live = pvp.match and pvp.phase == "live"
+	local myN = c.net.session.myId()
+
+	for _, p in ipairs(c.players.api.all()) do
+		if p ~= me then
+			setAimable(p, live and up(p) and not pvp.sameTeam(myN, c.players.api.netId(p)) or false)
+		end
+	end
+end
+
+-- An aim target is aimed at where it stands (the game's playerActor.getAimPos is the player's own aim point).
+if playerActor.pvpAimPos == nil then
+	local origAimPos = playerActor.getAimPos
+
+	playerActor.pvpAimPos = origAimPos
+	playerActor.getAimPos = function(self, ...)
+		if self.pvpAimable then
+			return self.x, self.y
+		end
+
+		return origAimPos(self, ...)
+	end
+end
+
+function pvp.tick()
+	local c = coop()
+
+	if c then
+		c.log.guard("pvp aim targets", pvp.updateAimTargets, c)
+	end
+--@iv3 end
 
 	if not (c and pvp.match) then
 		return
@@ -3638,7 +3749,13 @@ function pvp.tick()
 	for _, p in ipairs(c.players.api.all()) do
 		if p ~= me and not p.pvpNoCone then
 			p.pvpNoCone = true
+			--@iv2 start
 			c.log.guard("pvp cone off", p.disableViewCone, p)
+			--@iv2 end
+			--@iv3 start
+			-- IV3: no per-player cone light, a flag instead (disableViewCones / enableViewCones)
+			c.log.guard("pvp cone off", p.disableViewCone or p.disableViewCones, p)
+			--@iv3 end
 		end
 	end
 
@@ -4644,7 +4761,12 @@ function pvp.extraGear()
 	local g, m = {}, {}
 
 	for id in pairs(weapons.registeredByID or {}) do
+		--@iv2 start
 		if not BASE_GUN[id] and id ~= "rogue" then
+		--@iv2 end
+		--@iv3 start
+		if not BASE_GUN[id] and not id:find("^rogue") then -- the Rogue's guns are this mod's own, never in other modes
+		--@iv3 end
 			g[#g + 1] = id
 		end
 	end
@@ -5154,22 +5276,45 @@ function pvp.mapChoices()
 		t[#t + 1] = id
 	end
 
+	--@iv2 start
 	for _, list in ipairs({ made, own, rest }) do
+	--@iv2 end
+	--@iv3 start
+	-- group: the heading the lobby's map list shows above each kind (Tim, 2026-12-01).
+	for i, list in ipairs({ made, own, rest }) do
+	--@iv3 end
 		for _, id in ipairs(list) do
 			local src = pvp.mapSource(id, true)
 
+			--@iv2 start
 			out[#out + 1] = { id = id, label = pvp.mapLabel(id, seen, src:sub(1, 3) == "by "), shared = shared[id] == true, custom = true, source = src }
+			--@iv2 end
+			--@iv3 start
+			out[#out + 1] = { id = id, label = pvp.mapLabel(id, seen, src:sub(1, 3) == "by "), shared = shared[id] == true, custom = true, source = src,
+				group = i == 1 and "PVP maps" or "Custom maps" }
+			--@iv3 end
 		end
 	end
 
 	for _, id in ipairs(pvp.maps()) do
+		--@iv2 start
 		out[#out + 1] = { id = id, label = pvp.mapLabel(id, seen), shared = true, custom = false, source = "built-in" }
+		--@iv2 end
+		--@iv3 start
+		out[#out + 1] = { id = id, label = pvp.mapLabel(id, seen), shared = true, custom = false, source = "built-in",
+			group = id:find("^iv3_") and "IV3 maps" or "IV2 maps" }
+		--@iv3 end
 	end
 
 	local dlc = pvp.dlcShared()
 
 	for _, id in ipairs(pvp.dlcMaps()) do
+		--@iv2 start
 		out[#out + 1] = { id = id, label = pvp.mapLabel(id, seen), shared = dlc, custom = false, source = "DLC" }
+		--@iv2 end
+		--@iv3 start
+		out[#out + 1] = { id = id, label = pvp.mapLabel(id, seen), shared = dlc, custom = false, source = "DLC", group = "IV1 Remaster maps (DLC)" }
+		--@iv3 end
 	end
 
 	return out
@@ -5597,9 +5742,19 @@ local function install()
 	installed = true
 	G.PVP = pvp
 
+	--@iv2 start
 	local armorTile = gui.getClassTable and gui.getClassTable("LoadoutArmorSelection")
 
 	if armorTile and armorTile.onPick then
+	--@iv2 end
+	--@iv3 start
+	-- IV3 builds LoadoutArmorSelectionNew (armor in .armor, redrawn by updateVisuals); IV2's LoadoutArmorSelection
+	-- class still exists but isn't used. Hook both so Showdown's armor tags and purchases work on either.
+	for _, armorClass in ipairs({ "LoadoutArmorSelection", "LoadoutArmorSelectionNew" }) do
+	local armorTile = gui.getClassTable and gui.getClassTable(armorClass)
+
+	if armorTile and rawget(armorTile, "onPick") then
+	--@iv3 end
 		local origPick = armorTile.onPick
 
 		function armorTile.onPick(self, ...)
@@ -5618,16 +5773,30 @@ local function install()
 		end
 	end
 
+	--@iv2 start
 	if armorTile and armorTile.updateArmorSprite then
 		local origSprite = armorTile.updateArmorSprite
 
 		function armorTile.updateArmorSprite(self, ...)
+	--@iv2 end
+	--@iv3 start
+	local spriteName = rawget(armorTile or {}, "updateArmorSprite") and "updateArmorSprite"
+		or rawget(armorTile or {}, "updateVisuals") and "updateVisuals"
+
+	if armorTile and spriteName then
+		local origSprite = armorTile[spriteName]
+
+		armorTile[spriteName] = function(self, ...)
+	--@iv3 end
 			origSprite(self, ...)
 
 			if pvp.match then
 				c.log.guard("pvp armor tag", pvp.armorTag, self)
 			end
 		end
+	--@iv3 start
+	end
+	--@iv3 end
 	end
 
 	for id, data in pairs(weapons.registeredByID) do

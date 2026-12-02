@@ -77,6 +77,7 @@ local function optionKey(obj, option)
 	return nil
 end
 
+--@iv2 start
 local origAttempt = objectSelector.attemptInteract
 
 function objectSelector.attemptInteract(self, p, optIndex, ...)
@@ -85,13 +86,37 @@ function objectSelector.attemptInteract(self, p, optIndex, ...)
 	if p == P[1] and p == game.playerActor and not context.inSwap() and online() and #list > 0 then
 		local obj = list[self.objectIndex] and list[self.objectIndex]:getInteractObject()
 		local id = obj and obj.getID and obj:getID()
+--@iv2 end
+--@iv3 start
+-- IV3: taps run objectSelector:handleInteractBegin -> _performAction directly and holds run attemptInteract ->
+-- _performAction (IV2 went through attemptInteract with objectIndex/interactionIndex). _performAction(p, obj,
+-- option) is the one place every interaction passes, with the object and option already chosen.
+local origAttempt = objectSelector._performAction
+
+function objectSelector._performAction(self, p, obj, option, ...)
+	if p == P[1] and p == game.playerActor and not context.inSwap() and online() and obj then
+		local id = obj.getID and obj:getID()
+--@iv3 end
 
 		-- Player bodies have different IDs on each side; their only option (revive) has its own message.
 		-- Dropped guns go by their network tag (coop/net/sync_players.lua): their IDs differ per machine.
 		if id and not P.api.isCoopPlayer(obj) then
+			--@iv2 start
 			local option = obj:getInteractOptions(p).options[optIndex or self.interactionIndex]
 
 			session.send({ t = "int", id = id, wid = obj.coopWid, opt = optIndex or self.interactionIndex,
+			--@iv2 end
+			--@iv3 start
+			local optIndex
+
+			for i, o in ipairs(obj:getInteractOptions(p).options) do
+				if o == option then
+					optIndex = i
+				end
+			end
+
+			session.send({ t = "int", id = id, wid = obj.coopWid, opt = optIndex,
+			--@iv3 end
 				oid = option and option.id, ok = optionKey(obj, option) }, true)
 		end
 
@@ -105,7 +130,12 @@ function objectSelector.attemptInteract(self, p, optIndex, ...)
 
 	-- The interaction is already on its way as "int"; door actions it performs aren't sent again as "dact".
 	sw.sendingInt = true
+	--@iv2 start
 	local r = { pcall(origAttempt, self, p, optIndex, ...) }
+	--@iv2 end
+	--@iv3 start
+	local r = { pcall(origAttempt, self, p, obj, option, ...) }
+	--@iv3 end
 	sw.sendingInt = false
 
 	if not r[1] then
@@ -2212,6 +2242,16 @@ do
 		end
 
 		COOP.log.guard("cutscene objectives", sw.catchUpObjectives, id)
+		--@iv3 start
+
+		-- IV3: cutscene.state:start returns at once while game.playerActor is dead (IV2 didn't check), and the
+		-- cutscene.start hook that revived us (coop/players.lua) runs only after that: a dead joiner never got the
+		-- scene and stayed dead. Revive first, like the host does before it sends "cs".
+		if p.dead then
+			COOP.log.guard("cutscene revive", P.api.reviveAll)
+		end
+
+		--@iv3 end
 		sw.applyingCutscene = true
 		COOP.log.info(string.format("cutscene %s: start from the host, P%s at %.0f,%.0f", tostring(id), tostring(session.myId()), p.x, p.y))
 		COOP.log.guard("cutscene " .. tostring(id), cstate.start, cstate, id)

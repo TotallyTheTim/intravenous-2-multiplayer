@@ -64,7 +64,12 @@ if ffi and steam.available then
 		local u, p = S.SteamAPI_GetHSteamUser(), S.SteamAPI_GetHSteamPipe()
 
 		mm = S.SteamAPI_ISteamClient_GetISteamMatchmaking(client, u, p, "SteamMatchMaking009")
+		--@iv2 start
 		utils = S.SteamAPI_ISteamClient_GetISteamUtils(client, p, "SteamUtils009")
+		--@iv2 end
+		--@iv3 start
+		utils = S.SteamAPI_ISteamClient_GetISteamUtils(client, p, "SteamUtils011")
+		--@iv3 end
 		assert(mm ~= nil and utils ~= nil, "matchmaking interfaces unavailable")
 		-- Resolve every export now: a mock built without lobbies fails here, not halfway through a join.
 		assert(S.SteamAPI_ISteamMatchmaking_GetLobbyByIndex and S.SteamAPI_ISteamUtils_GetAPICallResult)
@@ -119,7 +124,12 @@ local function poll()
 	end
 end
 
+--@iv2 start
 -- Workshop votes (ISteamUGC, STEAMUGC_INTERFACE_VERSION010: the version the game exe asks for, so it matches this
+--@iv2 end
+--@iv3 start
+-- Workshop votes (ISteamUGC, STEAMUGC_INTERFACE_VERSION021: the version the game exe asks for, so it matches this
+--@iv3 end
 -- old steam_api64's flat vtable). The rating prompt (coop/menu_lobby.lua) asks for the user's own vote on our items.
 local CB_SET_VOTE, CB_GET_VOTE = 3408, 3409 -- SetUserItemVoteResult_t, GetUserItemVoteResult_t
 local ugc
@@ -134,7 +144,12 @@ if lobby.available then
 	]])
 	pcall(function()
 		local u = S.SteamAPI_ISteamClient_GetISteamUGC(S.SteamClient(), S.SteamAPI_GetHSteamUser(), S.SteamAPI_GetHSteamPipe(),
+			--@iv2 start
 			"STEAMUGC_INTERFACE_VERSION010")
+			--@iv2 end
+			--@iv3 start
+			"STEAMUGC_INTERFACE_VERSION021")
+			--@iv3 end
 
 		assert(u ~= nil and S.SteamAPI_ISteamUGC_SetUserItemVote)
 		ugc = u

@@ -131,6 +131,88 @@ function debug.press(key)
 	G.love.keypressed(key, key, false)
 	G.love.keyreleased(key, key)
 end
+--@iv3 start
+
+-- Keys held down through the same pipeline (movement and sprint are press/release driven: the press sets the
+-- move state, the release clears it): debug.hold({ "a", "lshift" }, 1.5). Released after `secs` (real time), or
+-- at once by debug.hold() with no keys. A new hold first releases what the last one still holds.
+local held = {}
+
+function debug.hold(keys, secs)
+	local G = COOP.native.G
+
+	for k in pairs(held) do
+		G.love.keyreleased(k, k)
+		held[k] = nil
+	end
+
+	if not keys then
+		return
+	end
+
+	local untilT = love.timer.getTime() + (secs or 1)
+
+	for _, k in ipairs(keys) do
+		held[k] = untilT
+		G.love.keypressed(k, k, false)
+	end
+end
+
+-- Ground truth for sync videos (test builds, two games on one PC): the owner writes where it really is every frame
+-- (debug.truthWrite = true, file truth.txt in the shared save folder) and the other game draws a green ring there over
+-- its copy (debug.truthShow = true). No network in between: what a ping of 0 would show.
+function debug.drawTruth()
+	if not debug.truthShow then
+		return
+	end
+
+	local G = COOP.native.G
+	local src = G.love.filesystem.read("truth.txt")
+	-- the owner may be mid-write (a cut line): skip that frame
+	local x, y -- not "src and src:match(...)": an and-expression keeps only the first of match's two values
+
+	if src then
+		x, y = src:match("^(%-?[%d.]+) (%-?[%d.]+)$")
+	end
+
+	x, y = tonumber(x), tonumber(y)
+
+	-- read mid-write (empty or cut): keep the last good one, or the ring flickers away most frames
+	if x and y then
+		debug.truthLast = { x, y }
+	elseif debug.truthLast then
+		x, y = debug.truthLast[1], debug.truthLast[2]
+	else
+		return
+	end
+
+	local sx, sy = (x - camera.x) * camera.scaleX, (y - camera.y) * camera.scaleY -- as pointer.lua
+	local r = math.max(10, math.floor(9 * (camera.scaleX or 1)))
+
+	love.graphics.setLineWidth(3)
+	love.graphics.setColorRaw(0.2, 1, 0.3, 0.95)
+	love.graphics.circle("line", sx, sy, r)
+	love.graphics.setColorRaw(0.2, 1, 0.3, 0.5)
+	love.graphics.circle("fill", sx, sy, 3)
+end
+
+table.insert(COOP.frameFns, function()
+	if debug.truthWrite and COOP.players[1] then
+		COOP.native.G.love.filesystem.write("truth.txt", string.format("%.2f %.2f", COOP.players[1].x, COOP.players[1].y))
+	end
+end)
+
+table.insert(COOP.frameFns, function()
+	local now = love.timer.getTime()
+
+	for k, t in pairs(held) do
+		if now >= t then
+			held[k] = nil
+			COOP.native.G.love.keyreleased(k, k)
+		end
+	end
+end)
+--@iv3 end
 
 -- Aim without the real mouse (no window focus or input takeover): while set, this screen's player looks at the
 -- point or object instead of the cursor. Looking and aiming (aim line, shots) both read camera:mousePosition; this

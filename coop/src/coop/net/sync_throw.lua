@@ -88,9 +88,24 @@ session.on("thr", function(msg)
 
 		o:assignID()
 		o:onPlacedIntoMap()
+		--@iv2 start
 		o:setDepth(25)
 		o:setZ(190)
 		o:setThrower(r)
+		--@iv2 end
+		--@iv3 start
+
+		-- IV3: no setDepth on throwables (the copy errored here, so a teammate's grenade never showed up or went off
+		-- on other screens); the game's own throw does performGenericThrowSetup (height, thrower, not landed).
+		if o.performGenericThrowSetup then
+			o:performGenericThrowSetup(r)
+		else
+			o:setDepth(25)
+			o:setZ(190)
+			o:setThrower(r)
+		end
+
+		--@iv3 end
 		o:makePhysical()
 		o:setUsePhysObjectAngle(false)
 		-- thr carries linear velocity (after the thrower's applyForce), not a force. applyForce(vx,vy) made

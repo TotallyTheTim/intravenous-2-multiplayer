@@ -4,6 +4,7 @@
 import pathlib, re, shutil
 
 root = pathlib.Path(__file__).resolve().parents[1]  # repo root: coop/ and pvp/
+import sys; sys.path.insert(0, str(root)); import strip; strip.sync()  # files/ is generated from src/ (one source for IV2 + IV3)
 coop = root / "coop"
 zombies = root.parent / "zombies"
 main = (coop / "files" / "main.lua").read_text(encoding="utf-8")

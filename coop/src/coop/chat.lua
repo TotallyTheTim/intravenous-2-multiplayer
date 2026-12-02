@@ -143,6 +143,26 @@ function chat.say(s)
 	s = session.cleanName(s, chat.MAX_BYTES):match("^%s*(.-)%s*$")
 
 	if s == "" or not session.role then
+		--@iv3 start
+		return
+	end
+
+	-- "/smooth [n]": how teammates move on this screen (coop/net/sync_players.lua sp.STRATS), for trying them in a real
+	-- game. Only this screen changes; each player picks their own. No number: show the current one.
+	local smoothArg = s:match("^/smooth%s*(%d*)$")
+
+	if smoothArg then
+		local sp = COOP.net.players
+		local n = tonumber(smoothArg)
+
+		if n and sp.STRATS[n] then
+			sp.STRAT = n
+		end
+
+		COOP.notify(string.format("Teammate smoothing %d: %s (/smooth 1 capped, 20 light, 24 scales with ping, 0 original)",
+			sp.STRAT, sp.STRATS[sp.STRAT].name), 8)
+
+		--@iv3 end
 		return
 	end
 

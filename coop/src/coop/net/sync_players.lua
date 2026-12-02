@@ -964,11 +964,25 @@ function playerActor.setState(self, state, ...)
 		-- The vault itself too (start, end, height, wall type): a copy whose own wall search failed (another
 		-- player type, its gun, a spot a few units off) still vaults (Tim's IV1 playtest 2026-11-22: copies just
 		-- slid through walls and doorways).
+		--@iv2 start
 		local c = self.climbCoords or {}
 		local wall = type(c[6]) == "table" and c[6].id or nil
 
 		session.send({ t = "climb", x = self.x, y = self.y, lx = self.lookNormalX, ly = self.lookNormalY,
 			c = c[1] and { c[1], c[2], c[3], c[4], c[5] } or nil, w = wall }, true)
+		--@iv2 end
+		--@iv3 start
+		-- IV3: handleClimb clears climbCoords (resetClimbableWall) right before this setState, so the vault is read
+		-- off the climbing state itself: start, end, duration (normal / fast / high) and the wall. Every message
+		-- before this fix had no coords and copies never vaulted (they slid through, pushed back and forth).
+		local c = self.climbCoords or {}
+		local wallData = state.climbWallData or c[6]
+		local wall = type(wallData) == "table" and wallData.id or nil
+
+		session.send({ t = "climb", x = self.x, y = self.y, lx = self.lookNormalX, ly = self.lookNormalY,
+			c = c[1] and { c[1], c[2], c[3], c[4], c[5] } or nil, w = wall,
+			s = state.startX and { state.startX, state.startY, state.endX, state.endY, state.startClimbDuration } or nil }, true)
+		--@iv3 end
 	end
 
 	local bashing = state and state.id == "player_closet_bashing" and P.api.isCoopPlayer(self) and closetOf(self)
@@ -1018,6 +1032,51 @@ session.on("cbash", function(msg)
 	end
 end)
 
+--@iv3 start
+-- The owner's vault as it was (msg.s: start, end, duration), on the copy: same path, same length, same animation.
+-- Latency: the message left when the owner's vault started, so the copy starts skipped ahead by half the ping and
+-- plays the animation that much faster: both land at the same moment (Tim 2026-12-01: start the copy where the
+-- owner is now). Skipping is capped at 40 % of the vault.
+function sp.replayVault(r, msg)
+	local sx, sy, ex, ey, dur = unpack(msg.s)
+	local main = r:getStateObject("player_main_state")
+	local st = r:getStateObject("player_climbing_over_wall")
+
+	if not (main and st and r.avatar) then
+		return false
+	end
+
+	if r.state ~= main and r.returnToNormal then
+		r:returnToNormal()
+	end
+
+	local NG = COOP.native.G
+	local playerAvatar, tdas = NG.playerAvatar, NG.tdas
+	local wall = msg.w and walls and walls.getData and walls:getData(msg.w) or false
+	local ping = tonumber(session.pingTo(msg.n)) or 0
+	local skip = math.min(dur * 0.4, math.max(0, ping / 2000))
+	local anim, playback = playerAvatar.ANIM_CLIMB_OVER_WALL, main.climbPlayback
+
+	if dur >= (main.climbDurationHigh or 2) then
+		anim, playback = playerAvatar.ANIM_CLIMB_OVER_HIGH_WALL, 0.4
+	elseif main.climbDurationFast and math.abs(dur - main.climbDurationFast) < 0.01 then
+		playback = main.climbPlaybackFast
+	end
+
+	r:attemptCancelReload()
+	st:setClimbDuration(dur)
+	st:setStartPos(sx, sy)
+	st:setEndPos(ex, ey)
+	st:setClimbWallData(wall)
+	r.avatar:setAnimation(anim, playback * dur / math.max(0.05, dur - skip), tdas.ANIMATION_TYPES.PLAYONCE, true)
+	r:resetClimbableWall()
+	r:setState(st)
+	st.climbDuration = dur - skip -- the state's own update moves the copy along start -> end by this countdown
+
+	return r.state == st
+end
+
+--@iv3 end
 session.on("climb", function(msg)
 	local r = P.api.actorFor(msg.n)
 
@@ -1029,6 +1088,7 @@ session.on("climb", function(msg)
 	r.lookNormalX, r.lookNormalY = msg.lx, msg.ly
 
 	context.run(r, KEYBOARD, function()
+		--@iv2 start
 		local ok = r.state and r.state.handleClimb and r:findClimbableWall() and r.state:handleClimb()
 		local how = "own wall check"
 
@@ -1036,18 +1096,53 @@ session.on("climb", function(msg)
 		local wall = not ok and type(msg.c) == "table" and msg.w and walls and walls.getData and walls:getData(msg.w)
 
 		if wall and tonumber(msg.c[5]) then
+		--@iv2 end
+		--@iv3 start
+		-- IV3: the wall check is a physics sensor that needs two frames (setupClimbEval -> evalClimbableWall), so
+		-- a copy can't check on the spot (IV2: findClimbableWall). Replay the owner's vault as it was.
+		local ok, how = false, "owner's coords"
+
+		if type(msg.s) == "table" and tonumber(msg.s[5]) then
+			ok, how = COOP.log.guard("climb replay", sp.replayVault, r, msg), "owner's vault"
+		elseif type(msg.c) == "table" and tonumber(msg.c[5]) then
+		--@iv3 end
 			if not (r.state and r.state.canClimb) and r.returnToNormal then
 				r:returnToNormal()
 			end
 
+			--@iv2 start
 			r.climbCoords = { msg.c[1], msg.c[2], msg.c[3], msg.c[4], msg.c[5], wall }
 			r.climbAvailable = true
 			ok = r.state and r.state.handleClimb and r.state:handleClimb()
 			how = "owner's coords"
+			--@iv2 end
+			--@iv3 start
+			-- [6] is the wall for a wall vault, false for an obstacle (IV3 setupClimbEval). Filled in place: the
+			-- game copies into this table and keeps it.
+			local wall = msg.w and walls and walls.getData and walls:getData(msg.w) or false
+			local c = r.climbCoords or {}
+
+			c[1], c[2], c[3], c[4], c[5], c[6] = msg.c[1], msg.c[2], msg.c[3], msg.c[4], msg.c[5], wall
+			r.climbCoords = c
+			r.climbAvailable = true
+
+			if r.state and r.state.handleClimb then
+				r.state:handleClimb()
+			end
+
+			ok = r.state and r.state.id == "player_climbing_over_wall" -- handleClimb returns nothing in IV3
+			--@iv3 end
 		end
 
 		if COOP.DEBUG or not ok then
+			--@iv2 start
 			COOP.log.info("climb replay P" .. tostring(msg.n) .. ": " .. (ok and ("vaulting (" .. how .. ")") or "no vault"))
+			--@iv2 end
+			--@iv3 start
+			COOP.log.info("climb replay P" .. tostring(msg.n) .. ": " .. (ok and ("vaulting (" .. how .. ")") or ("no vault: coords="
+				.. tostring(type(msg.c) == "table" and msg.c[5]) .. " state=" .. tostring(r.state and r.state.id)
+				.. " avail=" .. tostring(r.climbAvailable))))
+			--@iv3 end
 		end
 	end)
 end)
@@ -1059,10 +1154,301 @@ local function oldWorld(n)
 	return sp.awaiting[n] or COOP.net.snapshot.pending[n]
 end
 
+--@iv3 start
+-- Copy smoothing strategies (frame-trace experiments, test3_smooth.py). sp.STRAT picks one; test builds can switch it at
+-- runtime. Fields: lead = share of the prediction (position + velocity * (packet age + half ping)), still = no prediction
+-- for a standing owner, lerp = gap closed per second, cap = never faster than the owner (1.5x + 40 px/s), back = px/s
+-- allowed against the owner's direction (nil: free), dz = dead zone px, snapAll = replayed keys teleport the copy when
+-- more than 4 px off (the original), interp = show the owner this many s in the past from received positions (no
+-- guessing), decay = prediction tau (s), steer = move at the owner's velocity plus a correction, adaptBack = back speed
+-- grows with the error.
+sp.STRATS = {
+	[0] = { name = "original", lead = 1, lerp = 15, dz = 2, snapAll = true },
+	{ name = "capped prediction (shipped 0.1.6)", lead = 1, still = true, lerp = 15, cap = true, back = 15, dz = 0.5 },
+	{ name = "no prediction", lead = 0, lerp = 15, cap = true, dz = 0.5 },
+	{ name = "half prediction", lead = 0.5, still = true, lerp = 15, cap = true, back = 15, dz = 0.5 },
+	{ name = "interpolation buffer", interp = 0.1, lerp = 30, cap = true, dz = 0.5 },
+	{ name = "decaying prediction", lead = 1, decay = 0.1, still = true, lerp = 15, cap = true, back = 15, dz = 0.5 },
+	{ name = "fast catch-up", lead = 1, still = true, lerp = 25, cap = true, back = 15, dz = 0.5 },
+	{ name = "slow catch-up", lead = 1, still = true, lerp = 8, cap = true, back = 15, dz = 0.5 },
+	{ name = "velocity steering", lead = 1, still = true, steer = 8, cap = true, back = 15, dz = 0.5 },
+	{ name = "adaptive pull-back", lead = 1, still = true, lerp = 15, cap = true, back = 15, adaptBack = true, dz = 0.5 },
+	-- Hybrids (round 2). net: prediction fades out when position updates arrive late or go missing (Tim's idea);
+	-- lerpNear/lerpFar: gentle when close (keeps the path), fast when far (keeps the position); wp: walk the received
+	-- positions in order (no corner cutting), catch = extra speed per second of backlog, endLead = prediction past the
+	-- last one; combo: strategy for a good / bad connection.
+	[10] = { name = "half prediction + net-adaptive", lead = 0.5, still = true, lerp = 15, cap = true, back = 15, dz = 0.5, net = true },
+	[11] = { name = "full prediction + net-adaptive", lead = 1, still = true, lerp = 15, cap = true, back = 15, dz = 0.5, net = true },
+	[12] = { name = "fast catch-up + net-adaptive", lead = 1, still = true, lerp = 25, cap = true, back = 15, dz = 0.5, net = true },
+	[13] = { name = "half prediction + fast catch-up", lead = 0.5, still = true, lerp = 25, cap = true, back = 15, dz = 0.5 },
+	[14] = { name = "3/4 prediction, medium catch-up", lead = 0.75, still = true, lerp = 20, cap = true, back = 15, dz = 0.5 },
+	[15] = { name = "distance catch-up, half prediction", lead = 0.5, still = true, lerpNear = 8, lerpFar = 30, cap = true, back = 15, dz = 0.5 },
+	[16] = { name = "distance catch-up, full + net", lead = 1, still = true, lerpNear = 8, lerpFar = 30, cap = true, back = 15, dz = 0.5, net = true },
+	[17] = { name = "waypoints", wp = true, catch = 4, endLead = 0.5, dz = 0.5 },
+	[18] = { name = "waypoints + prediction + net", wp = true, catch = 6, endLead = 1, dz = 0.5, net = true },
+	[19] = { name = "switch: fast (good net) / capped (bad net)", combo = { 6, 1 } },
+	-- Smoothed capped prediction (round 3, Tim: "more visually correct but technically worse positioned isn't that bad").
+	-- smooth = the predicted target glides toward each new prediction with this time constant (s) instead of jumping
+	-- with every packet; lerpSlow/lerpFast = correction rate for a standing / running owner (blend up to lerpRef px/s).
+	[20] = { name = "capped + light smoothing", lead = 1, still = true, smooth = 0.05, lerpSlow = 6, lerpFast = 15, lerpRef = 150, cap = true, back = 15, dz = 0.5 },
+	[21] = { name = "capped + medium smoothing", lead = 1, still = true, smooth = 0.1, lerpSlow = 4, lerpFast = 14, lerpRef = 150, cap = true, back = 15, dz = 0.5 },
+	[22] = { name = "capped + heavy smoothing", lead = 1, still = true, smooth = 0.18, lerpSlow = 3, lerpFast = 12, lerpRef = 150, cap = true, back = 12, dz = 0.5 },
+	-- Ping-scaled (round 4, Tim: "more smoothing and more prediction based on ping"). pingSmooth = { low, high }: the
+	-- smoothing time constant goes from low (ping ~0) to high (ping 600 ms); leadPing: the prediction may reach half the
+	-- ping + 0.15 s (up to 0.5 s) instead of a flat 0.25 s; leadSmooth: the prediction also covers the smoothing's own
+	-- delay (its time constant), so smoothing doesn't add lag.
+	[23] = { name = "light smoothing, scales with ping", lead = 1, still = true, pingSmooth = { 0.04, 0.16 }, lerpSlow = 6, lerpFast = 15, lerpRef = 150, cap = true, back = 15, dz = 0.5 },
+	[24] = { name = "ping-scaled smoothing + prediction", lead = 1, still = true, pingSmooth = { 0.04, 0.16 }, leadPing = true, lerpSlow = 6, lerpFast = 15, lerpRef = 150, cap = true, back = 15, dz = 0.5 },
+	[25] = { name = "ping-scaled + predicts the smoothing delay", lead = 1, still = true, pingSmooth = { 0.04, 0.16 }, leadPing = true, leadSmooth = true, lerpSlow = 6, lerpFast = 15, lerpRef = 150, cap = true, back = 15, dz = 0.5 },
+}
+sp.STRAT = 20 -- light smoothing (Tim 2026-12-01; /smooth <n> in chat switches it on this screen)
+sp.hist = {} -- network ID -> last received positions { t, x, y } (interpolation buffer)
+
+local function histAt(n, t)
+	local h = sp.hist[n]
+
+	if not h or #h == 0 then
+		return nil
+	end
+
+	if t <= h[1][1] then
+		return h[1][2], h[1][3]
+	end
+
+	for i = #h, 1, -1 do
+		local a = h[i]
+
+		if a[1] <= t then
+			local b = h[i + 1]
+
+			if not b then
+				return a[2], a[3]
+			end
+
+			local k = (t - a[1]) / math.max(1e-6, b[1] - a[1])
+
+			return a[2] + (b[2] - a[2]) * k, a[3] + (b[3] - a[3]) * k
+		end
+	end
+end
+
+-- Connection quality for player n, 0..1: 1 while position updates come on time (12/s), falling as the newest one gets
+-- older than expected or updates went missing in the last second.
+local function netQuality(n, now)
+	local h = sp.hist[n]
+
+	if not h or #h < 2 then
+		return 1
+	end
+
+	local age = now - h[#h][1]
+	local gaps = 0
+
+	for i = #h, 2, -1 do
+		if now - h[i][1] > 1 then
+			break
+		end
+
+		if h[i][1] - h[i - 1][1] > 0.15 then
+			gaps = gaps + 1
+		end
+	end
+
+	local q = 1 - math.max(0, age - 0.12) / 0.2 - gaps * 0.25
+
+	return math.max(0, math.min(1, q))
+end
+
+sp.netQuality = netQuality
+
+-- Waypoint following: the copy walks the received positions in order (r.coopWp = sequence number reached).
+local function followWaypoints(r, s, st, dt, now, q)
+	local h = sp.hist[r.coopNet]
+
+	if not h or #h == 0 then
+		return false
+	end
+
+	local reached = r.coopWp or 0
+	local backlog, nextP = 0, nil
+
+	for _, p in ipairs(h) do
+		if p[4] > reached then
+			nextP = nextP or p
+			backlog = backlog + 1
+		end
+	end
+
+	local vx, vy = s.vx or 0, s.vy or 0
+	local speed = math.sqrt(vx * vx + vy * vy)
+	local tx, ty
+
+	if nextP then
+		tx, ty = nextP[2], nextP[3]
+	else
+		local lead = speed < sp.STILL_SPEED and 0 or math.min(sp.LEAD_MAX, now - (s.at or now)) * st.endLead * (st.net and q or 1)
+
+		tx, ty = s.x + vx * lead, s.y + vy * lead
+	end
+
+	local dx, dy = tx - r.x, ty - r.y
+	local d = math.sqrt(dx * dx + dy * dy)
+
+	if d > sp.SNAP_DIST then
+		r:setPos(s.x, s.y)
+		r.coopWp = h[#h][4]
+
+		return true
+	end
+
+	-- at the owner's speed, faster with a backlog of waypoints (each ~1/12 s behind), a minimum to finish a stop
+	local v = math.max(speed, 40) * (1 + st.catch * backlog / 12)
+	local step = v * dt
+
+	if nextP and d <= step then
+		r:setPos(tx, ty)
+		r.coopWp = nextP[4]
+	elseif d > (st.dz or 0.5) then
+		local k = math.min(1, step / d)
+
+		r:setPos(r.x + dx * k, r.y + dy * k)
+	end
+
+	return true
+end
+
+-- Move copy r toward its owner's reported state s (one frame).
+function sp.follow(r, s, dt)
+	local st = sp.STRATS[sp.STRAT] or sp.STRATS[1]
+	local now = love.timer.getTime()
+	local q = netQuality(r.coopNet, now)
+
+	if st.combo then
+		st = sp.STRATS[q >= 0.9 and st.combo[1] or st.combo[2]]
+	end
+
+	if st.wp then
+		followWaypoints(r, s, st, dt, now, q)
+
+		return
+	end
+
+	local half = (session.pingTo(r.coopNet) or COOP.net.transport.rtt() or 0) / 2000
+	local vx, vy = s.vx or 0, s.vy or 0
+	local speed = math.sqrt(vx * vx + vy * vy)
+	local tx, ty
+
+	if st.interp then
+		tx, ty = histAt(r.coopNet, now - st.interp)
+		tx, ty = tx or s.x, ty or s.y
+	else
+		local smooth = st.smooth
+
+		if st.pingSmooth then
+			smooth = st.pingSmooth[1] + (st.pingSmooth[2] - st.pingSmooth[1]) * math.min(1, half / 0.3)
+		end
+
+		local leadMax = st.leadPing and math.min(0.5, half + 0.15) or sp.LEAD_MAX
+		local lead = math.min(leadMax, now - (s.at or now) + half + (st.leadSmooth and smooth or 0)) * (st.lead or 0)
+
+		if st.net then
+			lead = lead * q
+		end
+
+		if st.still and speed < sp.STILL_SPEED then
+			lead = 0
+		elseif st.decay then
+			lead = st.decay * (1 - math.exp(-lead / st.decay))
+		end
+
+		tx, ty = s.x + vx * lead, s.y + vy * lead
+	end
+
+	local smooth = st.smooth
+
+	if st.pingSmooth then
+		smooth = st.pingSmooth[1] + (st.pingSmooth[2] - st.pingSmooth[1]) * math.min(1, half / 0.3)
+	end
+
+	if smooth then
+		-- the target glides: a new packet's prediction no longer moves it in one step
+		if not r.coopTx or (r.coopTx - tx) ^ 2 + (r.coopTy - ty) ^ 2 > sp.SNAP_DIST ^ 2 then
+			r.coopTx, r.coopTy = tx, ty
+		else
+			local a = 1 - math.exp(-dt / smooth)
+
+			r.coopTx, r.coopTy = r.coopTx + (tx - r.coopTx) * a, r.coopTy + (ty - r.coopTy) * a
+		end
+
+		tx, ty = r.coopTx, r.coopTy
+	end
+
+	local dx, dy = tx - r.x, ty - r.y
+	local d = math.sqrt(dx * dx + dy * dy)
+
+	if d > sp.SNAP_DIST then
+		r:setPos(s.x, s.y)
+
+		return
+	end
+
+	if d <= (st.dz or 0.5) then
+		return
+	end
+
+	local mx, my
+
+	if st.steer then
+		mx, my = (vx + dx * st.steer) * dt, (vy + dy * st.steer) * dt
+	else
+		local lerp = st.lerp
+
+		if not lerp and st.lerpSlow then
+			lerp = st.lerpSlow + (st.lerpFast - st.lerpSlow) * math.min(1, speed / st.lerpRef)
+		elseif not lerp then
+			lerp = st.lerpNear + (st.lerpFar - st.lerpNear) * math.min(1, d / 20)
+		end
+		local k = math.min(1, dt * lerp)
+
+		mx, my = dx * k, dy * k
+	end
+
+	if st.cap then
+		local step = math.sqrt(mx * mx + my * my)
+		-- Never faster than the owner could go (a sprint start jumped the copy 7 px in one frame, the owner moves ~1),
+		-- and only crawling back against the owner's own direction (prediction overshoot after a turn or stop).
+		local cap = (speed * sp.SPEED_CAP + sp.CATCH_UP) * dt
+
+		if st.back and speed >= sp.STILL_SPEED and mx * vx + my * vy < 0 then
+			cap = (st.adaptBack and st.back + math.max(0, d - 10) * 10 or st.back) * dt
+		end
+
+		if step > cap and step > 0 then
+			mx, my = mx * cap / step, my * cap / step
+		end
+	end
+
+	r:setPos(r.x + mx, r.y + my)
+end
+
+--@iv3 end
 session.on("ps", function(msg)
 	if not oldWorld(msg.n) then
 		msg.at = love.timer.getTime()
 		sp.states[msg.n] = msg
+		--@iv3 start
+
+		local h = sp.hist[msg.n] or {}
+
+		sp.histSeq = (sp.histSeq or 0) + 1
+		h[#h + 1] = { msg.at, msg.x, msg.y, sp.histSeq }
+
+		if #h > 30 then
+			table.remove(h, 1)
+		end
+
+		sp.hist[msg.n] = h
+		--@iv3 end
 	end
 end)
 
@@ -1203,13 +1589,25 @@ end, game.EVENTS.POST_MODS_LOADED)
 
 -- Interact keys: an object interaction goes out as "int" (sync_world); when there is none the press goes
 -- to the player's state instead (drop a carried body, cancel lockpicking, ...), which is sent here.
+--@iv2 start
 local origInteract, origInteractTwo = playerActor.attemptInteract, playerActor.attemptInteractTwo
+--@iv2 end
+--@iv3 start
+-- IV3: the keys call beginPrimaryInteract / beginSecondaryInteract (IV2: attemptInteract / attemptInteractTwo).
+-- Same logic: objectSelector:handleInteractBegin first, the player's state only when nothing was interacted with.
+local origInteract, origInteractTwo = playerActor.beginPrimaryInteract, playerActor.beginSecondaryInteract
+--@iv3 end
 
 local function localOnline(self)
 	return self == P[1] and self == game.playerActor and not context.inSwap() and sp.online()
 end
 
+--@iv2 start
 function playerActor.attemptInteract(self, ...)
+--@iv2 end
+--@iv3 start
+function playerActor.beginPrimaryInteract(self, ...)
+--@iv3 end
 	if not localOnline(self) then
 		return origInteract(self, ...)
 	end
@@ -1218,13 +1616,23 @@ function playerActor.attemptInteract(self, ...)
 		return
 	end
 
+	--@iv2 start
 	if not objectSelector:attemptInteract(self) then
+	--@iv2 end
+	--@iv3 start
+	if not objectSelector:handleInteractBegin(self, 1) then
+	--@iv3 end
 		session.send({ t = "act", a = "stateInteract" }, true)
 		self.state:handleInteract()
 	end
 end
 
+--@iv2 start
 function playerActor.attemptInteractTwo(self, ...)
+--@iv2 end
+--@iv3 start
+function playerActor.beginSecondaryInteract(self, ...)
+--@iv3 end
 	if not localOnline(self) then
 		return origInteractTwo(self, ...)
 	end
@@ -1233,15 +1641,25 @@ function playerActor.attemptInteractTwo(self, ...)
 		return true
 	end
 
+	--@iv2 start
 	if playerActor.mousewheelObjectInteraction and objectSelector:attemptInteract(self, 2) then
+	--@iv2 end
+	--@iv3 start
+	if objectSelector:handleInteractBegin(self, 2) then
+	--@iv3 end
 		return true
 	end
 
 	session.send({ t = "act", a = "stateInteractTwo" }, true)
 
+	--@iv2 start
 	if not self.state:handleInteractTwo() and inputService:isKeyboard() and not playerActor.mousewheelObjectInteraction then
 		objectSelector:cycleInteractionObject(-1, self)
 	end
+	--@iv2 end
+	--@iv3 start
+	return self.state:handleInteractTwo()
+	--@iv3 end
 end
 
 local STATE_ACTIONS = {
@@ -1278,7 +1696,14 @@ session.on("act", function(msg)
 		-- frame every time (frametrace). The rest is left to the smooth follow in applyTargets.
 		local far = msg.x and ((r.x - msg.x) ^ 2 + (r.y - msg.y) ^ 2) or 0
 
+		--@iv2 start
 		if msg.x and (far > sp.SNAP_DIST ^ 2 or (POSITIONED[msg.a] and far > 16)) then
+		--@iv2 end
+		--@iv3 start
+		local snapAll = (sp.STRATS[sp.STRAT] or {}).snapAll
+
+		if msg.x and (far > sp.SNAP_DIST ^ 2 or ((snapAll or POSITIONED[msg.a]) and far > 16)) then
+		--@iv3 end
 			r:setPos(msg.x, msg.y)
 		end
 
@@ -2125,6 +2550,7 @@ function sp.tick(dt)
 		if s and not r.dead and not r.coopPosHold and (FOLLOW[r.state and r.state.id] or inVent) then
 			-- Toward where the owner is now, not where the packet said it was (as NPC puppets, sync_npcs applyTargets):
 			-- at 12 Hz the copy trailed a running owner by a whole packet and got pulled back between packets.
+			--@iv2 start
 			local half = (session.pingTo(r.coopNet) or COOP.net.transport.rtt() or 0) / 2000
 			local vx, vy = s.vx or 0, s.vy or 0
 			local speed = math.sqrt(vx * vx + vy * vy)
@@ -2154,6 +2580,10 @@ function sp.tick(dt)
 
 				r:setPos(r.x + mx, r.y + my)
 			end
+			--@iv2 end
+			--@iv3 start
+			COOP.log.guard("follow", sp.follow, r, s, dt)
+			--@iv3 end
 		end
 
 		-- After the snap: a respawn's spot wins over the "ps" that still says where the body fell.

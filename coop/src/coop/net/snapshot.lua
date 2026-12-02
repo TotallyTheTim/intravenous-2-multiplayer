@@ -190,7 +190,14 @@ local function buildFor(d, r)
 
 	d.world.player = pd
 
+	--@iv2 start
 	return G.love.data.compress("string", "lz4", bitser.dumps(d), 9)
+	--@iv2 end
+	--@iv3 start
+	-- IV3 savefile format (game.lua getSaveHeader / decompressSaveData): "IV3B\n<version>\n" + zlib data. game.load
+	-- returns false without a word when the header is missing (IV2 wrote bare lz4 data).
+	return G.game.getSaveHeader() .. G.love.data.compress("string", "zlib", bitser.dumps(d))
+	--@iv3 end
 end
 
 -- Every player's loadout by network ID: a joiner spawns its teammates with theirs.

@@ -644,7 +644,16 @@ local function sceneGhosts(on)
 		end
 	elseif next(ghostFixtures) then
 		for f, was in pairs(ghostFixtures) do
+			--@iv2 start
 			if not f:isDestroyed() then
+			--@iv2 end
+			--@iv3 start
+			-- IV3 releases some fixtures outright: then even isDestroyed() errors ("Cannot use object after it has
+			-- been released"), every frame, so ask through pcall.
+			local ok, gone = pcall(f.isDestroyed, f)
+
+			if ok and not gone then
+			--@iv3 end
 				f:setSensor(was)
 			end
 
@@ -713,6 +722,7 @@ events:addFunctionReceiver({}, function()
 	players.suspendCollision(players.COLLIDE_GRACE)
 end, cutscene.EVENTS.CLEANUP_DONE)
 
+--@iv2 start
 -- Runs after the primary's own update (main_state only updates game.playerActor).
 local function tickOthers(dt)
 	applyCollisionMode()
@@ -721,6 +731,22 @@ local function tickOthers(dt)
 
 	if players.pendingSpawn and (game.levelTime or 0) > players.SPAWN_DELAY then
 		players.pendingSpawn = false
+--@iv2 end
+--@iv3 start
+-- New players come in after SPAWN_DELAY. IV3 halts the game during an intro cutscene (main_state skips the player
+-- update, so tickOthers below doesn't run, and the level clock stops): a joiner arriving then waited the whole scene
+-- (83 s). So this also runs from co-op's own per-frame hook and counts real time.
+local function spawnPending()
+	if not players.pendingSpawn or not game.worldObject then
+		return
+	end
+
+	players.spawnWaited = (players.spawnWaited or 0) + love.timer.getDelta()
+
+	if (game.levelTime or 0) > players.SPAWN_DELAY or players.spawnWaited > players.SPAWN_DELAY then
+		players.pendingSpawn = false
+		players.spawnWaited = 0
+--@iv3 end
 
 		for slot = 2, COOP.MAX_PLAYERS do
 			if COOP.sources[slot] and not P[slot] then
@@ -728,6 +754,24 @@ local function tickOthers(dt)
 			end
 		end
 	end
+--@iv3 start
+end
+
+table.insert(COOP.frameFns, function()
+	local G = COOP.native and COOP.native.G
+
+	if G and G.gameHalt then -- a real global (main.lua), not in the mod sandbox
+		COOP.log.guard("spawn pending", spawnPending)
+	end
+end)
+
+-- Runs after the primary's own update (main_state only updates game.playerActor).
+local function tickOthers(dt)
+	applyCollisionMode()
+
+	COOP.input.poll(dt)
+	spawnPending()
+--@iv3 end
 
 	for _, p in ipairs(players.others()) do
 		local src = COOP.sources[p.coopSlot]
@@ -970,7 +1014,14 @@ function objectSelector.attemptInteract(self, p, ...)
 		self.objectIndex, self.interactionIndex = 1, 1
 		COOP.log.guard("p2 selector", origSelectorUpdate, self, p)
 
+		--@iv2 start
 		local n = #self.interactableObjects
+		--@iv2 end
+		--@iv3 start
+		-- IV3: couch co-op only (online play doesn't come here); IV3's selector picks pickedInteractionObject and
+		-- taps no longer pass through attemptInteract, so local P2 taps aren't ported (online-only port).
+		local n = #(self.interactableObjects or self.pickedInteractionObject or {})
+		--@iv3 end
 		local r = { pcall(origAttemptInteract, self, p, ...) }
 
 		COOP.log.info(string.format("P%d interact: %d objects in reach", p.coopSlot or 0, n))

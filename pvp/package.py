@@ -5,6 +5,7 @@ import ctypes, pathlib, re, shutil, sys
 
 root = pathlib.Path(__file__).parent
 GAME_LUA = r"C:\Program Files (x86)\Steam\steamapps\common\Intravenous 2\lua51.dll"
+sys.path.insert(0, str(root.parent)); import strip; strip.sync()  # files/ is generated from src/ (one source for IV2 + IV3)
 
 
 def compile_check():

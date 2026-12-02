@@ -4,6 +4,7 @@
 # --force rebuilds anyway.
 set -euo pipefail
 cd "$(dirname "$0")"
+python strip.py  # files/ is generated from src/ (one source for IV2 + IV3)
 coop_v=$(sed -n 's/.*VERSION = "\([^"]*\)".*/\1/p' coop/files/main.lua | head -1)
 pvp_v=$(sed -n 's/^local VERSION = "\([^"]*\)".*/\1/p' pvp/files/main.lua | head -1)
 if [[ "${1:-}" != "--force" ]]; then

@@ -38,7 +38,9 @@ lobbyUI.LEFT_W, lobbyUI.RIGHT_W = 210, 410
 lobbyUI.ROW_H = 34 -- units per lobby slot
 lobbyUI.POPUP_W = 330 -- the player pop-up
 lobbyUI.PAUSE_BARS = 64 -- units the pause menu's top and bottom bars take
+--@iv2 start
 lobbyUI.MAP_SHORTLIST = 5 -- Random + 4, then "See all maps"
+--@iv2 end
 lobbyUI.FRIENDS_MAX = 200 -- friend rows built at most
 lobbyUI.FRIENDS_EVERY = 3 -- s between Steam friend status checks (a change rebuilds the window)
 lobbyUI.COUNTDOWN = 3 -- s from Play to the start
@@ -1904,6 +1906,7 @@ local function campaignInfoRows()
 	}
 end
 
+--@iv2 start
 -- The map shortlist: Random and the next few, with the selected one always in it.
 local function shortlist(choices, selected)
 	local out, has = {}, false
@@ -1924,6 +1927,7 @@ local function shortlist(choices, selected)
 	return out
 end
 
+--@iv2 end
 -- pvp.mapChoices' source: "built-in", "by <author>", "workshop", "local".
 local SOURCE_TEXT = { ["built-in"] = "built-in", workshop = "workshop", ["local"] = "local" }
 
@@ -2006,6 +2010,7 @@ end
 lobbyUI.lastText = lastText
 
 -- The full map list (See all maps): replaces the card's content until a map or Back is picked.
+--@iv2 start
 local function allMaps(frame, x, y, w, bottom, o)
 	local p = pvp()
 	local half = math.floor((w - 16) / 2)
@@ -2014,6 +2019,15 @@ local function allMaps(frame, x, y, w, bottom, o)
 	y = heading(frame, x, y, "All maps")
 
 	-- Filter as you type: every edit rebuilds the window (lobbyKey), build() gives the new box the keyboard.
+--@iv2 end
+--@iv3 start
+-- The search box and every map in one scroll list, a small title above each kind (pvp.mapChoices' group). listBottom:
+-- where the list stops. Filter as you type: every edit rebuilds the window (lobbyKey), build() gives the new box
+-- the keyboard. Scroll key "lobbyMaps" keeps the list where it was across rebuilds.
+local function mapList(frame, x, y, w, listBottom, o)
+	local p = pvp()
+	local ok, choices = pcall(p.mapChoices)
+--@iv3 end
 	local find = gui.create("CoopTextBox", frame)
 	local want = (lobbyUI.mapFilter or ""):lower()
 
@@ -2029,11 +2043,25 @@ local function allMaps(frame, x, y, w, bottom, o)
 	frame.coopBoxes.maps = find
 	y = y + 38
 
+	--@iv2 start
 	scrollList(frame, x, y, w, bottom - 50 - y, "lobbyMaps", function(inner)
 		local ry = 0
+	--@iv2 end
+	--@iv3 start
+	scrollList(frame, x, y, w, listBottom - y, "lobbyMaps", function(inner)
+		local ry, group = 0, nil
+	--@iv3 end
 
 		for _, c in ipairs(ok and choices or {}) do
 			if want == "" or tostring(c.label):lower():find(want, 1, true) then
+				--@iv3 start
+				if c.group and c.group ~= group then
+					group = c.group
+					label(inner, 4, ry + (ry > 0 and 6 or 0), T(group):upper(), HEAD, "pixellari16")
+					ry = ry + (ry > 0 and 28 or 22)
+				end
+
+				--@iv3 end
 				mapButton(inner, 0, ry, w - 14, c, o.map)
 				ry = ry + 34
 			end
@@ -2046,11 +2074,22 @@ local function allMaps(frame, x, y, w, bottom, o)
 
 		return ry
 	end)
+--@iv3 start
+end
+
+-- The old full-card map view (lobbyUI.view "maps"): only reached by an old saved view now.
+local function allMaps(frame, x, y, w, bottom, o)
+	local half = math.floor((w - 16) / 2)
+
+	y = heading(frame, x, y, "All maps")
+	mapList(frame, x, y, w, bottom - 50, o)
+--@iv3 end
 	button(frame, x, bottom - 42, half, T("Back"), function()
 		lobbyUI.view = nil
 	end, { id = "mapsBack" })
 end
 
+--@iv2 start
 -- The map shortlist with "See all maps" at the foot of the map area (Tim, 2026-11-14).
 local function mapColumn(frame, x, y, w, bottom, o, title)
 	local p = pvp()
@@ -2069,6 +2108,13 @@ local function mapColumn(frame, x, y, w, bottom, o, title)
 			lobbyUI.view, lobbyUI.mapFilter = "maps", nil
 		end, { id = "allMaps" })
 	end
+--@iv2 end
+--@iv3 start
+-- The map column: search on top and every map in one scroll list (Tim, 2026-12-01: no "See all maps" step).
+local function mapColumn(frame, x, y, w, bottom, o, title)
+	y = heading(frame, x, y, title or "Map")
+	mapList(frame, x, y, w, bottom - 8, o)
+--@iv3 end
 end
 
 -- The match-over scoreboard (design 5a screen 3).
@@ -2328,11 +2374,26 @@ local function card(frame, cx, cy, cw, ch, m)
 		-- Left: maps. Right: health, wins, modifiers, max players.
 		mapColumn(frame, x, top, half, bottom, o)
 
+		--@iv2 start
 		y = healthRow(frame, x2, top, half, o, true)
 		y = winsRow(frame, x2, y + 4, half, o, true)
 		y = modifiers(frame, x2, y + 4, half, o)
 		y = gunsRow(frame, x2, y + 4, half, o)
 		maxPlayersRow(frame, x2, y + 4, half, true)
+		--@iv2 end
+		--@iv3 start
+		-- In a scroll list: the Rogue's settings (modifiers, teams, gun picks) ran past the Play bar (Tim, 2026-12-01).
+		scrollList(frame, x2, top, half, bottom - 8 - top, "lobbyRules", function(inner)
+			local rw = half - 14 -- the scrollbar's room
+
+			local ry = healthRow(inner, 0, 0, rw, o, true)
+			ry = winsRow(inner, 0, ry + 4, rw, o, true)
+			ry = modifiers(inner, 0, ry + 4, rw, o)
+			ry = gunsRow(inner, 0, ry + 4, rw, o)
+
+			return maxPlayersRow(inner, 0, ry + 4, rw, true) + 4
+		end)
+		--@iv3 end
 	else
 		-- Campaign. Left: how to start (main menu only; the game's own dialogs ask the rest). Right: the co-op rules.
 		local s = COOP.settings

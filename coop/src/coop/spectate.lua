@@ -159,6 +159,21 @@ end
 function sp.stop()
 	sp.target, sp.beforeRevive, sp.holdUntil, sp.glide = nil, nil, nil, nil
 
+	--@iv3 start
+	-- IV3: fog of war back on (follow() lifted it), unless the level that comes next doesn't have it.
+	if sp.fogLifted then
+		sp.fogLifted = nil
+
+		local pt = game.playthrough
+
+		-- Its buffer exists only when the level loaded with fog on (turning fog on without it crashes radiosity's draw).
+		if pt and pt.hasDifficultyMutator and pt:hasDifficultyMutator("fogofwar") and radiosity.fowProxyBuffer then
+			game.fogOfWar = true
+			COOP.log.guard("fog back", render.setupActorShaders, render)
+		end
+	end
+
+	--@iv3 end
 	-- The game-over state's own camera comes back for later (an offline death).
 	if sp.gameOverState then
 		sp.gameOverState.handleCamera = nil
@@ -188,7 +203,14 @@ local function enterGameOver()
 
 	-- The game's own "MISSION FAILURE / [R] Reset" comes from onGameOver, which this path skips: the one player who
 	-- can restart wasn't told how.
+	--@iv2 start
 	if session.isHost() and p.createGameOverIndicator then
+	--@iv2 end
+	--@iv3 start
+	-- IV3: when this player died last, the game's own death already showed its "DEAD" banner (with the [R] prompt);
+	-- a second, "MISSION FAILURE", banner was drawn right over it (both texts overlapping).
+	if session.isHost() and p.createGameOverIndicator and not p.coopDeadIndicator then
+	--@iv3 end
 		COOP.log.guard("game over indicator", p.createGameOverIndicator, p)
 	end
 
@@ -224,11 +246,23 @@ local function follow(p)
 
 	camera:setPosition(cx, cy, true)
 
+	--@iv2 start
 	-- Vision: this screen's player (the body) looks through the watched player's eyes.
 	local los = p.losData
 
 	if p ~= me() and type(los) == "table" and los[1] then
 		me():setLOSVitals(los[1], los[2], los[3], los[4])
+	--@iv2 end
+	--@iv3 start
+	-- Vision: IV3 has no LOS light (IV2: setLOSVitals); its view limit is the Fog of War mutator. A downed player
+	-- sees the whole map (Tim, 2026-12-01) - the same switch the mutator's own remove() uses; sp.stop puts it back.
+	-- Not in PVP: a dead player would see the enemy for their living teammates.
+	if game.fogOfWar and not (G.PVP and G.PVP.match) then
+		game.fogOfWar = false
+		sp.fogLifted = true
+		render:setupActorShaders()
+		COOP.log.info("spectating: fog of war lifted")
+	--@iv3 end
 	end
 end
 

@@ -8,7 +8,12 @@
 -- where they actually were a short moment ago. A miss on that check still hurts, at CHIP of the damage.
 -- Outlines stay off for the match. The off-screen line shows for 1 second out of every 6.
 
+--@iv2 start
 local VERSION = "0.1.124"
+--@iv2 end
+--@iv3 start
+local VERSION = "iv3-0.1.7" -- IV3 port of IV2 PVP 0.1.123
+--@iv3 end
 local native = mapEditor:getMapConfigFileData("boot.lua")
 local G = native and native.G
 

@@ -1835,9 +1835,56 @@ end
 
 session.HOLD_MAX = 120 -- s; a snapshot that never comes doesn't hold the host's messages back for good
 
+--@iv2 start
 function session.tick(dt)
 	if session.role then
 		transport.poll(onMessage, onConnect, onDisconnect)
+--@iv2 end
+--@iv3 start
+-- Test builds only: simulated lag. Every incoming message waits session.simLagMs (+ up to simJitterMs) before it is
+-- handled, in arrival order. Set the same on every game: the round trip grows by twice the value (pingTo adds it).
+-- simLossPct: that share of messages is "lost": an unreliable one (ps, fire, ...) is dropped, a reliable one arrives a
+-- round trip later (the resend).
+session.simLagMs, session.simJitterMs, session.simLossPct = 0, 0, 0
+local lagQueue = {}
+
+local function onMessageLagged(msg, key)
+	if not (COOP.DEBUG and (session.simLagMs > 0 or session.simLossPct > 0)) then
+		return onMessage(msg, key)
+	end
+
+	local extra = 0
+
+	if session.simLossPct > 0 and math.random() * 100 < session.simLossPct then
+		if UNRELIABLE[msg.t] then
+			return
+		end
+
+		extra = 2 * math.max(session.simLagMs, 20)
+	end
+
+	local due = love.timer.getTime() + (session.simLagMs + extra + math.random() * session.simJitterMs) / 1000
+	local last = lagQueue[#lagQueue]
+
+	lagQueue[#lagQueue + 1] = { at = last and math.max(last.at, due) or due, msg = msg, key = key } -- keeps the order
+end
+
+function session.tick(dt)
+	if session.role then
+		transport.poll(onMessageLagged, onConnect, onDisconnect)
+	end
+
+	if #lagQueue > 0 then
+		local now = love.timer.getTime()
+
+		while lagQueue[1] and (lagQueue[1].at <= now or not session.role) do
+			local q = table.remove(lagQueue, 1)
+
+			if session.role then
+				onMessage(q.msg, q.key)
+			end
+		end
+--@iv3 end
 	end
 
 	local now = love.timer.getTime()
@@ -2051,6 +2098,19 @@ function session.pingTo(n)
 		return nil
 	end
 
+	--@iv3 start
+	if COOP.DEBUG and session.simLagMs > 0 then
+		local real = session._pingTo(n)
+
+		return real and real + 2 * session.simLagMs
+	end
+
+	return session._pingTo(n)
+end
+
+function session._pingTo(n)
+
+	--@iv3 end
 	if session.isHost() then
 		local e = session.roster[n]
 

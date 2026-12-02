@@ -4,7 +4,12 @@
 -- (relayed by Steam, no port forwarding) and the friends list for "who can I join".
 
 local steam = {
+	--@iv2 start
 	APP_ID = 2608270,
+	--@iv2 end
+	--@iv3 start
+	APP_ID = 4890770, -- IV3 Borderline (IV2: 2608270)
+	--@iv3 end
 	SEND_UNRELIABLE = 1, -- k_EP2PSendUnreliableNoDelay
 	SEND_RELIABLE = 2, -- k_EP2PSendReliable (up to 1 MB per message)
 	UNRELIABLE_MAX = 1100, -- unreliable P2P packets are capped near 1200 bytes; bigger ones go reliable
@@ -83,9 +88,16 @@ if ffi then
 		local client = S.SteamClient()
 		local u, p = S.SteamAPI_GetHSteamUser(), S.SteamAPI_GetHSteamPipe()
 
+		--@iv2 start
 		user = S.SteamAPI_ISteamClient_GetISteamUser(client, u, p, "SteamUser019")
 		friends = S.SteamAPI_ISteamClient_GetISteamFriends(client, u, p, "SteamFriends015")
 		net = S.SteamAPI_ISteamClient_GetISteamNetworking(client, u, p, "SteamNetworking005")
+		--@iv2 end
+		--@iv3 start
+		user = S.SteamAPI_ISteamClient_GetISteamUser(client, u, p, "SteamUser023")
+		friends = S.SteamAPI_ISteamClient_GetISteamFriends(client, u, p, "SteamFriends018")
+		net = S.SteamAPI_ISteamClient_GetISteamNetworking(client, u, p, "SteamNetworking006")
+		--@iv3 end
 		assert(user ~= nil and friends ~= nil and net ~= nil, "Steam interfaces unavailable")
 		S.SteamAPI_ISteamNetworking_AllowP2PPacketRelay(net, true)
 	end)
@@ -675,7 +687,12 @@ end
 -- falls back to the system browser.
 function steam.openWebPage(url)
 	return steam.available and pcall(function()
+		--@iv2 start
 		local utils = S.SteamAPI_ISteamClient_GetISteamUtils(S.SteamClient(), S.SteamAPI_GetHSteamPipe(), "SteamUtils009")
+		--@iv2 end
+		--@iv3 start
+		local utils = S.SteamAPI_ISteamClient_GetISteamUtils(S.SteamClient(), S.SteamAPI_GetHSteamPipe(), "SteamUtils011")
+		--@iv3 end
 
 		assert(utils ~= nil and S.SteamAPI_ISteamUtils_IsOverlayEnabled(utils), "overlay off")
 		S.SteamAPI_ISteamFriends_ActivateGameOverlayToWebPage(friends, url, 0)
@@ -693,7 +710,12 @@ steam.AVATAR_MAX = 300 -- cached users (friends lists can be long); past it the 
 local avatars, nAvatars, utils = {}, 0, nil
 
 local function avatarImage(h)
+	--@iv2 start
 	utils = utils or S.SteamAPI_ISteamClient_GetISteamUtils(S.SteamClient(), S.SteamAPI_GetHSteamPipe(), "SteamUtils009")
+	--@iv2 end
+	--@iv3 start
+	utils = utils or S.SteamAPI_ISteamClient_GetISteamUtils(S.SteamClient(), S.SteamAPI_GetHSteamPipe(), "SteamUtils011")
+	--@iv3 end
 	assert(utils ~= nil, "no ISteamUtils")
 
 	local w, hh = ffi.new("uint32_t[1]"), ffi.new("uint32_t[1]")

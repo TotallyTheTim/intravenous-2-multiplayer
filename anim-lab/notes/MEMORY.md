@@ -1,0 +1,7 @@
+- [AppData writes are virtualized](appdata-writes-are-virtualized.md) — run installers that write %APPDATA% via the Terminal panel, not Bash/PowerShell
+- [IV3 mod base](iv3-mod-base.md) — iv3-modbase/ loader + install-mod scripts, verified working
+- [Goon base models](goon-base-models.md) — use bases as shaped; swap until the user approves
+- [Model colouring method](model-colouring-method.md) — iterate each surface to the sprites' colours and dark/light mix; Steve's design choices
+- [Gun shading later](gun-shading-later.md) — voxel guns stay for now; in-game-look shading is a later experiment
+- [Flesh strings later](flesh-strings-later.md) — severed parts come straight off; strands off until revisited
+- [Judge looks with the user](judge-looks-with-user.md) — no score-optimising of looks; shape approval first; keep PC awake

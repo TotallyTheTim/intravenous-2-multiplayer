@@ -1,0 +1,19 @@
+{
+ "name": "chef_hat",
+ "template": "hat",
+ "replaces": "chef_hat",
+ "wearers": ["chef"],
+ "weights": {"bones": ["Head"]},
+ "params": {
+  "height": {"value": 6.4, "min": 3.0, "max": 8.0, "label": "Height"},
+  "band": {"value": 2.75, "min": 2.2, "max": 3.3, "label": "Band radius"},
+  "puff": {"value": 3.8, "min": 2.5, "max": 4.8, "label": "Puff radius"},
+  "forward": {"value": 1.2, "min": -0.5, "max": 2.5, "label": "Set forward"},
+  "lean": {"value": 0.3, "min": -1.5, "max": 2.0, "label": "Lean of the top, forward"},
+  "roundness": {"value": 0.9, "min": 0.0, "max": 1.0, "label": "Top roundness"}
+ },
+ "shape": {"bones": ["Head"], "line": [[-2.6, 48.8], [-0.8, 48.0], [1.5, 46.8]], "base": 49.4, "puff_from": 0.62},
+ "colors": {
+  "hat": {"ramp": ["5a7482", "9aafb9", "bbd3de"], "cuts": [0.49561665616161044, 1.0003850868482338], "cutsDown": [0.393846804342463, 0.7788890602882721], "amp": 0.9}
+ }
+}

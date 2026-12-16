@@ -1,0 +1,225 @@
+{
+ "version": 1,
+ "entries": {
+  "item:balaclava": {
+   "verdict": "sure",
+   "note": "",
+   "updated": "2026-12-12T17:37:33.558Z"
+  },
+  "item:cap_brim": {
+   "verdict": "sure",
+   "note": "",
+   "updated": "2026-12-12T17:37:55.154Z"
+  },
+  "item:beanie": {
+   "verdict": "probably",
+   "note": "",
+   "updated": "2026-12-12T17:38:13.828Z"
+  },
+  "item:chef_hat": {
+   "verdict": "sure",
+   "note": "",
+   "updated": "2026-12-12T17:38:24.625Z"
+  },
+  "item:headphones": {
+   "verdict": "sure",
+   "note": "it's heatphones over a hat",
+   "updated": "2026-12-12T17:38:34.126Z"
+  },
+  "item:sunglasses": {
+   "verdict": "sure",
+   "note": "sean is wearing night vission goggles I think and the body gaurd is not wearing glasses, that's the top of a dress shirt I think (sure because note)",
+   "updated": "2026-12-12T17:39:35.297Z"
+  },
+  "item:earpiece": {
+   "verdict": "probably",
+   "note": "",
+   "updated": "2026-12-12T17:39:38.211Z"
+  },
+  "item:bandage": {
+   "verdict": "sure",
+   "note": "",
+   "updated": "2026-12-12T17:39:42.667Z"
+  },
+  "item:glasses_round": {
+   "verdict": "skip",
+   "note": "not needed",
+   "updated": "2026-12-12T17:39:51.512Z"
+  },
+  "item:hair_short": {
+   "verdict": "sure",
+   "note": "",
+   "updated": "2026-12-12T17:40:00.065Z"
+  },
+  "item:hair_ginger": {
+   "verdict": "wrong",
+   "note": "this is a beany like a santaclause hat with one of those things on top, one of the dead poses shows it being knocked off aswell",
+   "updated": "2026-12-12T17:40:25.072Z"
+  },
+  "item:hair_crop": {
+   "verdict": "sure",
+   "note": "",
+   "updated": "2026-12-12T17:40:27.889Z"
+  },
+  "item:hair_ring": {
+   "verdict": "sure",
+   "note": "",
+   "updated": "2026-12-12T17:40:31.272Z"
+  },
+  "item:beard": {
+   "verdict": "skip",
+   "note": "portaits dont matter and tsean doesn't have one. you can add the beard to mustache to the 3d charachters tho in case we shoot them at any point or whatever i'd be cool.",
+   "updated": "2026-12-12T17:41:15.187Z"
+  },
+  "item:moustache": {
+   "verdict": "sure",
+   "note": "",
+   "updated": "2026-12-12T17:41:19.838Z"
+  },
+  "item:shirt_open": {
+   "verdict": "probably",
+   "note": "",
+   "updated": "2026-12-12T17:41:30.823Z"
+  },
+  "item:hood_collar": {
+   "verdict": "sure",
+   "note": "quite a bit of outfits have this",
+   "updated": "2026-12-12T17:41:42.421Z"
+  },
+  "item:tshirt": {
+   "verdict": "probably",
+   "note": "",
+   "updated": "2026-12-12T17:41:58.387Z"
+  },
+  "item:uniform_shirt": {
+   "verdict": "probably",
+   "note": "",
+   "updated": "2026-12-12T17:42:08.769Z"
+  },
+  "item:badge": {
+   "verdict": "sure",
+   "note": "miltery type like awards or something.",
+   "updated": "2026-12-12T17:42:24.363Z"
+  },
+  "item:tank_top": {
+   "verdict": "sure",
+   "note": "",
+   "updated": "2026-12-12T17:42:26.606Z"
+  },
+  "item:biker_jacket": {
+   "verdict": "sure",
+   "note": "it's leather pads and I think the front also has some leather",
+   "updated": "2026-12-12T17:42:42.844Z"
+  },
+  "item:track_jacket": {
+   "verdict": "sure",
+   "note": "",
+   "updated": "2026-12-12T17:42:45.309Z"
+  },
+  "item:suit_jacket": {
+   "verdict": "sure",
+   "note": "",
+   "updated": "2026-12-12T17:42:48.539Z"
+  },
+  "item:dress_shirt": {
+   "verdict": "sure",
+   "note": "",
+   "updated": "2026-12-12T17:42:51.074Z"
+  },
+  "item:tie": {
+   "verdict": "sure",
+   "note": "",
+   "updated": "2026-12-12T17:42:54.016Z"
+  },
+  "item:field_shirt": {
+   "verdict": "sure",
+   "note": "",
+   "updated": "2026-12-12T17:43:05.221Z"
+  },
+  "item:sleeve_cuffs": {
+   "verdict": "sure",
+   "note": "",
+   "updated": "2026-12-12T17:43:09.192Z"
+  },
+  "item:plate_carrier": {
+   "verdict": "probably",
+   "note": "I can't see these, they don't show the front. I do see they probably have a hood tho.",
+   "updated": "2026-12-12T17:43:39.930Z"
+  },
+  "item:apron": {
+   "verdict": "sure",
+   "note": "",
+   "updated": "2026-12-12T17:43:47.908Z"
+  },
+  "item:hospital_gown": {
+   "verdict": "probably",
+   "note": "",
+   "updated": "2026-12-12T17:43:51.607Z"
+  },
+  "item:gloves": {
+   "verdict": "sure",
+   "note": "",
+   "updated": "2026-12-12T17:43:59.656Z"
+  },
+  "item:trousers": {
+   "verdict": "sure",
+   "note": "",
+   "updated": "2026-12-12T17:44:09.150Z"
+  },
+  "item:jeans": {
+   "verdict": "sure",
+   "note": "",
+   "updated": "2026-12-12T17:44:12.408Z"
+  },
+  "item:combat_trousers": {
+   "verdict": "sure",
+   "note": "",
+   "updated": "2026-12-12T17:44:15.547Z"
+  },
+  "item:suit_trousers": {
+   "verdict": "sure",
+   "note": "",
+   "updated": "2026-12-12T17:44:19.319Z"
+  },
+  "item:track_bottoms": {
+   "verdict": "sure",
+   "note": "",
+   "updated": "2026-12-12T17:44:21.897Z"
+  },
+  "item:shorts": {
+   "verdict": "sure",
+   "note": "",
+   "updated": "2026-12-12T17:44:25.328Z"
+  },
+  "item:socks": {
+   "verdict": "sure",
+   "note": "",
+   "updated": "2026-12-12T17:44:29.149Z"
+  },
+  "item:belt": {
+   "verdict": "skip",
+   "note": "",
+   "updated": "2026-12-12T17:44:38.528Z"
+  },
+  "item:boots": {
+   "verdict": "sure",
+   "note": "",
+   "updated": "2026-12-12T17:44:48.434Z"
+  },
+  "item:dress_shoes": {
+   "verdict": "sure",
+   "note": "",
+   "updated": "2026-12-12T17:44:52.446Z"
+  },
+  "item:kitchen_shoes": {
+   "verdict": "sure",
+   "note": "",
+   "updated": "2026-12-12T17:44:57.016Z"
+  },
+  "item:sneakers": {
+   "verdict": "sure",
+   "note": "",
+   "updated": "2026-12-12T17:44:58.985Z"
+  }
+ }
+}

@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Clothing studio</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header>
+  <h1>Clothing studio</h1>
+  <label>Garment <select id="garment"></select></label>
+  <span class="spacer"></span>
+  <span id="latency" title="time from your change to the pictures on screen">warming up...</span>
+</header>
+<main>
+  <aside>
+    <div class="buttons">
+      <button id="undo" title="Ctrl+Z">Undo</button>
+      <button id="redo" title="Ctrl+Y">Redo</button>
+      <button id="reset" title="back to the saved spec">Reset</button>
+      <button id="save">Save to spec</button>
+    </div>
+    <div id="saveinfo" class="note"></div>
+
+    <h2>Shape</h2>
+    <div id="params"></div>
+    <button id="approve" class="primary">Approve shape</button>
+    <div id="approval" class="note"></div>
+
+    <h2>Colours <small id="colourwho"></small></h2>
+    <p class="note">Shape first; colours once the shape is approved.</p>
+    <div id="colours"></div>
+
+    <h2>Ship</h2>
+    <div class="buttons">
+      <button id="ship">Build and test</button>
+      <button id="install">Build and install</button>
+    </div>
+    <div id="shipinfo" class="note"></div>
+    <pre id="shiplog" hidden></pre>
+  </aside>
+
+  <section id="views">
+    <div id="error" hidden></div>
+    <div class="bar">
+      <div id="wearers" class="tabs"></div>
+      <label>pixel size <input id="zoom" type="range" min="2" max="10" value="4"><output id="zoomout">4x</output></label>
+      <label><input id="clay" type="checkbox" checked> smooth views in clay colours</label>
+    </div>
+    <div class="cols">
+    <div class="pix">
+    <p class="note">Each pair: <b class="mine">editor</b> on the left, <b class="game">game sprite</b> on the right.</p>
+    <div id="pixels"></div>
+    </div>
+    <div class="refs">
+    <div class="shape">
+      <figure id="fig_smooth_back"><figcaption>back (smooth model)</figcaption></figure>
+      <figure id="fig_smooth_34"><figcaption>three-quarter (smooth model)</figcaption></figure>
+      <figure id="fig_photo"><img id="photo" src="/ref/hood_photo.webp" alt="your reference photo of a hoodie"><figcaption>your reference photo</figcaption></figure>
+    </div>
+    </div>
+    </div>
+  </section>
+</main>
+<script src="/app.js"></script>
+</body>
+</html>

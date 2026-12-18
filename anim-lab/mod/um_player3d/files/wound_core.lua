@@ -363,6 +363,8 @@ function C.kick(damage, pellet) if pellet then return 9 + damage * 0.35 end retu
 C.KICKMOST = 110            -- for all pellets that arrive together
 -- rag = a ragdoll of ragdoll.lua. at = hit point, (dx, dy) = the bullet's way over the floor. drift = the furthest the
 -- body may be pushed from `home` (so that it never leaves the spot the game has it at)
+-- ponytail: fixed per-hit speed, no momentum add-up; a sustained burst pushes a body home over time.
+-- If a corpse must not creep while machine-gun fire holds on it, fold hits into a decaying budget.
 function C.impulse(rag, at, dx, dy, speed, home, drift)
 	local l = sqrt(dx * dx + dy * dy)
 	if l < 1e-6 or speed <= 0 then return end
@@ -372,10 +374,19 @@ function C.impulse(rag, at, dx, dy, speed, home, drift)
 		local gone = sqrt((rag.p.pelvis[1] - home[1]) ^ 2 + (rag.p.pelvis[2] - home[2]) ^ 2)
 		if gone > (drift or 20) then side = 0.15 end
 	end
+	-- while the body is still falling or moving, the ragdoll has the move: a bullet only nudges the part it hit
+	local still, npts = 0, 0
+	for name, p in pairs(rag.p) do
+		local w = rag.was[name]
+		still = still + (p[1] - w[1]) ^ 2 + (p[2] - w[2]) ^ 2 + (p[3] - w[3]) ^ 2
+		npts = npts + 1
+	end
+	local moving = sqrt(still / npts) / C.STEP
+	if moving > 40 then speed = speed * 0.25 end
 	for name, p in pairs(rag.p) do
 		local near = exp(-((p[1] - at[1]) ^ 2 + (p[2] - at[2]) ^ 2 + (p[3] - at[3]) ^ 2) / 60)
-		local v = speed * (0.12 + near) * side
-		local up = speed * (0.1 + 0.9 * near)
+		local v = speed * (0.08 + 0.72 * near) * side
+		local up = speed * 0.55 * near
 		local was = rag.was[name]
 		was[1], was[2], was[3] = was[1] - dx * v * C.STEP, was[2] - dy * v * C.STEP, was[3] - up * C.STEP
 	end

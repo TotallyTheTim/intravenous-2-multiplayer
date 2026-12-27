@@ -287,3 +287,12 @@ Result: 65 trained / 56 unseen, the male3 build 59 / 52. Clothing edges are cut 
   on the others. What holds it back is the pose not lining up, more than the colours.
 - Installed the new Steve (`fit/steve_install.py` -> data/steve.bin, steve_matid.png, steve.lua; renderer.lua uses them when
   present). Self-test in the game passed. Undo: delete steve.lua, or restore `out/goon/fit/steve_backup/installed_before_new_steve`.
+
+## Later: capture point IK for keeping characters upright (LOW PRIO, not started; added 2026-12-27)
+Try capture point stepping plus leg IK so characters keep their balance when pushed or hit, instead of only while dying.
+- Idea: the capture point is where a foot has to land to stop the fall: `centre of mass + velocity * sqrt(height / gravity)`.
+  While it is over the feet, lean back with the hips and trunk; once it leaves them, step to it and place the leg with IK.
+- Already there: `balance()` in `ragdoll.lua` works this point out (`px, py`) and steps toward it, at most 3 steps, only for a
+  goon dying on his feet. `pose.lua` has the two-bone IK (`M.ik`) and `gait.lua` keeps planted feet in place.
+- To try: reuse that for living characters (goons and Steve) as a stagger on top of the normal animation, falling over to the
+  ragdoll when no reachable step can catch him.

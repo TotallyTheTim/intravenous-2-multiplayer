@@ -72,6 +72,7 @@ local COST = {28, 24, 10, 10, 16, 16}       -- how much of its base damage that 
 
 -- bytes: the mesh file as the renderer loads it (17 floats a vertex); index: the .idx (uint32) or nil;
 -- meta: {names, heads, tails} of the skeleton the mesh is bound to
+C.rest = function() end                    -- called often while a model is prepared: wounds.lua lets the frame go on there
 function C.model(bytes, index, meta)
 	local M = {meta = meta, index = {}, region = {}, keep = {bytes, index}}
 	M.v = ffi.cast("const float*", bytes)
@@ -84,10 +85,11 @@ function C.model(bytes, index, meta)
 	end
 	for i, n in ipairs(meta.names) do M.index[n] = i M.region[i] = REGION[n] or 1 end
 	M.bone = ffi.new("uint8_t[?]", M.nt)
-	M.bucket, M.box = {}, {}
+	M.bucket, M.box, M.flat = {}, {}, {}
 	local v, idx = M.v, M.idx
 	local nb = #meta.names
 	for t = 0, M.nt - 1 do
+		if t % 256 == 0 then C.rest() end
 		local w = {}
 		local best, bw = 1, -1
 		for k = 0, 2 do
@@ -135,10 +137,23 @@ function C.joint(M, mats, name, tail)
 end
 
 ---------------------------------------------------------------------------------------------- a ray through the body
+-- the triangles of one bone as a flat list, corner and two edges: a shell tests thousands of them in one frame
+local function flat(M, b)
+	local list = M.bucket[b]
+	local f, v = ffi.new("double[?]", #list * 9), M.v
+	for i = 1, #list do
+		local p0, p1, p2 = vert(M, list[i], 0), vert(M, list[i], 1), vert(M, list[i], 2)
+		for a = 0, 2 do
+			local at = (i - 1) * 9 + a
+			f[at], f[at + 3], f[at + 6] = v[p0 + a], v[p1 + a] - v[p0 + a], v[p2 + a] - v[p0 + a]
+		end
+	end
+	M.flat[b] = f
+	return f
+end
 -- every place the line o + t d crosses the skinned body, nearest first. skip = triangles that are gone
 function C.cast(M, mats, o, d, skip)
 	local hits = {}
-	local v = M.v
 	for b, list in pairs(M.bucket) do
 		local ox, oy, oz, dx, dy, dz = unmul(mats[b], o[1], o[2], o[3], d[1], d[2], d[3])
 		if ox then
@@ -154,23 +169,22 @@ function C.cast(M, mats, o, d, skip)
 				end
 			end
 			if not miss and near <= far then
-				for i = 1, #list do
-					local tri = list[i]
-					if not (skip and skip[tri]) then
-						local p0, p1, p2 = vert(M, tri, 0), vert(M, tri, 1), vert(M, tri, 2)
-						local ax, ay, az = v[p0], v[p0 + 1], v[p0 + 2]
-						local e1x, e1y, e1z = v[p1] - ax, v[p1 + 1] - ay, v[p1 + 2] - az
-						local e2x, e2y, e2z = v[p2] - ax, v[p2 + 1] - ay, v[p2 + 2] - az
-						local px, py, pz = dy * e2z - dz * e2y, dz * e2x - dx * e2z, dx * e2y - dy * e2x
-						local det = e1x * px + e1y * py + e1z * pz
-						if det > 1e-9 or det < -1e-9 then
-							local k = 1 / det
-							local tx, ty, tz = ox - ax, oy - ay, oz - az
-							local u = (tx * px + ty * py + tz * pz) * k
-							if u >= -1e-4 and u <= 1.0001 then
-								local qx, qy, qz = ty * e1z - tz * e1y, tz * e1x - tx * e1z, tx * e1y - ty * e1x
-								local w = (dx * qx + dy * qy + dz * qz) * k
-								if w >= -1e-4 and u + w <= 1.0001 then
+				local f = M.flat[b] or flat(M, b)
+				for i = 0, #list - 1 do
+					local n = i * 9
+					local e1x, e1y, e1z, e2x, e2y, e2z = f[n + 3], f[n + 4], f[n + 5], f[n + 6], f[n + 7], f[n + 8]
+					local px, py, pz = dy * e2z - dz * e2y, dz * e2x - dx * e2z, dx * e2y - dy * e2x
+					local det = e1x * px + e1y * py + e1z * pz
+					if det > 1e-9 or det < -1e-9 then
+						local k = 1 / det
+						local tx, ty, tz = ox - f[n], oy - f[n + 1], oz - f[n + 2]
+						local u = (tx * px + ty * py + tz * pz) * k
+						if u >= -1e-4 and u <= 1.0001 then
+							local qx, qy, qz = ty * e1z - tz * e1y, tz * e1x - tx * e1z, tx * e1y - ty * e1x
+							local w = (dx * qx + dy * qy + dz * qz) * k
+							if w >= -1e-4 and u + w <= 1.0001 then
+								local tri = list[i + 1]
+								if not (skip and skip[tri]) then
 									local t = (e2x * qx + e2y * qy + e2z * qz) * k
 									local ax_, ay_, az_ = norm3(dx, dy, dz)
 									hits[#hits + 1] = {t = t, bone = b, region = M.region[b], tri = tri,
@@ -190,10 +204,10 @@ end
 
 -- the hits paired into passages: in where the line first meets a piece of the body, out where it last leaves it
 function C.passages(hits)
-	local out, done = {}, -1e9
+	local out, done = {}, {}                             -- done: per part, an upper arm lies against the chest
 	for i = 1, #hits do
 		local a = hits[i]
-		if a.t > done + 0.3 then
+		if a.t > (done[a.region] or -1e9) + 0.3 then
 			local last = a
 			for j = i + 1, #hits do
 				local b = hits[j]
@@ -201,7 +215,7 @@ function C.passages(hits)
 				if b.region == a.region then last = b end
 			end
 			out[#out + 1] = {entry = a, exit = last ~= a and last.t - a.t > 0.8 and last or nil}
-			done = last.t
+			done[a.region] = last.t
 		end
 	end
 	return out
@@ -244,6 +258,18 @@ function C.anchor(M, mats, what)
 	return {mulp(mats[i], h[i][1] + (what == "heart" and 0.9 or 0), h[i][2], h[i][3] + (n[3] - h[i][3]) * up)}
 end
 C.DEVIATION = {head = {0.8, 1.6}, heart = {0.4, 0.8}, body = {1.3, 3}}      -- sigma and most, game pixels
+-- a part of him as something to aim at: {at, region}
+local PARTS = {head = {"Head", nil, 0, C.HEAD}, chest = {"Chest", "Neck", 0.3, C.TORSO}, belly = {"Spine", "Chest", 0.4, C.TORSO},
+	armL = {"UpperArm.L", "ForeArm.L", 0.7, C.ARM_L}, armR = {"UpperArm.R", "ForeArm.R", 0.7, C.ARM_R},
+	legL = {"UpperLeg.L", "LowerLeg.L", 0.6, C.LEG_L}, legR = {"UpperLeg.R", "LowerLeg.R", 0.6, C.LEG_R},
+	shinL = {"LowerLeg.L", "Foot.L", 0.4, C.LEG_L}, shinR = {"LowerLeg.R", "Foot.R", 0.4, C.LEG_R}}
+function C.part(M, mats, name)
+	local q = PARTS[name]
+	if not q then return nil end
+	if not q[2] then return {at = C.anchor(M, mats, "head"), region = q[4]} end
+	local a, b = C.joint(M, mats, q[1]), C.joint(M, mats, q[2])
+	return {at = {a[1] + (b[1] - a[1]) * q[3], a[2] + (b[2] - a[2]) * q[3], a[3] + (b[3] - a[3]) * q[3]}, region = q[4]}
+end
 function C.lying(M, mats)
 	local a, b = C.joint(M, mats, "Hips"), C.joint(M, mats, "Neck")
 	return a[3] < 14 and abs(b[3] - a[3]) < 8
@@ -255,31 +281,65 @@ local function holeFrom(hit, r, code)
 end
 -- hits -> holes. ONE bullet makes one way in and at most one way out: the first piece of the body of the wanted kind
 -- (else the first at all)
+-- A rifle round that comes out again goes on into what is behind: the third result, {holes, first, damage left} for each
 local function punch(hits, ammo, damage, pellet, window, want)
 	local entry, exit = C.sizes(ammo, damage, pellet)
-	local pick
-	for _, s in ipairs(C.passages(hits)) do
+	local pick, at
+	local list = C.passages(hits)
+	for i, s in ipairs(list) do
 		if not window or window(s.entry) then
-			if not want or s.entry.region == want then pick = s break end
-			pick = pick or s
+			if not want or s.entry.region == want then pick, at = s, i break end
+			if not pick then pick, at = s, i end
 		end
 	end
 	if not pick then return {}, nil end
 	local holes = {holeFrom(pick.entry, entry, 1)}
 	if exit and pick.exit and damage > COST[pick.entry.region] then holes[2] = holeFrom(pick.exit, exit, 2) end
-	return holes, pick.entry
+	local more, left, last = {}, damage, pick
+	-- (a limb never stops one: where the mesh is open, at a sleeve or armhole, no way out is found.
+	-- ponytail: through both armholes it goes from arm to arm and leaves the chest whole)
+	while (RIFLE[ammo] or ammo == "pl_rslug") and (last.exit or last.entry.region ~= C.TORSO) do
+		left, at = left - COST[last.entry.region], at + 1
+		last = list[at]
+		if left < 12 or not last or window and not window(last.entry) then break end
+		if last.entry.region ~= C.HEAD or want == C.HEAD then         -- (only the game says when a head is hit)
+			local _in, out = C.sizes(ammo, left, pellet)
+			local on = {holeFrom(last.entry, _in, 1)}
+			if last.exit and left > COST[last.entry.region] then on[2] = holeFrom(last.exit, out, 2) end
+			more[#more + 1] = {holes = on, first = last.entry, damage = left}
+		end
+	end
+	return holes, pick.entry, more
 end
 
+-- What a round at a standing man is let through to when the game does not say it is a headshot: its line over the floor is
+-- the bullet's own, so an arm in the way is hit; the game's rounds have no height, so that is chosen here: mostly the
+-- chest, now and then (low) a leg, the one nearest to the line
+C.LOW = 0.14
+function C.reach(M, mats, line, careful, low)
+	if low then
+		local best, near
+		for _, name in ipairs({"legL", "legR", "shinL", "shinR"}) do
+			local q = C.part(M, mats, name)
+			local d = abs((line.x - q.at[1]) * line.dy - (line.y - q.at[2]) * line.dx) + (name:match("^shin") and 1.5 or 0)
+			if not best or d < near then best, near = q, d end
+		end
+		if near < 5 then return {at = best.at, free = true, dev = {1.5, 3}} end
+	end
+	return {at = C.anchor(M, mats, careful and "heart" or "body"), free = true, dev = careful and {1.6, 4} or {3, 7}}
+end
 -- A shot at a body on its feet (or on the way down). line = {x, y, dx, dy}: the bullet's own line over the floor, in
 -- model space. kind = "head" | "heart" | "body". The height is chosen here; sideways is where the line really is,
--- unless at that height it would pass the body by: then it is moved in just far enough.
+-- unless at that height it would pass the body by: then it is moved in just far enough. kind may also be a C.part
 function C.shot(M, mats, line, kind, damage, ammo, pellet, rng, skip, window)
 	local dx, dy = line.dx, line.dy
 	local l = sqrt(dx * dx + dy * dy)
 	if l < 1e-6 then return {} end
 	dx, dy = dx / l, dy / l
-	local a = C.anchor(M, mats, kind)
-	local dev = C.DEVIATION[kind]
+	local part = type(kind) == "table" and kind
+	local a = part and part.at or C.anchor(M, mats, kind)
+	local dev = part and (part.dev or C.DEVIATION.head) or C.DEVIATION[kind]
+	local free = part and part.free
 	local z = a[3] + max(-dev[2], min(dev[2], rng.normal(dev[1])))
 	if pellet and line.spread then z = a[3] + rng.normal(line.spread) end          -- shot spreads up and down too
 	-- how far to the side of the aimed spot the line passes
@@ -290,10 +350,14 @@ function C.shot(M, mats, line, kind, damage, ammo, pellet, rng, skip, window)
 	for try = 0, 4 do
 		local side = off * (1 - try / 4)
 		local o = {a[1] + nx * side - dx * 60, a[2] + ny * side - dy * 60, z - d[3] * 60}
-		local holes, first = punch(C.cast(M, mats, o, d, skip), ammo, damage, pellet, window, kind == "head" and C.HEAD or C.TORSO)
+		local want
+		if not free then want = part and part.region or kind == "head" and C.HEAD or C.TORSO end
+		local holes, first, more = punch(C.cast(M, mats, o, d, skip), ammo, damage, pellet, window, want)
 		-- a headshot goes into the head, not into a shoulder or a raised arm on the way
-		if first and (kind ~= "head" or first.region == C.HEAD) then return holes, first end
-		if first and try == 4 then return holes, first end
+		if free then
+			if first and first.region ~= C.HEAD then return holes, first, more end
+			if first then z = z - 4 end                         -- over the shoulders: lower
+		elseif first and (try == 4 or not part and kind ~= "head" or first.region == (part and part.region or C.HEAD)) then return holes, first, more end
 	end
 	return {}
 end
@@ -350,8 +414,8 @@ function C.strike(M, mats, seg, damage, ammo, pellet, rng, skip, cut)
 		local k = try / 2
 		local tx, ty = c.x + (c.lx - c.x) * k + dx * along * (1 - k), c.y + (c.ly - c.y) * k + dy * along * (1 - k)
 		local o = {tx - d[1] * 30, ty - d[2] * 30, c.z - d[3] * 30}
-		local holes, first = punch(C.cast(M, mats, o, d, skip), ammo, damage, pellet)
-		if first then return holes, first end
+		local holes, first, more = punch(C.cast(M, mats, o, d, skip), ammo, damage, pellet)
+		if first then return holes, first, more end
 	end
 	return {}
 end
@@ -658,6 +722,25 @@ local function joinCaps(D)
 end
 -- cut `name` off ("arm.L" .. "foot.R", "head", "shoulder.L", "waist", "chest"); f = where along the limb (default: its
 -- usual place; for "split" the height). tear = {profile} of a torn torso. Returns the severed piece (nil if already gone)
+-- the end of a snapped bone: a splintered spike out of the flesh at c, along (x, y, z), bound to `bone`
+local function spike(M, out, bone, c, x, y, z, len, rng)
+	x, y, z = norm3(x, y, z)
+	local ax, ay, az = norm3(-y, x, 0.01)
+	local bx, by, bz = y * az - z * ay, z * ax - x * az, x * ay - y * ax
+	local pts = {}
+	for i = 0, 3 do
+		local a = i * pi / 2 + rng.range(-0.3, 0.3)
+		local u, w = math.cos(a) * 0.85, math.sin(a) * 0.85
+		pts[i] = {c[1] + ax * u + bx * w - x * 0.5, c[2] + ay * u + by * w - y * 0.5, c[3] + az * u + bz * w - z * 0.5}
+	end
+	for i = 0, 3 do                       -- two teeth, one shorter
+		local l = i % 2 == 0 and len or len * 0.7
+		local s = i < 2 and 0.35 or -0.35
+		local n = {ax * (i < 2 and 1 or -1), ay * (i < 2 and 1 or -1), az * (i < 2 and 1 or -1) + 0.3}
+		addVert(out, M, pts[i], n, bone, 101) addVert(out, M, pts[(i + 1) % 4], n, bone, 101)
+		addVert(out, M, {c[1] + x * l + ax * s, c[2] + y * l + ay * s, c[3] + z * l + az * s}, n, bone, 101)
+	end
+end
 function C.sever(M, D, name, rng, f, tear)
 	local pl = plan(M, name, f)
 	if not pl then return nil end
@@ -691,9 +774,12 @@ function C.sever(M, D, name, rng, f, tear)
 	end
 	local verts = {}
 	cap(M, verts, stays, pl.c, pl.n, ring, rng, pl.widest)
+	local limb = not pl.torso and name ~= "head"
+	if limb then spike(M, verts, stays, pl.c, pl.n[1], pl.n[2], pl.n[3], rng.range(2.2, 3.4), rng) end
 	D.capList[#D.capList + 1] = {bone = stays, verts = verts}
 	joinCaps(D)
 	cap(M, own, pl.torso and I.Chest or I[pl.chain[1]], pl.c, {-pl.n[1], -pl.n[2], -pl.n[3]}, ring, rng, pl.widest)
+	if limb then spike(M, own, I[pl.chain[1]], pl.c, -pl.n[1], -pl.n[2], -pl.n[3], rng.range(1.4, 2.6), rng) end
 	for i = #D.breaks, 1, -1 do if D.lost[D.breaks[i].bone] then table.remove(D.breaks, i) end end
 	D.version = D.version + 1
 	D.cuts[#D.cuts + 1] = {name = name, c = pl.c, n = pl.n, bone = stays}
@@ -770,6 +856,11 @@ function C.breakBone(M, D, name, f, slots, rng)
 		len = max(4, len3(tip[1] - pl.c[1], tip[2] - pl.c[2], tip[3] - pl.c[3])), range = C.BEND[name:match("arm") and "arm" or "leg"],
 		time = 0, left = 0, kick = {0, 0, 0}}
 	D.breaks[#D.breaks + 1] = brk
+	-- compound: the near end comes out through the skin, off to one side of the fold
+	local verts, side = {}, brk.side * 0.7
+	spike(M, verts, bone, pl.c, pl.n[1] - pl.n[2] * side, pl.n[2] + pl.n[1] * side - 0.5, pl.n[3], rng.range(3, 4.2), rng)
+	D.capList[#D.capList + 1] = {bone = bone, verts = verts}
+	joinCaps(D)
 	D.version = D.version + 1
 	return brk
 end
@@ -877,7 +968,7 @@ local function specs(M)
 	if M.sections then return M.sections end
 	local h, I = M.meta.heads, M.index
 	local list = {}
-	local function add(o) o.id = #list + 1 list[o.id] = o end
+	local function add(o) o.id = #list + 1 list[o.id] = o C.rest() end
 	-- the body's outline round the point c, in the plane (e1, e2), from the vertices of `bones` near that plane
 	local function measure(o, bones, thick, most)
 		local x0, x1, y0, y1 = 1e9, -1e9, 1e9, -1e9
@@ -971,7 +1062,8 @@ local WOUND = {["22LR"] = {0.5, 0.25, 0.2}, ["4.6x30MM"] = {0.75, 0.4, 0.4}, ["5
 	["9x19MMSS"] = {0.85, 0.4, 0.5}, ["40SW"] = {0.95, 0.44, 0.55}, ["10MMAUTO"] = {0.95, 0.45, 0.6}, ["45ACP"] = {1.05, 0.46, 0.6},
 	["44MAGNUM"] = {1.35, 0.55, 0.9}, ["50AE"] = {1.45, 0.62, 1}, ["5.45x39MM"] = {1.65, 0.66, 1.1}, ["5.56x45MM"] = {1.7, 0.68, 1.1},
 	["7.62x39MM"] = {1.85, 0.7, 1.2}, ["9x39MM"] = {1.8, 0.7, 1.2}, ["7.62x51MM"] = {2.2, 0.8, 1.5}, pl_rslug = {2.6, 0.9, 1.8}}
-local SHOT = {{45, 1.4, 0.85, 0.5}, {70, 1.15, 0.65, 0.4}, {110, 0.9, 0.4, 0.25}, {1e9, 0.7, 0.22, 0.12}}
+-- two whole shells on one limb take it off up to about 100 px; further away it takes three or four (tests.lua: "shells")
+local SHOT = {{45, 1.45, 0.88, 0.55}, {70, 1.3, 0.75, 0.5}, {110, 1.25, 0.72, 0.5}, {1e9, 1.1, 0.6, 0.42}}
 function C.round(ammo, damage, pellet, dist, shrapnel)
 	if shrapnel then return 0.6, 0.35, 0.2 end
 	if pellet then
@@ -979,7 +1071,7 @@ function C.round(ammo, damage, pellet, dist, shrapnel)
 	end
 	local w = WOUND[ammo] or WOUND["9x19MM"]
 	if ammo == "7.62x51MM" and damage >= 80 then return 2.7, 0.92, 2 end          -- the sniper rifle
-	return w[1], w[2], w[3]
+	return w[1], w[2], w[3] * 1.35
 end
 
 -- the way of a round as one section sees it: square to the section (a hole in the chest is a hole through it, whatever
@@ -1028,7 +1120,9 @@ function C.wound(M, I, hit, o)
 				end
 				local b = s.bone
 				local graze = s.boneR + R * 0.55 - near3(px, py, pz, ax, ay, az, len, b[1], b[2], b[3], n)
+				local whole = g.bone > 0
 				if graze > 0 then g.bone = g.bone - o.bone * min(1, graze / 0.8) took = took + 0.01 end
+				if whole and g.bone <= 0 then I.cracks = I.cracks or {} I.cracks[#I.cracks + 1] = {torso = s.kind == "torso"} end
 				if took > 0.005 then
 					left(g)
 					if o.t - g.t > 0.3 then g.mx, g.my = 0, 0 end
@@ -1039,6 +1133,216 @@ function C.wound(M, I, hit, o)
 			end
 		end
 	end
+end
+
+---------------------------------------------------------------------------------------------- flesh that is worn away
+-- What the sections have lost is what is seen: the body's surface sinks to where tissue is still left, on the side it is
+-- gone, down to the bone. Nothing is placed by hand: the same cells that decide what comes off shape the wound.
+---------------------------------------------------------------------------------------------- the skull
+-- A head is a shell of bone round jelly. A round opens the shell where it goes in and more where it comes out, and drives
+-- up the pressure inside: past 1 the shell bursts and the head splits along the shot.
+-- I.skull = {p = pressure, open = {{x, y, z (the way out of the middle), r (radians)}}, burst, seed}
+local MID, HR = {0, 0.3, 48}, {3.4, 4.1, 4}
+function C.onSkull(hit) return hit.region == C.HEAD and hit.p[3] > 44.4 end
+-- bone = what the round does to bone (C.round)
+function C.skull(I, hit, bone, pellet, rng)
+	local K = I.skull
+	if not K then K = {p = 0, open = {}, seed = floor(rng.next() * 97)} I.skull = K end
+	if K.burst then return end
+	local press = bone * (pellet and 0.7 or bone > 1 and 0.5 or 0.22)       -- a pistol cracks it, it takes a magazine to burst it
+	K.p = K.p + press
+	local x, y, z = norm3((hit.p[1] - MID[1]) / HR[1], (hit.p[2] - MID[2]) / HR[2], (hit.p[3] - MID[3]) / HR[3])
+	if #K.open < 14 then
+		K.open[#K.open + 1] = {x, y, z, 0.3 + press * 0.5}
+		if not pellet then                                -- out the other side: wider, and up
+			local ax, ay, az = norm3(hit.a[1], hit.a[2], 0.45)
+			K.open[#K.open + 1] = {ax, ay, az, 0.4 + press * 1.5}
+		end
+	end
+end
+-- C.gel (gel.lua) gives it its movement and the shape it opens to
+local function skullWear(K, x, y, z)
+	local G = C.gel
+	local ux, uy, uz = norm3((x - MID[1]) / HR[1], (y - MID[2]) / HR[2], (z - MID[3]) / HR[3])
+	local w
+	if K.burst then w, x, y, z = G.open(K, x, y, z)
+	else
+		local deep = 0
+		for _, o in ipairs(K.open) do
+			local e = math.acos(max(-1, min(1, ux * o[1] + uy * o[2] + uz * o[3]))) / o[4]
+			e = e * (1 + 0.35 * (noise(floor(x), floor(y), floor(z) + K.seed) - 0.5))
+			if e < 1 then deep = max(deep, min(1, 1.25 * (1 - e))) end
+		end
+		w = deep < 0.03 and 0 or deep * 0.92
+		-- the shell is in pieces, held together by the skin: red lines between the plates
+		if w < 0.2 and z > 45.5 then
+			local _, edge = G.plate(K, ux, uy, uz)
+			if edge < 0.16 * min(1, K.p) then w = 0.25 end
+		end
+		if deep >= 0.03 then
+			local k = 1 - 0.42 * deep
+			x, y, z = MID[1] + (x - MID[1]) * k, MID[2] + (y - MID[2]) * k, MID[3] + (z - MID[3]) * k
+		end
+	end
+	if K.gel then x, y, z = G.shape(K, x, y, z) end
+	return w, x, y, z
+end
+C.WEAR = {limb = 2.3, torso = 1.5, sink = 0.92, sinkTorso = 0.36, rough = 0.35}     -- reach along the bone (px), how far in
+local RAYS = 20
+-- how deep a section is open, by direction round its middle: 0 whole .. 1 nothing left between skin and bone
+local function openings(s, g)
+	if g.seen == g.rest and g.open then return g.open end
+	local open, at = {}, s.rays
+	if not at then
+		at = {}
+		for a = 0, RAYS - 1 do
+			local t = (a / RAYS) * 2 * pi
+			for step = 0, 4 do
+				local r = 0.92 - step * 0.17
+				local u, v = s.u0 + math.cos(t) * r * s.a, s.v0 + math.sin(t) * r * s.b
+				local best, near = 0, 1e9
+				for i = 0, g.n - 1 do
+					local d = (g.u[i] - u) ^ 2 + (g.v[i] - v) ^ 2
+					if d < near then near, best = d, i end
+				end
+				at[a * 5 + step] = best
+			end
+		end
+		s.rays = at
+	end
+	for a = 0, RAYS - 1 do
+		local gone, all = 0, 0
+		for step = 0, 4 do
+			local k = 1 - step * 0.12
+			gone, all = gone + (1 - g.cells[at[a * 5 + step]]) * k, all + k
+		end
+		open[a] = gone / all
+	end
+	g.open, g.seen = open, g.rest
+	return open
+end
+-- the head alone, every frame while it swings: the rest of him keeps what C.wear gave
+function C.wearHead(M, I, v, w)
+	local list = M.headVerts
+	if not list then
+		list = {}
+		for i = 0, M.nv - 1 do
+			local p = i * 17
+			local b, bw = M.v[p + 8], M.v[p + 12]
+			for j = 1, 3 do if M.v[p + 12 + j] > bw then b, bw = M.v[p + 8 + j], M.v[p + 12 + j] end end
+			if b + 1 == M.index.Head then list[#list + 1] = i end
+		end
+		M.headVerts = list
+	end
+	for n = 1, #list do
+		local i = list[n]
+		local p = i * 17
+		w[i], v[p], v[p + 1], v[p + 2] = skullWear(I.skull, M.v[p], M.v[p + 1], M.v[p + 2])
+	end
+end
+-- the vertices a section's wear reaches, worked out once per model: {n, i = vertex, d = {place round it, how much, u, w}}
+local function reached(M, s, reach)
+	if s.near then return s.near end
+	if not M.partOf then
+		local part = ffi.new("uint8_t[?]", M.nv)
+		for i = 0, M.nv - 1 do
+			local p = i * 17
+			local b, bw = M.v[p + 8], M.v[p + 12]
+			for j = 1, 3 do if M.v[p + 12 + j] > bw then b, bw = M.v[p + 8 + j], M.v[p + 12 + j] end end
+			part[i] = (M.region[b + 1] or 1) + (b + 1 == M.index.Head and 16 or 0)
+		end
+		M.partOf = part
+		C.rest()
+	end
+	local list, d, n = {}, {}, 0
+	local c, m, e1, e2, v, part = s.c, s.n, s.e1, s.e2, M.v, M.partOf
+	for i = 0, M.nv - 1 do
+		if part[i] % 16 == s.region then
+			local p = i * 17
+			local dx, dy, dz = v[p] - c[1], v[p + 1] - c[2], v[p + 2] - c[3]
+			local a = dx * m[1] + dy * m[2] + dz * m[3]
+			if a < reach and a > -reach then
+				local u, t = dx * e1[1] + dy * e1[2] + dz * e1[3] - s.u0, dx * e2[1] + dy * e2[2] + dz * e2[3] - s.v0
+				if u * u + t * t < 110 then
+					local e = a / reach
+					n = n + 1
+					list[n] = i
+					d[n * 4 - 3], d[n * 4 - 2], d[n * 4 - 1], d[n * 4] = (math.atan2(t / s.b, u / s.a) / (2 * pi)) % 1 * RAYS, 1 - e * e, u, t
+				end
+			end
+		end
+	end
+	s.near = {n = n, i = ffi.new("int32_t[?]", n + 1, list), d = ffi.new("double[?]", n * 4 + 1, d)}
+	return s.near
+end
+-- all of it at once, so that the first hit does not pay for it
+function C.warm(M)
+	for b in pairs(M.bucket) do flat(M, b) C.rest() end
+	for _, s in ipairs(specs(M)) do reached(M, s, s.kind == "torso" and C.WEAR.torso or C.WEAR.limb) C.rest() end
+end
+local deepest, whose = nil, nil          -- per vertex: the deepest opening so far and the section it is of
+-- v = the mesh's vertices (17 floats each, a copy that may be changed), w = one float a vertex: how open the body is there
+function C.wear(M, I, v, w)
+	ffi.fill(w, M.nv * 4)
+	local worn = {}
+	for id, g in pairs(I.sec) do if g.rest < 0.985 then worn[#worn + 1] = id end end
+	if not (worn[1] or I.skull) then return false end
+	local T = C.WEAR
+	if I.skull then C.wearHead(M, I, v, w) end
+	if not deepest or deepest.nv < M.nv then
+		deepest, whose = {nv = M.nv, v = ffi.new("double[?]", M.nv)}, ffi.new("uint8_t[?]", M.nv)
+	end
+	local top = deepest.v
+	ffi.fill(top, M.nv * 8)
+	for _, id in ipairs(worn) do
+		local s = specs(M)[id]
+		local near, table_ = reached(M, s, s.kind == "torso" and T.torso or T.limb), openings(s, I.sec[id])
+		local open = ffi.new("double[?]", RAYS + 1)
+		for a = 0, RAYS do open[a] = table_[a % RAYS] end
+		local at, f = near.i, near.d
+		for n = 0, near.n - 1 do
+			local q = f[n * 4]
+			local q0 = floor(q)
+			local d = (open[q0] + (open[q0 + 1] - open[q0]) * (q - q0)) * f[n * 4 + 1]
+			if d > top[at[n]] then top[at[n]] = d whose[at[n]] = id end
+		end
+	end
+	for _, id in ipairs(worn) do
+		local s = specs(M)[id]
+		local near, torso, part = s.near, s.kind == "torso", M.partOf
+		local at, f = near.i, near.d
+		local e1x, e1y, e1z, e2x, e2y, e2z = s.e1[1], s.e1[2], s.e1[3], s.e2[1], s.e2[2], s.e2[3]
+		for n = 0, near.n - 1 do
+			local i = at[n]
+			if whose[i] == id and top[i] > 0.03 and not (I.skull and part[i] > 15) then
+				local p = i * 17
+				local x, y, z, fu, fw = v[p], v[p + 1], v[p + 2], f[n * 4 + 2], f[n * 4 + 3]
+				local rough = noise(floor(x * 1.5), floor(y * 1.5), floor(z * 1.5)) - 0.5
+				local d = max(0, min(1, top[i] * (1 + rough * T.rough * 2)))
+				w[i] = d
+				local r = sqrt(fu * fu + fw * fw)
+				-- the first graze only stains; from there it sinks, a limb down to its bone
+				local k = max(0, d - 0.1) / 0.9 * (torso and T.sinkTorso or T.sink)
+				local keep = torso and 0 or min(r, s.boneR * 2)          -- (a game pixel and a bit: thinner is not seen)
+				local pull = min(k * r, max(0, r - keep)) / max(1e-6, r)
+				v[p] = x - (e1x * fu + e2x * fw) * pull
+				v[p + 1] = y - (e1y * fu + e2y * fw) * pull
+				v[p + 2] = z - (e1z * fu + e2z * fw) * pull
+				top[i] = 0
+			end
+		end
+	end
+	return true
+end
+-- what shows at an opening of depth w: 0 nothing, 1 soaked, 2 torn flesh, 5 raw meat, 3 the dark inside, 4 bone.
+-- (x, y, z) at rest: on a chest the ribs run across it. The pixel shader in wound_gfx.lua has the same steps
+function C.wearCode(w, z, region)
+	if w < 0.07 then return 0 end
+	-- the skull: skin, bone, jelly, and dark where it has run out
+	if region == C.HEAD and z > 44.6 then return w < 0.15 and 1 or w < 0.32 and 2 or w < 0.6 and 4 or w < 0.93 and 6 or 3 end
+	-- the torso mostly bleeds through what he wears; ribs only at the bottom of the worst of it
+	if region == C.TORSO then return w < 0.45 and 1 or w < 0.82 and 2 or w < 0.95 and 5 or z % 2.6 < 1.1 and z > 26 and 4 or 3 end
+	return w < 0.2 and 1 or w < 0.42 and 2 or w < 0.62 and 5 or 4
 end
 
 -- where flesh is still left in a section: the places the strands go. n strands, spread apart, the outer flesh first
@@ -1068,7 +1372,7 @@ local function flesh(s, g, n)
 end
 -- off: a section that gives way comes straight off. On: it may stay joined by slack strings (C.strands), still rough
 C.STRANDS = false
-C.TEAR = {torso = 0.32, spine = 0.43, limb = 0.42, bare = 0.1}
+C.TEAR = {torso = 0.24, spine = 0.33, limb = 0.42, bare = 0.1}
 local BREAKS = {arm = true, forearm = true, leg = true, shin = true}
 local MASS = {head = 0.8, shoulder = 1.5, arm = 1.3, forearm = 0.8, leg = 2.6, shin = 1.6, foot = 0.8, split = 5}
 -- what the touched sections come to: {act = "tear"|"break", name, f, rest, strands, mx, my, hold, mass, profile}
@@ -1084,8 +1388,8 @@ function C.judge(M, I, D)
 		if s.kind == "torso" then
 			if not D.split and (g.rest <= T.torso or (g.bone <= 0 and g.rest <= T.spine)) and (not torso or g.rest < I.sec[torso.id].rest) then torso = s end
 		else
-			local name = s.cut == "head" and "Neck" or s.cut:match("^shoulder") and ("UpperArm." .. s.cut:sub(-1)) or CUTS[s.cut].bone
-			if not D.lost[M.index[name]] then
+			local name = s.cut == "head" and (I.skull and I.skull.p >= 1 and "" or "Neck") or s.cut:match("^shoulder") and ("UpperArm." .. s.cut:sub(-1)) or CUTS[s.cut].bone
+			if M.index[name] and not D.lost[M.index[name]] then
 				if (g.bone <= 0 and g.rest <= T.limb) or g.rest <= T.bare or (g.rest <= 0.3 and g.bone <= 0.6) then
 					if not tear[s.chain] or s.rank < tear[s.chain].rank then tear[s.chain] = s end
 				elseif g.bone <= 0 and BREAKS[s.cut:match("^%a+")] then
@@ -1143,10 +1447,12 @@ function C.blastWounds(M, I, kind, d, lx, ly, mx, my, rng, t)
 		if hurt > 0.12 then
 			local g = grid(I, s)
 			hurt = min(1, hurt)
+			local seed = floor(rng.next() * 97)          -- in patches: it flays one spot and leaves the next
 			for i = 0, g.n - 1 do
 				local u, v = g.u[i] - s.u0, g.v[i] - s.v0
+				local patch = 0.25 + 1.5 * noise(floor(u / 1.6) + seed, floor(v / 1.6), s.id)
 				local face = (s.e1[1] * lx + s.e1[2] * ly) * u / s.a + (s.e2[1] * lx + s.e2[2] * ly) * v / s.b
-				g.cells[i] = g.cells[i] * max(0, 1 - hurt * (0.95 + 0.35 * face))
+				g.cells[i] = g.cells[i] * max(0, 1 - hurt * patch * (0.95 + 0.35 * face))
 			end
 			g.bone = g.bone - max(0, hurt - 0.25) * 1.8
 			left(g)
@@ -1612,6 +1918,6 @@ function C.capCode(part, x, y, z)
 end
 
 -- the colours, off the game's own blood sprites (bs_effects death_1_blood, bs_objects blood_puddle); bone is assumed
-C.COLOURS = {soak = {{46, 5, 5}, {66, 9, 9}, {88, 0, 28}}, flesh = {139, 0, 0}, hole = {34, 4, 8}, bone = {196, 170, 150}}
+C.COLOURS = {soak = {{46, 5, 5}, {66, 9, 9}, {88, 0, 28}}, flesh = {139, 0, 0}, meat = {178, 34, 28}, hole = {34, 4, 8}, bone = {196, 170, 150}, jelly = {206, 116, 116}}
 
 return C

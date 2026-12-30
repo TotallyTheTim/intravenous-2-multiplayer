@@ -311,6 +311,67 @@ local function rate(x, z, dist, act, pattern)
 	for i = 1, 60 do if has(charge(x, z, dist, i), act, pattern) then n = n + 1 end end
 	return n / 60
 end
+-- how many shells on one spot take a limb off: the share gone after 1, 2 and 3, by distance
+local function shells(x, z, dist, pattern)
+	local off = {0, 0, 0}
+	for i = 1, 60 do
+		local I = C.integrity()
+		for n = 1, 3 do
+			if has(charge(x, z, dist, i * 7 + n, nil, I), "tear", pattern) then for k = n, 3 do off[k] = off[k] + 1 end break end
+		end
+	end
+	return off[1] / 60, off[2] / 60, off[3] / 60
+end
+local hip, knee, ankle = C.joint(M, idle, "UpperLeg.L"), C.joint(M, idle, "LowerLeg.L"), C.joint(M, idle, "Foot.L")
+local limbs = {{"upper arm", armx, armz, "arm"}, {"forearm", fx, fz, "arm"}, {"thigh", (hip[1] + knee[1]) / 2, (hip[3] + knee[3]) / 2, "leg"}, {"shin", (knee[1] + ankle[1]) / 2, (knee[3] + ankle[3]) / 2, "shin"}}
+for _, l in ipairs(limbs) do
+	local two, say = 1, {}
+	for _, dist in ipairs({35, 60, 90, 140}) do
+		local a, b, c = shells(l[2], l[3], dist, l[4])
+		say[#say + 1] = string.format("%d px: %.0f/%.0f/%.0f%%", dist, a * 100, b * 100, c * 100)
+		if dist <= 90 then two = math.min(two, b) end
+	end
+	check("two shells from near take the " .. l[1] .. " off", two >= 0.85, table.concat(say, "  "))
+end
+-- a round aimed at a part of him goes into that part
+for _, name in ipairs({"head", "chest", "belly", "armL", "armR", "legL", "legR", "shinL", "shinR"}) do
+	local q, ok = C.part(M, idle, name), 0
+	for i = 1, 60 do
+		local _, first = C.shot(M, idle, {x = q.at[1], y = -60, dx = 0, dy = 1}, q, 31, "9x19MM", false, C.rng(i))
+		if first and first.region == q.region then ok = ok + 1 end
+	end
+	check("aimed at " .. name .. ": it is hit there", ok >= 57, ok .. " of 60")
+end
+-- no aim given: what the bullet's own line over the floor reaches; never the head (the game says when that is hit)
+for _, l in ipairs({{"through his middle", M.meta.heads[M.index.Chest or M.index.Hips][1], C.TORSO}, {"through his left arm", C.part(M, idle, "armL").at[1] + 0.5, C.ARM_L}, {"through his right arm", C.part(M, idle, "armR").at[1] - 0.5, C.ARM_R}}) do
+	local ok, head = 0, 0
+	for i = 1, 100 do
+		local rng, line = C.rng(i), {x = l[2], y = -60, dx = 0, dy = 1}
+		local _, first = C.shot(M, idle, line, C.reach(M, idle, line, false, false), 31, "9x19MM", false, rng)
+		if first and first.region == l[3] then ok = ok + 1 end
+		if first and first.region == C.HEAD then head = head + 1 end
+	end
+	check("a line " .. l[1] .. " hits that", ok >= 75 and head == 0, ok .. " of 100, head " .. head)
+end
+do
+	local leg = 0
+	for i = 1, 100 do
+		local line = {x = C.part(M, idle, "legL").at[1], y = -60, dx = 0, dy = 1}
+		local _, first = C.shot(M, idle, line, C.reach(M, idle, line, false, true), 31, "9x19MM", false, C.rng(i))
+		if first and (first.region == C.LEG_L or first.region == C.LEG_R) then leg = leg + 1 end
+	end
+	check("a low one hits a leg", leg >= 85, leg .. " of 100")
+	-- from his side, through the arm into the chest
+	local q, on, pist = C.part(M, idle, "armL"), 0, 0
+	for i = 1, 60 do
+		local line = {x = q.at[1] + 60, y = q.at[2], dx = -1, dy = 0}
+		local _, first, more = C.shot(M, idle, line, q, 45, "5.56x45MM", false, C.rng(i))
+		if first and first.region == C.ARM_L and more[1] and more[1].first.region ~= C.ARM_L and more[1].damage < 45 then on = on + 1 end
+		_, first, more = C.shot(M, idle, line, q, 31, "9x19MM", false, C.rng(i))
+		pist = pist + #more
+	end
+	check("a rifle round goes through the arm into what is behind it, a pistol's does not", on >= 55 and pist == 0, on .. " of 60, pistol " .. pist)
+end
 local near, far = rate(armx, armz, 35, "tear", "arm"), rate(armx, armz, 140, "tear", "arm")
 check("close shotgun on the arm: broken and torn; at range it stays on", near > 0.85 and far == 0, string.format("torn %.0f%% at 1 m, %.0f%% at 4 m", near * 100, far * 100))
 near, far = rate(0, nz, 35, "tear", "head"), rate(0, nz, 140, "tear", "head")
@@ -410,4 +471,87 @@ local mats = C.pieceMatrices(P, H.NB)
 local mx, my = (P.p[1][1] + P.p[2][1]) / 2, (P.p[1][2] + P.p[2][2]) / 2
 local hs2, first = C.strikePiece(M, P, mats, {mx, my - 80, mx, my + 80}, 45, "5.56x45MM", false)
 check("a bullet over a severed part makes holes in it", first and #hs2 >= 1)
+---- the skull: layers that give one after the other
+do
+	local hit = {region = C.HEAD, p = {0, -3.5, 48}, a = {0, 1, 0}}
+	local function rounds(ammo, damage, pellet)
+		local I, n = {}, 0
+		repeat n = n + 1 C.skull(I, hit, select(3, C.round(ammo, damage, pellet, 50)), pellet, C.rng(n)) until I.skull.p >= 1 or n > 50
+		return n
+	end
+	local buck, rifle, pistol = rounds("12G", 13, true), rounds("5.56x45MM", 45), rounds("9x19MM", 25)
+	check("the skull bursts within one shell, after 2-3 rifle rounds, after a run of pistol rounds", buck <= 6 and rifle >= 2 and rifle <= 3 and pistol >= 5,
+		string.format("%d pellets, %d rifle, %d pistol", buck, rifle, pistol))
+	check("a deep head wound shows skin, bone, brain in that order", C.wearCode(0.1, 48, C.HEAD) == 1 and C.wearCode(0.45, 48, C.HEAD) == 4 and C.wearCode(0.8, 48, C.HEAD) == 6)
+	check("ribs only show at the bottom of a chest wound", C.wearCode(0.9, 29, C.TORSO) ~= 4 and C.wearCode(1, 26.5, C.TORSO) == 4)
+end
+do
+	local Bits = assert(loadfile(arg[1] .. "/bits.lua"))()
+	local S, stamped = Bits.new(C.rng(4)), 0
+	Bits.burst(S, 40, 500, 500, 40, 0, 1, 1)
+	local n, far = #S.d, 0
+	for _ = 1, 600 do Bits.step(S, 1 / 60, function(x, y) stamped = stamped + 1 far = math.max(far, math.abs(x - 500), math.abs(y - 500)) end) end
+	check("splinters come to rest within 10 s and are stamped on the floor", n >= 40 and #S.d == 0 and stamped > 40 and far < 400, string.format("%d left, %d px, furthest %d", #S.d, stamped, far))
+end
+---- the head as one soft piece: does it move as measured in the films, does it settle, do its threads
+do
+	local G = assert(loadfile(arg[1] .. "/gel.lua"))()
+	local want = {pistol = {0.28, 0.23}, light = {0.14, 0.09}, heavy = {0.4, 0.13}, shot = {0.44, 0.14}}      -- heads, seconds to the far end
+	for kind, q in pairs(want) do
+		local K = {seed = 3, p = 0}
+		for _ = 1, kind == "shot" and 8 or 1 do G.hit(K, kind, 0, 1, 500, 500) end
+		local top, at, t = 0, 0, 0
+		while K.gel.live and t < 10 do
+			t = t + 1 / 60
+			G.step(K, 1 / 60, nil, false)
+			if K.gel.y > top then top, at = K.gel.y, t end
+		end
+		check("a " .. kind .. " round swings the head as in the films, and it settles", math.abs(top / G.HEAD - q[1]) < 0.04 and math.abs(at - q[2]) < 0.05 and t < 4,
+			string.format("%.2f heads at %.2f s, still after %.1f s", top / G.HEAD, at, t))
+	end
+	local S, stamped, t = G.new(C.rng(2)), 0, 0
+	G.throw(S, "him", 8, 500, 500, 20, 0, 1, 1.5, 170)
+	local far = 0
+	while S.t[1] and t < 20 do
+		t = t + 1 / 60
+		G.pull(S, "him", 500, 500, 2, 1 / 60, function() stamped = stamped + 1 end, true)
+		for _, p in ipairs(S.t) do far = math.max(far, math.sqrt((p.x - 500) ^ 2 + (p.y - 500) ^ 2)) end
+	end
+	check("threads stay near the head and all snap back or stick to the floor", not S.t[1] and stamped > 0 and far < 45, string.format("%.1f s, %d px far", t, far))
+	-- the .308 film: open in 0.1 s, down and still by 0.45 s, no swinging back; the splits creep on until 4.7 s
+	local K, turns, was, quick = {seed = 3, p = 1}, 0, 0
+	G.hit(K, "heavy", 0, 1, 500, 500) K.burst = true
+	local flat = {1, 0, 0, 0, 0, 0, -1, 0, 0, 1, 0, 0, 0, 0, 0, 1}
+	for i = 1, 360 do
+		G.step(K, 1 / 60, flat, true)
+		if K.gel.vy * was < 0 and math.abs(K.gel.y) > 0.4 then turns = turns + 1 end
+		was = K.gel.vy
+		if i == 6 then quick = K.gel.o end
+		if i == 27 then t = K.gel.sag end
+	end
+	check("an open head opens at once, drops, and does not bounce", quick > 0.9 and t > 0.95 and turns <= 1 and K.gel.split == 1 and not K.gel.live, string.format("open %.2f at 0.1 s, down %.2f at 0.45 s, %d turns", quick, t, turns))
+	-- one split, along the shot: a slit going in, wide coming out, the same whichever way he is shot; a later round leaves it be
+	local thin, least = 0, 99
+	for i = 0, 7 do
+		local a = i * math.pi / 4
+		local lx, ly = math.cos(a), math.sin(a)
+		local Q = {seed = i, p = 1}
+		G.hit(Q, "shot", lx, ly, 0, 0) Q.burst = true
+		for _ = 1, 30 do G.step(Q, 1 / 60, flat, true) end
+		G.hit(Q, "pistol", -ly, lx, 0, 0)
+		local function gap(s)
+			local r = {}
+			for _, c in ipairs({-2.2, 2.2}) do
+				local _, x, y = G.open(Q, lx * s - ly * c, 0.3 + ly * s + lx * c, 51)
+				r[#r + 1] = (y - 0.3) * lx - x * ly
+			end
+			return r[2] - r[1] - 4.4
+		end
+		thin, least = math.max(thin, gap(-3.5)), math.min(least, gap(3))
+	end
+	check("a burst head splits along the shot: narrow going in, wide coming out", thin < 2.5 and least > 4, string.format("at most %.1f px in, at least %.1f px out", thin, least))
+	G.hang(S, "him", 1, {0, 0, 0}, {0, 0, 1}, 0, 1, 6)
+	for i = 1, 400 do G.droop(S, "him", function() return 500, 500, 2, 1, 0 end, 1 / 60, function() end, true) end
+	check("rags on a stump come to rest", not S.h[1])
+end
 print(string.format("%d/%d passed", total - fails, total))

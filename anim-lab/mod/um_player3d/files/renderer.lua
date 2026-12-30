@@ -398,6 +398,7 @@ local function rigFor(owner)
 			"outfits/" .. name .. ".idx")
 		rig = ok and {S = rigs.player.S, base = rigs.player.base, model = model, meta = outfitMeta} or rigs.goon
 		dressed[name] = rig
+		if wounds then try("wounds of " .. name, wounds.ready, rig) end
 	end
 	return rig
 end
@@ -410,6 +411,12 @@ do local ok, d = pcall(gameChunk, "dropped.lua", U, log, draw3d, guns, NB)
 if ok then dropped = d else log("no 3D guns on the floor: " .. tostring(d)) end end
 do local ok, w = pcall(function() local w = gameChunk("wounds.lua", U, log, gameChunk("wound_core.lua"), Ragdoll, gameChunk) w.install() return w end)
 if ok then wounds = w else log("no wounds: " .. tostring(w)) end end
+-- blood on the floor and in the air (gore.lua)
+local gore
+if wounds then
+	local ok, g = pcall(function() return gameChunk("gore.lua", wounds, gameChunk("blood.lua"), gameChunk("bits.lua"), gameChunk("gel.lua")) end)
+	if ok then gore = g else log("no blood of our own: " .. tostring(g)) end
+end
 -- gear that can be shot loose (cloth.lua)
 local cloth
 U.geometry = geometry
@@ -815,14 +822,19 @@ local function releaseGoon(avatar)
 	pcall(e.pair.shadow.deallocateSlot, e.pair.shadow, e.shadowSlot)
 	pcall(avatar.removeShadowSpritebatch, avatar, e.pair.shadow)
 end
-local function makePair(name, image, anim)
-	local base, baseShadow = anim.spriteBatch, anim.shadowSpriteBatch
+-- made off one of the game's; order = where it goes among the others instead (then it hides nothing behind it either)
+local function makeBatch(name, image, base, order)
 	local b = render:initActorSpritebatch(name, image, 4, "dynamic", nil, base.resetPostDraw, base.fillWhenNecessary, base.alwaysActive, true)
 	b:setDrawCallback(base:getDrawCallback())
 	b:setShader(base:getShader())
-	b:setWorldSortHeight(base:getWorldSortHeight())
-	b:setWorldDepthWrite(base:getWorldDepthWrite())
+	b:setWorldSortHeight(order or base:getWorldSortHeight())
+	b:setWorldDepthWrite(not order and base:getWorldDepthWrite())
 	b:increaseVisibility()
+	return b
+end
+local function makePair(name, image, anim)
+	local base, baseShadow = anim.spriteBatch, anim.shadowSpriteBatch
+	local b = makeBatch(name, image, base)
 	local sh, isNew = spriteBatchController:newSpriteBatch(name .. "_shadows", image, 4, "dynamic", baseShadow.depth, false, true, false, true)
 	if isNew then sh:setShouldSortSprites(false) end
 	sh:setDrawCallback(baseShadow:getDrawCallback())
@@ -878,6 +890,7 @@ local function show(av, pair, picture, x, y, rot, hx, hy, alpha, height)
 	return e
 end
 
+if gore then gore.host(makeBatch, G.gen) end
 if wounds then wounds.host({draw3d = draw3d, makePair = makePair, show = show, release = releaseGoon, toSheet = toSheet}) end
 
 if cloth then cloth.host({draw3d = draw3d, makePair = makePair, show = show, release = releaseGoon, toSheet = toSheet}) end
@@ -1200,6 +1213,10 @@ local function newBody(goon, anim)
 		last = {x = x, y = y, rot = math.rad(goon:getAngleRotation()) + (anim and anim.images and anim.images.rotOffset or 0), hx = HX, hy = HY,
 			matrices = matricesOf(rig, K.fromMatrices(rig.S, rig.base.idle[1]))}
 	end
+	-- the round that kills goes into him as he stood
+	if wounds and standing then
+		try("the last wound", wounds.update, goon, rig, {x = last.x, y = last.y, rot = last.rot, px = last.hx, py = last.hy, size = GS}, last.matrices, nil)
+	end
 	local dx, dy = 0, 0
 	if standing then dx, dy = pushDirection(goon, last.x, last.y) end
 	local explosion = actor.DAMAGE_TYPE and goon.lastDamageType == actor.DAMAGE_TYPE.EXPLOSION
@@ -1237,7 +1254,7 @@ local function newBody(goon, anim)
 			local look = math.rad(goon:getAngleRotation())
 			local offset = (rec.x - last.x) * math.sin(look) - (rec.y - last.y) * math.cos(look)
 			Ragdoll.die(rag, {dx = -rec.dx, dy = rec.dy, m = rec.total, offset = offset, vx = -(last.vx or 0), vy = last.vy or 0,
-				headshot = goon.headshot and true or false})
+				headshot = goon.headshot and true or false, zone = wounds and wounds.zone(goon) or nil})
 			rec.given = rec.total
 		end)
 	elseif standing and explosion then
@@ -1343,6 +1360,8 @@ local function watchBox(goon)
 	end
 end
 
+local INHAND = {}
+for b = GUNBONE, NB do INHAND[#INHAND + 1] = b end
 local function drawGoon(self, plain)
 	local goon = self.owner
 	local anim = pictureAnim(self)
@@ -1361,6 +1380,7 @@ local function drawGoon(self, plain)
 		if goon.dead and Ragdoll.slacken(body.rag) then body.drawn, body.moved = false, nil end      -- killed while out
 		body.goon = goon
 		if wounds then try("wounds on a body", wounds.update, goon, body.rig, nil, nil, body) end
+		if gore then try("bleeding", wounds.bleed, goon, nil, love.timer.getDelta(), body) end
 		if goon.carried then
 			if not body.from then
 				G.carrying, body.lift = goon, 0
@@ -1428,6 +1448,8 @@ local function drawGoon(self, plain)
 		local pose, name, st = drive(goon, self, rig, place, plain and {name = "actor_unarmed_idle"} or U.forceGoon)
 		local m, held, at = matricesOf(rig, pose)
 		if wounds then try("wounds", wounds.update, goon, rig, place, m, nil) end
+		if gore then try("recoil", wounds.recoil, goon, m, love.timer.getDelta(), INHAND) end
+		if gore then try("bleeding", wounds.bleed, goon, m, love.timer.getDelta(), nil, function() return toWorld(ax, ay, rot, HX, HY, GS) end) end
 		local wound = wounds and wounds.draw(goon)
 		if cloth then
 			try("loose gear", cloth.update, goon, rig, place, m, nil)
@@ -1462,6 +1484,7 @@ playerAvatar.draw = function(self, x, y)
 		try("following the bullets", trackBullets)
 		try("following the explosions", trackBlasts)
 		if dropped then try("dropped guns", dropped) end
+		if gore then try("blood", gore.frame, self.owner, pictureAnim(self), love.timer.getDelta()) end
 	end
 	if not isGoon(self) then return end
 	local depth = lg.getStackDepth()

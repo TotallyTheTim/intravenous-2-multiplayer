@@ -2,9 +2,19 @@
 -- hands the renderer what to draw. Visual only: the game's calls are passed through unchanged.
 --   local W = chunk("wounds.lua", U, log, chunk("wound_core.lua"), Ragdoll, chunk)
 local U, log, C, Ragdoll, chunk = ...
+local ffi = require("ffi")
 local W = {IMPULSE = true}            -- false: something else already pushes downed bodies for bullets
 local random, sqrt, max, min, floor, abs = math.random, math.sqrt, math.max, math.min, math.floor, math.abs
 local Gfx = chunk("wound_gfx.lua", C, U)
+local Blood = chunk("blood.lua")
+local Bits = chunk("bits.lua")
+local Gel = chunk("gel.lua")
+local Flinch = chunk("flinch.lua")
+C.gel = Gel
+W.blood = Blood.new(C.rng(os.time() % 100000 + 31))
+W.bits = Bits.new(C.rng(os.time() % 100000 + 53))
+W.threads = Gel.new(C.rng(os.time() % 100000 + 71))      -- of all heads together
+W.stamp = nil                         -- stamp(x, y, shade): where landed blood goes. Without it none is thrown
 
 U.wounds = U.wounds or setmetatable({}, {__mode = "k"})       -- goon -> state; kept across reloads
 local S = U.wounds
@@ -30,17 +40,40 @@ local function state(goon)
 	end
 	return s
 end
+local preparing = {}
 local function modelFor(rig)
 	local model = rig.model
 	if not model.file then return nil end
 	local M = models[model.file]
 	if M == nil then
-		local bytes = U.read("data/" .. model.file)
-		local index = model.index and U.read("data/" .. model.index)
-		M = bytes and rig.meta and C.model(bytes, index, rig.meta) or false
-		models[model.file] = M
+		W.ready(rig)
+		preparing[model.file](true)
+		M = models[model.file]
 	end
 	return M or nil
+end
+-- the renderer calls it when a look is first seen: what his wounds need is made a little every frame (W.flow), or the
+-- rest of it at once when he is hit before it is done
+function W.ready(rig)
+	local model = rig.model
+	if not model.file or models[model.file] ~= nil or preparing[model.file] then return end
+	local till
+	local work = coroutine.create(function()
+		local bytes = U.read("data/" .. model.file)
+		local index = model.index and U.read("data/" .. model.index)
+		local M = bytes and rig.meta and C.model(bytes, index, rig.meta) or false
+		if M then C.warm(M) end
+		return M
+	end)
+	preparing[model.file] = function(all)
+		till = not all and love.timer.getTime() + 0.001
+		local rest = C.rest
+		C.rest = function() if till and love.timer.getTime() > till then coroutine.yield() end end
+		local ok, M = coroutine.resume(work)
+		C.rest = rest
+		if not ok then log("wounds, no model of " .. model.file .. ": " .. tostring(M)) end
+		if coroutine.status(work) == "dead" then models[model.file], preparing[model.file] = ok and M or false, nil end
+	end
 end
 
 local H                                -- the renderer's own functions, see W.host
@@ -58,7 +91,7 @@ local function info(b)
 	local shrapnel = b.class == "shrapnel"
 	return {serial = b.um3dSerial or b, nx = nx, ny = ny, x = b.x or b.shootX, y = b.y or b.shootY, sx = b.shootX or b.x,
 		sy = b.shootY or b.y, damage = damage, ammo = shrapnel and "22LR" or cal, weapon = w, firer = b.firer, t = now(),
-		pellet = C.PELLETS[cal] and ammo ~= "12GS" or false, shrapnel = shrapnel}
+		part = b.um3dPart, pellet = C.PELLETS[cal] and ammo ~= "12GS" or false, shrapnel = shrapnel}
 end
 local function lethal(b)
 	if not (b.class == "bullet" or b.class == "shrapnel") then return false end       -- not rubber, darts, tazer
@@ -155,6 +188,18 @@ function W.install()
 end
 
 local KINDS = {frag_grenade = "grenade", motion_sensor_mine = "mine"}
+-- how much of the way from 1 to 2 is free of walls (1 = all of it)
+function W.wall(x1, y1, x2, y2)
+	local near = 1
+	pcall(function()
+		local cats = world.PHYS_CATEGORIES
+		game.worldObject:getPhysics():rayCast(x1, y1, x2, y2, function(f, _, _, _, _, k)
+			if not f:isSensor() and floor(f:getFilterData() / cats.WALL) % 2 == 1 then near = min(near, k) return k end
+			return 1
+		end)
+	end)
+	return near
+end
 local function walled(x1, y1, x2, y2)
 	local hit = false
 	pcall(function()
@@ -241,6 +286,93 @@ local function spatter(goon, s, e, wx, wy, strength)
 	end)
 end
 
+-- our own drops (blood.lua): from the height of the wound, along the shot
+local function throw(kind, x, y, z, dx, dy, scale)
+	if W.stamp then Blood.spray(W.blood, kind, x, y, z, dx, dy, scale) end
+end
+local function splinters(n, x, y, z, dx, dy, cone)
+	if W.stamp then Bits.burst(W.bits, n, x, y, z, dx, dy, cone) end
+end
+-- the head is a shell round jelly (C.skull) and moves as one soft piece (gel.lua): what a round into it does
+local function skull(goon, s, e, hit, x, y, dist)
+	local _, _, bone = C.round(e.ammo, e.damage, e.pellet, dist, e.shrapnel)
+	C.skull(s.I, hit, bone, e.pellet, rng)
+	local K = s.I.skull
+	K.nx, K.ny = e.nx, e.ny
+	Gel.hit(K, e.pellet and "shot" or bone > 1.8 and "heavy" or bone > 1 and "light" or "pistol", hit.a[1], hit.a[2], x, y)
+	if W.stamp and not e.pellet and not K.burst then Gel.throw(W.threads, goon, bone > 1 and 2 or 0.7, x, y, max(3, hit.w[3]), e.nx, e.ny, 0.7, bone > 1 and 210 or 130) end
+	s.version = s.version + 1
+end
+local function full(s) local K = s.I.skull return K and K.p >= 1 and not K.burst end
+-- more than the shell can hold: it splits along the way the round went
+local function burst(goon, s, M, mats)
+	local K = s.I.skull
+	K.burst = true
+	K.gel.live = true
+	local p = C.joint(M, mats, "Head")
+	local x, y, z = -p[1], p[2], max(4, p[3])
+	if W.stamp then Gel.throw(W.threads, goon, 3, x, y, z, K.nx, K.ny, 0.6, 170) end
+	splinters(2, x, y, z, K.nx, K.ny, 1.4)
+	throw("tear", x, y, z, K.nx, K.ny, 1.6)
+	s.stumps = s.stumps or {}
+	s.stumps[#s.stumps + 1] = {bone = M.index.Head, c = {0, 0.3, 46}, n = {0, 0, 1}, t = 0, beat = 0.1, left = 7, big = true}
+	s.version = s.version + 1
+end
+-- once a frame: the head swings on
+local function wobble(goon, s, mats, dt)
+	local K = s.I.skull
+	if not (K and K.gel) then return end
+	local body = s.body
+	local moves = Gel.step(K, dt, mats and mats[s.M.index.Head], body)
+	if moves then s.soft = (s.soft or 0) + 1 if body then body.drawn = false end end
+	if not W.stamp then return end
+	local x, y, z = K.gel.wx, K.gel.wy, 40
+	if body and mats then
+		local p, q = C.joint(s.M, mats, "Head"), K.at
+		x, y, z = -p[1], p[2], p[3] + 2
+		moves = moves or not q or abs(q[1] - x) + abs(q[2] - y) > 0.1
+		K.at = {x, y}
+	end
+	Gel.pull(W.threads, goon, x, y, z, dt, W.stamp, not moves)
+end
+local function sort(e) return e.shrapnel and "pistol" or e.pellet and "shot" or select(2, C.calibre(e.ammo)) > 1 and "rifle" or "pistol" end
+-- an open stump pumps for a while, weaker with every beat; what flies trails drops; then it only seeps
+local function bleed(s, mats, dt)
+	if not W.stamp then return end
+	for i = #(s.stumps or {}), 1, -1 do
+		local b = s.stumps[i]
+		b.t = b.t + dt
+		if b.t > b.beat and mats and b.left > 0 then
+			b.beat, b.left = b.t + 0.34, b.left - 1
+			local m = mats[b.bone]
+			local x, y, z = C.mulp(m, b.c[1], b.c[2], b.c[3])
+			local nx, ny = m[1] * b.n[1] + m[2] * b.n[2] + m[3] * b.n[3], m[5] * b.n[1] + m[6] * b.n[2] + m[7] * b.n[3]
+			throw("spurt", -x, y, max(2, z), -nx, ny, 0.3 + b.left * 0.22)
+			if b.left == 3 then s.pools = s.pools or {} s.pools[#s.pools + 1] = Blood.pool(W.blood.rng, -x - nx * 3, y + ny * 3, b.big and 13 or 8) end
+		end
+		if b.left <= 0 then table.remove(s.stumps, i) end
+	end
+	for _, P in ipairs(s.pieces) do
+		if P.p and not P.done and P.time < 1.2 then
+			local a = P.p[1]
+			if W.blood.rng.next() < dt * 30 then throw("drip", -a[1], a[2], a[3], 1, 0, 1) end
+		elseif P.done and not P.pooled then
+			P.pooled = true
+			s.pools = s.pools or {}
+			s.pools[#s.pools + 1] = Blood.pool(W.blood.rng, -P.p[1][1], P.p[1][2], P.name == "split" and 11 or 4)
+		end
+	end
+	for _, q in ipairs(s.pools or {}) do Blood.grow(q, dt, W.stamp) end
+end
+-- once a frame, for all of it
+function W.flow(dt)
+	local _, go = next(preparing)
+	if go then go() end
+	if not W.stamp then return end
+	Blood.step(W.blood, dt, W.stamp, W.blocked)
+	Bits.step(W.bits, dt, W.stamp, W.blocked)
+end
+
 -- queued: it happens once he lies as a body (dead). (nx, ny) = world direction over the floor
 local function queue(s, act, nx, ny, speed, up)
 	if #s.pending > 12 then return end
@@ -274,7 +406,7 @@ local function takeOff(s, M, mats, name, f, vx, vy, vz, tear)     -- vx, vy in b
 	return piece
 end
 -- a section has given way: the blow takes the part clean off (with C.STRANDS it may hang by what is left)
-local function tear(goon, s, M, mats, a)
+local function tear(goon, s, M, mats, a, body)
 	local push = sqrt(a.mx ^ 2 + a.my ^ 2)
 	local ux, uy = 0, 0
 	if push > 0 then ux, uy = a.mx / push, a.my / push end
@@ -283,8 +415,18 @@ local function tear(goon, s, M, mats, a)
 	local big = a.name == "split"
 	-- what still hangs gets only the blow's own push, what is torn away is thrown by it. Nothing drives the two apart
 	local hung = strands and not free
-	local speed = hung and min(push * 0.5, big and 30 or 60) or max(60, min(170, push)) * (big and 0.55 or 1)
-	local piece = takeOff(s, M, mats, a.name, a.f, ux * speed, uy * speed, hung and 0 or 45 + speed * 0.35, {profile = a.profile})
+	local speed = hung and min(push * 0.5, big and 30 or 60) or max(100, min(260, push * 1.6)) * (big and 0.9 or 1)
+	-- and away from him, out along the bone: beside the body it would not be seen that it is off
+	local vx, vy = ux * speed, uy * speed
+	local cut = not (hung or big) and C.CUTS and C.CUTS[a.name]
+	if cut then
+		local b, root = mats[M.index[cut.bone]], body.rag.p.chest
+		local j = M.meta.heads[M.index[cut.bone]]
+		local x, y = b[1] * j[1] + b[2] * j[2] + b[3] * j[3] + b[4] - root[1], b[5] * j[1] + b[6] * j[2] + b[7] * j[3] + b[8] - root[2]
+		local l = sqrt(x * x + y * y)
+		if l > 1 then vx, vy = vx + x / l * speed * 0.45, vy + y / l * speed * 0.45 end
+	end
+	local piece = takeOff(s, M, mats, a.name, a.f, vx, vy, hung and 0 or 45 + speed * 0.35, {profile = a.profile})
 	if not piece then return end
 	if hung then                                              -- no tumble either: it stays as it was, but for the push
 		for i, p in ipairs(piece.p) do
@@ -300,6 +442,15 @@ local function tear(goon, s, M, mats, a)
 		piece.A = {unpack(m)}
 	end
 	local at = piece.p[1]
+	throw("tear", -at[1], at[2], max(3, at[3]), -(ux ~= 0 and ux or ox), uy ~= 0 and uy or oy, big and 2.2 or 1)
+	splinters(big and 3 or 2, -at[1], at[2], max(3, at[3]), -(ux ~= 0 and ux or ox), uy ~= 0 and uy or oy, 1.8)
+	if W.stamp then                                          -- a few rags on what stays, the limb itself comes off clean
+		for _ = 1, big and 3 or 2 do
+			Gel.hang(W.threads, goon, piece.stump.bone, piece.stump.c, n, rng.next() * 1.8 - 0.9, 1, big and 6 or 4)
+		end
+	end
+	s.stumps = s.stumps or {}
+	s.stumps[#s.stumps + 1] = {bone = piece.stump.bone, c = piece.stump.c, n = n, t = 0, beat = 0.1, left = 7, big = big}
 	for _ = 1, (big and 4 or 2) + (free and 2 or 0) do
 		s.spray = 0
 		spatter(goon, s, {nx = -(ux ~= 0 and ux or ox), ny = uy ~= 0 and uy or oy}, -at[1], at[2], big and 1.8 or 1.2)
@@ -315,7 +466,7 @@ local function settle(goon, s, M, body)
 				local brk = C.breakBone(M, s.D, a.name, a.f, slotsFor(M), rng)
 				if brk then C.shake(brk, a.mx * 1.2, a.my * 1.2, 50) s.version = s.version + 1 end
 			else
-				tear(goon, s, M, mats, a)
+				tear(goon, s, M, mats, a, body)
 			end
 		else
 			local vx, vy = -a.vx, a.vy
@@ -370,21 +521,53 @@ local function strikePieces(goon, s, M, e)
 	return false
 end
 
+local PARTS = {"torso", "head", "armL", "armR", "legL", "legR"}
+local ZONES = {[C.HEAD] = "head", [C.ARM_L] = "shoulder", [C.ARM_R] = "shoulder", [C.LEG_L] = "legs", [C.LEG_R] = "legs"}
+-- what throws him if this round kills: the part it went into. nil = the renderer works it out from the line
+function W.zone(goon) local s = S[goon] return s and s.zone and now() - s.zone.t < 0.5 and s.zone.name or nil end
+-- he is still on his feet: the hits of this frame knock the parts they went into (flinch.lua). m is changed in place.
+-- also = the matrices of what he holds
+function W.recoil(goon, m, dt, also)
+	local s = S[goon]
+	if not (s and s.M) then return end
+	local k = s.kick
+	if k then
+		s.kick, s.flinch = nil, s.flinch or Flinch.new()
+		local l = max(1e-6, sqrt(k.dx * k.dx + k.dy * k.dy))
+		Flinch.hit(s.flinch, k.part, k.dx / l, k.dy / l, k.side / k.n, k.fore / k.n, k.m)
+	end
+	if s.flinch then Flinch.apply(s.flinch, m, s.M.meta, s.M.index, dt, also) end
+end
+
 -- the holes of one bullet that the game's hit, or its path over a body down, gives this body
 local function apply(goon, s, M, mats, place, body, e)
 	if s.done[e.serial] then return end
 	local x, y, dx, dy = intoModel(place, e.x, e.y, e.nx, e.ny)
-	local holes, first
+	local holes, first, more
 	local window
 	local lying = body and C.lying(M, mats)
 	if lying then
 		if not e.seg then return end       -- only its real path over him counts
 		local x0, y0 = intoModel(place, e.seg[1], e.seg[2], 0, 0)
 		local x1, y1 = intoModel(place, e.seg[3], e.seg[4], 0, 0)
-		holes, first = C.strike(M, mats, {x0, y0, x1, y1}, e.damage, e.ammo, e.pellet, rng, s.D.gone, s.D.lost)
+		holes, first, more = C.strike(M, mats, {x0, y0, x1, y1}, e.damage, e.ammo, e.pellet, rng, s.D.gone, s.D.lost)
 	else
-		local kind = e.crit and "head" or (e.aimedAt or e.aiming) and "heart" or "body"
-		if e.shrapnel then kind = "body" end
+		-- the first pellets of a headshot kill him, the game lets the rest fly past: those belong to the head as well
+		if e.pellet then
+			local h = s.headshot
+			if e.crit then s.headshot = {weapon = e.weapon, t = e.t}
+			elseif h and h.weapon == e.weapon and e.t - h.t < 0.12 then e.crit = true end
+		end
+		local kind = e.crit and "head" or nil
+		if e.part then kind = C.part(M, mats, e.part) or kind end
+		if not kind then
+			local low = s.low                              -- the pellets of one shot go to the same height
+			if not (low and e.pellet and low.weapon == e.weapon and e.t - low.t < 0.12) then
+				low = {weapon = e.weapon, t = e.t, yes = rng.next() < C.LOW * ((e.aimedAt or e.aiming) and 0.5 or 1)}
+				s.low = low
+			end
+			kind = C.reach(M, mats, {x = x, y = y, dx = dx, dy = dy}, (e.aimedAt or e.aiming) and not e.shrapnel, low.yes)
+		end
 		if e.seg and not e.direct then            -- a stretch of flight: only where it reached
 			local x0, y0 = intoModel(place, e.seg[1], e.seg[2], 0, 0)
 			local x1, y1 = intoModel(place, e.seg[3], e.seg[4], 0, 0)
@@ -396,7 +579,7 @@ local function apply(goon, s, M, mats, place, body, e)
 			end
 		end
 		local spread = e.pellet and min(6, 0.8 + sqrt((e.x - e.sx) ^ 2 + (e.y - e.sy) ^ 2) * 0.025) or nil
-		holes, first = C.shot(M, mats, {x = x, y = y, dx = dx, dy = dy, spread = spread}, kind, e.damage, e.ammo, e.pellet, rng, s.D.gone, window)
+		holes, first, more = C.shot(M, mats, {x = x, y = y, dx = dx, dy = dy, spread = spread}, kind, e.damage, e.ammo, e.pellet, rng, s.D.gone, window)
 	end
 	if not first then
 		if body and e.seg and s.pieces[1] and strikePieces(goon, s, M, e) then s.done[e.serial] = true end
@@ -421,6 +604,7 @@ local function apply(goon, s, M, mats, place, body, e)
 	local wx, wy
 	if place then wx, wy = e.x, e.y else wx, wy = -first.w[1], first.w[2] end
 	spatter(goon, s, e, wx, wy, e.pellet and 0.5 or min(1.4, e.damage / 45))
+	throw(sort(e), wx, wy, max(2, first.w[3]), e.nx, e.ny, 1)
 	-- a knock on what already hangs loose
 	for _, brk in ipairs(s.D.breaks) do
 		if brk.bone == first.bone then C.shake(brk, dx * 60, dy * 60, 40) end
@@ -430,15 +614,37 @@ local function apply(goon, s, M, mats, place, body, e)
 	-- what it does inside: from where it went in to where it came out
 	local out = holes[2]
 	local len = out and sqrt((out.x - holes[1].x) ^ 2 + (out.y - holes[1].y) ^ 2 + (out.z - holes[1].z) ^ 2) or (first.region == C.TORSO and 10 or 6)
-	wound(s, M, e, first, len, out ~= nil, dist)
+	if W.worn and C.onSkull(first) then skull(goon, s, e, first, wx, wy, dist)
+	else wound(s, M, e, first, len, out ~= nil, dist) end
+	for _, q in ipairs(more or {}) do                     -- and on into what is behind it, with what it has left
+		for _, h in ipairs(q.holes) do C.addHole(s.holes, h) end
+		local a, b = q.holes[1], q.holes[2]
+		local on = setmetatable({damage = q.damage}, {__index = e})
+		if W.worn and C.onSkull(q.first) then skull(goon, s, on, q.first, wx, wy, dist)
+		else wound(s, M, on, q.first, b and sqrt((b.x - a.x) ^ 2 + (b.y - a.y) ^ 2 + (b.z - a.z) ^ 2) or 6, b ~= nil, dist) end
+	end
+	s.zone = {t = now(), name = ZONES[first.region]}
+	if place and not dead then
+		local hips = C.joint(M, mats, "Hips")
+		local k = s.kick or {part = PARTS[first.region], dx = 0, dy = 0, side = 0, fore = 0, n = 0, m = 0}
+		local l = max(1e-6, sqrt(dx * dx + dy * dy))
+		k.dx, k.dy, k.side, k.fore, k.n = k.dx + dx / l, k.dy + dy / l, k.side + first.w[1] - hips[1], k.fore + first.w[2] - hips[2], k.n + 1
+		k.m = k.m + (U.momentum and U.momentum(e.weapon and e.weapon.id, e.weapon and e.weapon.ammoTypeData and e.weapon.ammoTypeData.id) or 6)
+		s.kick = k
+	end
+	for _, c in ipairs(s.I.cracks or {}) do               -- bone has just given way: splinters of it fly
+		splinters(c.torso and 1 or 2, wx, wy, max(2, first.w[3]), e.nx, e.ny, 1.1)
+	end
+	s.I.cracks = nil
 	-- the close shotgun: the pellets of one shot add up
 	if v then
 		local act = C.pellet(v, first, dist)
 		if act then
-			if act.kind == "head" and dead then
+			if act.kind == "head" and W.worn then act = nil
+			elseif act.kind == "head" and dead then
 				try("the head", C.headChunk, M, s.D, act, rng)
 				s.version = s.version + 1
-			elseif act.kind == "crater" or act.kind == "head" then
+			elseif not W.worn and (act.kind == "crater" or act.kind == "head") then       -- (the worn flesh shows it: C.wear)
 				-- one big ragged hole in place of that shot's small ones there
 				for i = #s.holes, 1, -1 do
 					if v.holes[s.holes[i]] and s.holes[i].region == act.region then table.remove(s.holes, i) end
@@ -512,6 +718,7 @@ local function explode(goon, s, M, mats, body)
 	end
 	s.version = s.version + 1
 	for _ = 1, 3 do s.spray = 0 spatter(goon, s, {nx = ox / l, ny = oy / l}, gx, gy, 1.8) end
+	throw("blast", gx, gy, 14, ox, oy, max(0.2, min(1.6, 50 / max(20, b.d))))
 	if body then body.drawn = false end
 end
 
@@ -556,7 +763,8 @@ function W.update(goon, rig, place, mats, body)
 			if brk.time < 1.5 then body.drawn = false end
 		end
 	end
-	local due = s.I.any and body and goon.dead and not goon.carried
+	if s.obj and s.obj.late and body then body.drawn = false end          -- his new surface comes a picture after the hit
+	local due = (s.I.any or full(s)) and body and goon.dead and not goon.carried
 	if not (s.events[1] or s.blast or s.pending[1] or due) then lamed(s, M, body) s.wasDown = body and true or false return end
 	if body then mats = Ragdoll.matrices(body.rag) end
 	local events = s.events
@@ -567,6 +775,7 @@ function W.update(goon, rig, place, mats, body)
 	end
 	if s.blast then try("an explosion", explode, goon, s, M, mats, body) end
 	if body and goon.dead and not goon.carried then
+		if full(s) and not s.D.lost[M.index.Neck] then try("a skull", burst, goon, s, M, mats) end
 		if s.I.any then
 			try("flesh and bone", function()
 				for _, a in ipairs(C.judge(M, s.I, s.D)) do s.pending[#s.pending + 1] = a end
@@ -578,7 +787,64 @@ function W.update(goon, rig, place, mats, body)
 	s.wasDown = body and true or false
 	if body then body.drawn = false end
 end
+local function hang(goon, mats, dt)
+	if not (mats and W.stamp and W.threads.h[1]) then return end
+	Gel.droop(W.threads, goon, function(bone, c, n)
+		local m = mats[bone]
+		local x, y, z = C.mulp(m, c[1], c[2], c[3])
+		return -x, y, z, -(m[1] * n[1] + m[2] * n[2] + m[3] * n[3]), m[5] * n[1] + m[6] * n[2] + m[7] * n[3]
+	end, dt, W.stamp, true)
+end
+-- mats = his matrices in the world's coordinates (x mirrored). Without them they are taken from his ragdoll (body) when
+-- needed; with `turn` they are his picture's, and it gives the rotation (9 numbers) and shift (3) into the world
+W.bleed = function(goon, mats, dt, body, turn)
+	local s = S[goon]
+	if turn then
+		if not (s and s.I.skull) then return end                  -- on his feet only the head has something to do
+		local r, t = turn()
+		local a, o, i = mats[s.M.index.Head], {}, s.M.index.Head
+		for row = 0, 2 do
+			for col = 1, 4 do o[row * 4 + col] = r[row * 3 + 1] * a[col] + r[row * 3 + 2] * a[4 + col] + r[row * 3 + 3] * a[8 + col] end
+			o[row * 4 + 4] = o[row * 4 + 4] + t[row + 1]
+		end
+		mats = {[i] = o}
+	end
+	if s and body and (s.stumps and s.stumps[1] or s.I.skull or W.threads.h[1]) then mats = Ragdoll.matrices(body.rag) end
+	if s and s.M then wobble(goon, s, mats, dt) hang(goon, mats, dt) bleed(s, mats, dt) end
+end
 
+-- his surface as the wounds have left it (C.wear): made again after a hit, the head alone while it swings
+local function wornOf(s)
+	if not W.worn then return nil end
+	local M, K, f = s.M, s.I.skull, s.flesh
+	if f and f.M == M and f.version == s.version then
+		if f.soft ~= s.soft and K then
+			C.wearHead(M, s.I, f.v, f.w)
+			ffi.copy(f.hv, f.v + f.from * 17, f.count * 68)
+			ffi.copy(f.hf, f.w + f.from, f.count * 4)
+		end
+		f.soft = s.soft
+		return f
+	end
+	local any = K ~= nil
+	for _, g in pairs(s.I.sec) do any = any or g.rest < 0.985 end
+	if not any then return nil end
+	if not f or f.M ~= M then
+		f = {M = M, vd = love.data.newByteData(M.nv * 68), wd = love.data.newByteData(M.nv * 4)}
+		f.v, f.w = ffi.cast("float*", f.vd:getFFIPointer()), ffi.cast("float*", f.wd:getFFIPointer())
+		s.flesh = f
+	end
+	ffi.copy(f.v, M.v, M.nv * 68)
+	C.wear(M, s.I, f.v, f.w)
+	if s.D.breaks[1] then C.rebind(s.D, f.v, M.nv) end       -- after it: the wear goes by the skeleton's own bones
+	if K and not f.hd then
+		f.from, f.count = M.headVerts[1], M.headVerts[#M.headVerts] - M.headVerts[1] + 1
+		f.hd, f.hw = love.data.newByteData(f.count * 68), love.data.newByteData(f.count * 4)
+		f.hv, f.hf = f.hd:getFFIPointer(), f.hw:getFFIPointer()
+	end
+	f.version, f.soft = s.version, s.soft
+	return f
+end
 -- what draw3d takes as extra.wound; nil while he is whole
 function W.draw(goon)
 	local s = S[goon]
@@ -586,8 +852,8 @@ function W.draw(goon)
 	if not s.obj or s.objModel ~= s.M then
 		s.objModel = s.M
 		s.obj = Gfx.object(s.M, function()
-			return {holes = s.holes, gone = s.D.gone, caps = s.D.caps, D = s.D, version = s.version, shape = s.D.version}
-		end)
+			return {holes = s.holes, gone = s.D.gone, caps = s.D.caps, D = s.D, version = s.version, shape = s.D.version, worn = wornOf(s)}
+		end, function() return s.version end)
 	end
 	return s.obj
 end
@@ -672,10 +938,11 @@ function W.pieces(av, anim)
 			end
 			for i = 1, #m do m[i][4], m[i][8] = m[i][4] - cx, m[i][8] - cy end
 			for i = #m + 1, #U.identity do m[i] = U.identity[i] end
+			for _, b in ipairs(s.D.breaks) do m[b.slot] = m[b.bone] end
 			if hung then m[#U.identity] = {1, 0, 0, -cx, 0, 1, 0, -cy, 0, 0, 1, 0, 0, 0, 0, 1} end
 			P.cx, P.cy, P.m = cx, cy, m
 			P.obj = P.obj or Gfx.object(s.M, function()
-				return {holes = P.holes, gone = {}, caps = P.cap, only = P.tris, strands = P.verts, version = P.version, shape = 1}
+				return {holes = P.holes, gone = {}, caps = P.cap, only = P.tris, strands = P.verts, version = P.version, shape = 1, worn = wornOf(s)}
 			end)
 			H.draw3d(m, one, s.rig.model, PS, 4, {down = true, wound = P.obj})
 			H.toSheet(sheet, PS, COLS, P.cell, one)

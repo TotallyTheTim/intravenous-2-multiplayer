@@ -37,8 +37,10 @@ check("the game's onHitBullet still returns its value", goon:onHitBullet(b) == "
 W.update(goon, rig, place, H.idle(), nil)
 local w = W.draw(goon)
 check("a hit while standing gives holes and a draw object", w ~= nil and #U.wounds[goon].holes >= 1, w and (#U.wounds[goon].holes .. " holes"))
-w.geometry(obj, {mesh = obj}) w.paint({depth = obj, work = obj, col = obj, info = obj}, 96, I23)
-check("geometry and paint hooks run", drawn >= 3)
+w.geometry(obj, {mesh = obj, ramps = {{0, 0, 0}}})
+check("the new surface waits for the next picture", w.late == true)
+w.geometry(obj, {mesh = obj, ramps = {{0, 0, 0}}}) w.paint({depth = obj, work = obj, col = obj, info = obj}, 96, I23)
+check("geometry and paint hooks run", drawn >= 3 and not w.late)
 -- he dies and lies; automatic fire across him
 goon.dead, goon.health = true, 0
 local rag = H.fallen(0, 1, 3)
@@ -57,7 +59,7 @@ for i = 1, 12 do
 end
 check("bullets over the dead body add holes", U.wounds[goon].version > v0, string.format("%d -> %d holes", before, #U.wounds[goon].holes))
 check("each pushes it through U.impulse", pushed >= 6, pushed .. " pushes")
-W.draw(goon).geometry(obj, {mesh = obj})
+W.draw(goon).geometry(obj, {mesh = obj, ramps = {{0, 0, 0}}})
 -- shotgun into the dead body's arm, then a mine under him
 local gun = {ammoType = "12G", damage = 13}
 for i = 1, 10 do bullet(-rag.p.elL[1] + (i % 3 - 1), rag.p.elL[2] - 40, 0, 1, 13, "12G", gun, 80):update() end
@@ -66,7 +68,7 @@ game.dealExplosionDamage(300, {class = "motion_sensor_mine", getCenter = functio
 W.update(goon, rig, nil, nil, body)
 local s = U.wounds[goon]
 check("a mine by the body takes legs, pieces are made", s.D.lost ~= nil and #s.pieces >= 2, #s.pieces .. " pieces")
-W.host({draw3d = function(_, _, _, _, _, extra) extra.wound.geometry(obj, {mesh = obj}) extra.wound.paint({depth = obj, work = obj, col = obj, info = obj}, 48, H.identity()) end,
+W.host({draw3d = function(_, _, _, _, _, extra) extra.wound.geometry(obj, {mesh = obj, ramps = {{0, 0, 0}}}) extra.wound.paint({depth = obj, work = obj, col = obj, info = obj}, 48, H.identity()) end,
 	makePair = function() return {} end, show = function() pushed = pushed + 0 end, release = function() end, toSheet = function() end})
 local av = {owner = goon, addShadowSpritebatch = function() end}
 for _ = 1, 120 do W.pieces(av, {}) end
@@ -96,7 +98,7 @@ do
 	local m = H.R.matrices(body.rag)
 	check("torso splits and the other limb breaks on the lower half", #s.pieces == 1 and #s.D.breaks == 1 and s.D.breaks[1].limb == "shin.R", #s.pieces .. " piece, " .. #s.D.breaks .. " break")
 	check("the body's matrices carry the spare bone", s.D.breaks[1] and m[s.D.breaks[1].slot] ~= nil and #m >= s.D.breaks[1].slot)
-	W.draw(g).geometry(obj, {mesh = obj})
+	W.draw(g).geometry(obj, {mesh = obj, ramps = {{0, 0, 0}}})
 	for _ = 1, 60 do W.pieces({owner = g, addShadowSpritebatch = function() end}, {}) end
 	check("the split upper half is not joined on", not s.pieces[1].tie)
 check("no errors", #logs == 0, logs[1])
